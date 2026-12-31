@@ -1,12 +1,9 @@
 package main
 
-// svc 子命令：服务定义生成（OpenRC init / systemd unit 文本），bash 只落盘+注册。
-// 输出与旧 bash write_openrc_service/write_systemd_unit 逐字等价。
+// 服务定义生成（OpenRC init / systemd unit 文本），与旧 bash 版逐字等价。
 
 import (
-	"flag"
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
 )
@@ -75,41 +72,6 @@ func systemdDefinition(key, cmd, configDir string) string {
 		after = "network.target"
 		extra = "NoNewPrivileges=yes\nTimeoutStartSec=0\nRestartSec=5s"
 	}
-	var b strings.Builder
-	b.WriteString("[Unit]\n")
-	fmt.Fprintf(&b, "Description=%s\n", desc)
-	fmt.Fprintf(&b, "After=%s\n", after)
-	b.WriteString("\n[Service]\nType=simple\n")
-	fmt.Fprintf(&b, "WorkingDirectory=%s\n", configDir)
-	fmt.Fprintf(&b, "ExecStart=%s\n", cmd)
-	b.WriteString("Restart=on-failure\n")
-	if extra != "" {
-		b.WriteString(extra + "\n")
-	}
-	b.WriteString("\n[Install]\nWantedBy=multi-user.target\n")
-	return b.String()
-}
-
-func runSvc(args []string) error {
-	fs := flag.NewFlagSet("svc", flag.ContinueOnError)
-	initSys := fs.String("init", "", "openrc|systemd")
-	key := fs.String("key", "", "sing-box|agent|argo|argo-ws")
-	label := fs.String("label", "", "service label (openrc description)")
-	cmd := fs.String("cmd", "", "command line")
-	configDir := fs.String("config-dir", "/etc/sing-box", "config directory")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if *key == "" || *cmd == "" {
-		return fmt.Errorf("svc 需要 --key 与 --cmd")
-	}
-	switch *initSys {
-	case "openrc":
-		fmt.Fprint(os.Stdout, openrcDefinition(*key, *label, *cmd, *configDir))
-	case "systemd":
-		fmt.Fprint(os.Stdout, systemdDefinition(*key, *cmd, *configDir))
-	default:
-		return fmt.Errorf("svc --init 只支持 openrc|systemd，当前：%s", *initSys)
-	}
-	return nil
+	return fmt.Sprintf("[Unit]\nDescription=%s\nAfter=%s\n\n[Service]\nType=simple\nWorkingDirectory=%s\nExecStart=%s\nRestart=on-failure\n%s\n\n[Install]\nWantedBy=multi-user.target\n",
+		desc, after, configDir, cmd, extra)
 }
