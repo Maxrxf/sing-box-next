@@ -11,7 +11,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 )
 
 func (a *app) printUsage() {
@@ -38,6 +37,44 @@ Hy2 Realm 打洞默认关（无公网入口/NAT 机器用，--hy2-realm true 开
 二进制下载（sing-box/cloudflared/sb-agent）GitHub 直连失败自动试镜像前缀（默认 https://gh-proxy.com/，SB_GH_MIRROR 可覆盖、设空/none/off 禁用）
 协议字母：a=全选 b=xtls-reality c=hysteria2 d=tuic e=vless-ws-tls f=anytls-reality g=naive h=snell
 `, scriptVersion, a.prog, a.prog, a.prog, a.prog, a.prog, a.configDir, a.configDir)
+}
+
+func (a *app) setArgoTemp() { a.setArgoTemp() }
+func (a *app) setNodeName(v string, manual bool) {
+	a.nodeName, a.nodeManual, a.nodeForceAuto, a.nodeLegacy = v, manual, !manual, false
+}
+func onOff(v string) string {
+	if v == "true" {
+		return "开"
+	}
+	return "关"
+}
+func (a *app) askSNI() bool {
+	def := strOr(a.sni, "www.microsoft.com")
+	if !a.askInput(fmt.Sprintf("SNI [%s]: ", def), def, vNonempty) {
+		return false
+	}
+	a.sni = inputVal
+	return true
+}
+func (a *app) askCDNChoice() bool {
+	def := strOr(a.cdn, "1")
+	if !a.askInput(fmt.Sprintf("优选序号 1-%d 或域名/IP[:端口] [%s]: ", len(cdnDomains), def), def, vNonempty) {
+		return false
+	}
+	a.cdn = inputVal
+	return true
+}
+func (a *app) askRealmCreds() bool {
+	if !a.askInput(fmt.Sprintf("realm server URL [%s]: ", a.hy2RealmURL), a.hy2RealmURL, vNonempty) {
+		return false
+	}
+	a.hy2RealmURL = inputVal
+	if !a.askInput(fmt.Sprintf("realm token [%s]: ", a.hy2RealmToken), a.hy2RealmToken, vNonempty) {
+		return false
+	}
+	a.hy2RealmToken = inputVal
+	return true
 }
 
 // parseArgs 返回 (cmd, statsAction)
@@ -95,7 +132,7 @@ func (a *app) parseArgs(args []string) (string, string) {
 			a.clientTemplate, a.agentURL, a.subscribeToken = "", "", ""
 			a.subscribeArgo, a.dynamicSub, a.stats, a.statsSecret = "true", "false", "true", ""
 			a.hy2Realm, a.hy2RealmID = "false", ""
-			a.argo, a.argoDomain, a.argoAuth = "true", "", ""
+			a.setArgoTemp()
 		} else {
 			a.loadLastArgs()
 		}
@@ -106,8 +143,36 @@ func (a *app) parseArgs(args []string) (string, string) {
 		}
 		return ""
 	}
+	// 简单字符串 flag 表（值原样赋值）；bool flag 表（只收 true|false）
+	strFlags := map[string]*string{
+		"--sni": &a.sni, "--vless-domain": &a.vlessDomain, "--hy2-hopping": &a.hy2Hopping,
+		"--port-map": &a.portMap, "--hy2-obfs": &a.hy2Obfs, "--hy2-up": &a.hy2Up, "--hy2-down": &a.hy2Down,
+		"--hy2-realm-url": &a.hy2RealmURL, "--hy2-realm-token": &a.hy2RealmToken,
+		"--hy2-realm-id": &a.hy2RealmID, "--hy2-realm-stun": &a.hy2RealmSTUN,
+		"--cdn": &a.cdn, "--cdn-port": &a.cdnPort, "--argo-domain": &a.argoDomain,
+		"--argo-auth": &a.argoAuth, "--uuid": &a.uuidOverride, "--subscribe": &a.subscribe,
+		"--agent-bin": &a.agentBinFlag,
+	}
+	boolFlags := map[string]*string{
+		"--stats": &a.stats, "--subscribe-argo": &a.subscribeArgo, "--dynamic-sub": &a.dynamicSub,
+	}
 	for i := 0; i < len(rest); i++ {
 		arg := rest[i]
+		if p, ok := strFlags[arg]; ok {
+			*p = need(i)
+			i++
+			continue
+		}
+		if p, ok := boolFlags[arg]; ok {
+			v := need(i)
+			if v != "true" && v != "false" {
+				a.errf("%s 只支持 true|false，当前：%s", arg, v)
+				os.Exit(1)
+			}
+			*p = v
+			i++
+			continue
+		}
 		switch {
 		case arg == "--port" || strings.HasPrefix(arg, "--port=") ||
 			arg == "--dual-443" || strings.HasPrefix(arg, "--dual-443=") ||
@@ -118,34 +183,12 @@ func (a *app) parseArgs(args []string) (string, string) {
 			a.ports, a.cliPortsSet = need(i), true
 			i++
 		case arg == "--protocol" || arg == "--protocols":
-			a.protocols, a.cliProtosSet = need(i), true
+			a.protocols = need(i)
 			i++
-		case arg == "--non-interactive":
-			a.nonInteractive = true
-		case arg == "--sni":
-			a.sni = need(i)
-			i++
-		case arg == "--vless-domain":
-			a.vlessDomain = need(i)
-			i++
+		case arg == "--non-interactive" || arg == "--fresh":
+			// 兼容保留：--fresh 已在上方处理，--non-interactive 无实际作用
 		case arg == "--server-ip":
 			a.serverIPOver, a.serverIP = need(i), need(i)
-			i++
-		case arg == "--hy2-hopping":
-			a.hy2Hopping = need(i)
-			i++
-		case arg == "--fresh":
-		case arg == "--port-map":
-			a.portMap = need(i)
-			i++
-		case arg == "--hy2-obfs":
-			a.hy2Obfs = need(i)
-			i++
-		case arg == "--hy2-up":
-			a.hy2Up = need(i)
-			i++
-		case arg == "--hy2-down":
-			a.hy2Down = need(i)
 			i++
 		case arg == "--hy2-realm":
 			v := need(i)
@@ -158,24 +201,6 @@ func (a *app) parseArgs(args []string) (string, string) {
 				a.errf("--hy2-realm 只支持 true|false 或 realm server URL，当前：%s", v)
 				os.Exit(1)
 			}
-			i++
-		case arg == "--hy2-realm-url":
-			a.hy2RealmURL = need(i)
-			i++
-		case arg == "--hy2-realm-token":
-			a.hy2RealmToken = need(i)
-			i++
-		case arg == "--hy2-realm-id":
-			a.hy2RealmID = need(i)
-			i++
-		case arg == "--hy2-realm-stun":
-			a.hy2RealmSTUN = need(i)
-			i++
-		case arg == "--cdn":
-			a.cdn = need(i)
-			i++
-		case arg == "--cdn-port":
-			a.cdnPort = need(i)
 			i++
 		case arg == "--cdn-list":
 			a.listCDN()
@@ -192,51 +217,12 @@ func (a *app) parseArgs(args []string) (string, string) {
 		case arg == "--no-argo":
 			a.argo = "false"
 		case arg == "--argo-temp":
-			a.argo, a.argoDomain, a.argoAuth = "true", "", ""
-		case arg == "--argo-domain":
-			a.argoDomain = need(i)
-			i++
-		case arg == "--argo-auth":
-			a.argoAuth = need(i)
-			i++
-		case arg == "--uuid":
-			a.uuidOverride = need(i)
-			i++
-		case arg == "--subscribe":
-			a.subscribe = need(i)
-			i++
-		case arg == "--stats":
-			v := need(i)
-			if v != "true" && v != "false" {
-				a.errf("--stats 只支持 true|false，当前：%s", v)
-				os.Exit(1)
-			}
-			a.stats = v
-			i++
-		case arg == "--subscribe-argo":
-			v := need(i)
-			if v != "true" && v != "false" {
-				a.errf("--subscribe-argo 只支持 true|false，当前：%s", v)
-				os.Exit(1)
-			}
-			a.subscribeArgo = v
-			i++
-		case arg == "--dynamic-sub":
-			v := need(i)
-			if v != "true" && v != "false" {
-				a.errf("--dynamic-sub 只支持 true|false，当前：%s", v)
-				os.Exit(1)
-			}
-			a.dynamicSub = v
-			i++
-		case arg == "--agent-bin":
-			a.agentBinFlag = need(i)
-			i++
+			a.setArgoTemp()
 		case arg == "--agent-url":
-			if need(i) == "-" {
+			if v := need(i); v == "-" {
 				a.agentURL = ""
 			} else {
-				a.agentURL = need(i)
+				a.agentURL = v
 			}
 			i++
 		case arg == "--client-template":
@@ -248,9 +234,9 @@ func (a *app) parseArgs(args []string) (string, string) {
 			i++
 		case arg == "--node-name":
 			if v := need(i); v == "-" || v == "auto" {
-				a.nodeName, a.nodeManual, a.nodeForceAuto, a.nodeLegacy = "", false, true, false
+				a.setNodeName("", false)
 			} else {
-				a.nodeName, a.nodeManual, a.nodeForceAuto, a.nodeLegacy = v, true, false, false
+				a.setNodeName(v, true)
 			}
 			i++
 		case arg == "--force-config":
@@ -288,9 +274,7 @@ func (a *app) installSbShortcut() {
 		a.warnf("sb-agent 不可用，sb 快捷指令未创建")
 		return
 	}
-	for _, d := range []string{"conf", "sub", "cert", "log"} {
-		os.MkdirAll(filepath.Join(a.configDir, d), 0o755)
-	}
+	a.ensureDirs()
 	os.MkdirAll(filepath.Dir(a.sbPath), 0o755)
 	os.Remove(a.sbPath)
 	if err := os.Symlink(a.agentBin, a.sbPath); err != nil {
@@ -343,11 +327,8 @@ func (a *app) showNodes() int {
 		a.println("")
 		if a.argo == "true" && a.subscribeArgo == "true" && a.subscribeToken != "" {
 			subDomain := ""
-			if strings.Contains(a.argoAuth, "TunnelSecret") {
-				subDomain = a.argoDomain
-			} else if vArgoToken(a.argoAuth) {
-				// Token 模式订阅固定域名（v6.33 起）；bash 旧版此处读 .argo-domain，
-				// 现按订阅固定语义取 ARGO_DOMAIN
+			if a.argoAuth != "" {
+				// Json/Token 固定隧道订阅都走固定域名
 				subDomain = a.argoDomain
 			} else {
 				b, _ := os.ReadFile(filepath.Join(a.configDir, ".argo-domain"))
@@ -459,7 +440,7 @@ func (a *app) argoGuideSelect(allowCDN bool) bool {
 		}
 		a.argoAuth = inputVal
 	case "3":
-		a.argo, a.argoDomain, a.argoAuth = "true", "", ""
+		a.setArgoTemp()
 	case "4":
 		a.argo = "false"
 	case "5":
@@ -471,12 +452,6 @@ func (a *app) argoGuideSelect(allowCDN bool) bool {
 func (a *app) changeParams() int {
 	if !a.requireInstalled() {
 		return 1
-	}
-	if _, e1 := os.Stat(filepath.Join(a.configDir, "conf/last-args.conf")); e1 != nil {
-		if _, e2 := os.Stat(a.configFile()); e2 != nil {
-			a.printf("找不到现有安装（%s），无法改参数；请重跑 install。\n", a.configFile())
-			return 1
-		}
 	}
 	a.loadLastArgs()
 	if a.argo == "" {
@@ -511,26 +486,14 @@ func (a *app) changeParams() int {
 	a.printf(" 7. 服务器 IP       当前: %s（输入 - 恢复自动）\n", strOr(a.serverIP, "自动探测"))
 	a.printf(" 8. 生成订阅文件    当前: %s\n", strOr(a.subscribe, "true"))
 	a.printf(" 9. 客户端模板      当前: %s\n", strOr(a.clientTemplate, "默认（Maxrxf/client_template）"))
-	subArgoLabel := "关"
-	if a.subscribeArgo == "true" {
-		subArgoLabel = "开"
-	}
-	a.printf(" 10. 订阅 Argo 访问 当前: %s（随 Argo 隧道对外，可重置 token）\n", subArgoLabel)
+	a.printf(" 10. 订阅 Argo 访问 当前: %s（随 Argo 隧道对外，可重置 token）\n", onOff(a.subscribeArgo))
 	if a.hy2Realm == "true" {
 		a.printf(" 12. Hy2 Realm 打洞 当前: 开（%s）（无公网入口/NAT 机器用，与端口跳跃互斥）\n", a.hy2RealmURL)
 	} else {
 		a.println(" 12. Hy2 Realm 打洞 当前: 关（无公网入口/NAT 机器用，与端口跳跃互斥）")
 	}
-	statsLabel := "关"
-	if a.stats == "true" {
-		statsLabel = "开"
-	}
-	a.printf(" 11. 流量统计      当前: %s（本地统计，sb -t 查看）\n", statsLabel)
-	dynLabel := "关"
-	if a.dynamicSub == "true" {
-		dynLabel = "开"
-	}
-	a.printf(" 13. 动态订阅      当前: %s（按 Host 渲染直连节点地址，适合多 IP/域名）\n", dynLabel)
+	a.printf(" 11. 流量统计      当前: %s（本地统计，sb -t 查看）\n", onOff(a.stats))
+	a.printf(" 13. 动态订阅      当前: %s（按 Host 渲染直连节点地址，适合多 IP/域名）\n", onOff(a.dynamicSub))
 	a.println(" 0. 返回")
 	if !a.askInput("请选择要改的编号: ", "0", nil) {
 		return 0
@@ -539,7 +502,7 @@ func (a *app) changeParams() int {
 	case "0":
 		return 0
 	case "1":
-		a.println(" 1. 恢复 CF443系默认（xtls/hy2 443、tuic/anytls 8443、ws 2096、naive 2083、snell 2053）")
+		a.println(" 1. 恢复 " + cf443Label + "")
 		a.println(" 2. 手动指定端口列表（逗号分隔，与协议顺序对齐，空位=默认）")
 		if !a.askInput("选择 [1]: ", "1", v12) {
 			return 0
@@ -559,19 +522,18 @@ func (a *app) changeParams() int {
 			a.savedProtocols = protos
 		}
 	case "2":
-		if !a.askInput(fmt.Sprintf("SNI [%s]: ", strOr(a.sni, "www.microsoft.com")), strOr(a.sni, "www.microsoft.com"), vNonempty) {
+		if !a.askSNI() {
 			return 0
 		}
-		a.sni = inputVal
 	case "3":
 		nodeDef := strOr(a.nodeName, "-")
 		if !a.askInput(fmt.Sprintf("节点名主机名部分，国旗固定（输入 - 或 auto 恢复主机名）[%s]: ", nodeDef), nodeDef, vNonempty) {
 			return 0
 		}
 		if inputVal == "-" || inputVal == "auto" {
-			a.nodeName, a.nodeManual, a.nodeForceAuto, a.nodeLegacy = "", false, true, false
+			a.setNodeName("", false)
 		} else {
-			a.nodeName, a.nodeManual, a.nodeForceAuto, a.nodeLegacy = inputVal, true, false, false
+			a.setNodeName(inputVal, true)
 		}
 	case "4":
 		a.println(" 0. 关闭 CDN  1. 开启/更换优选")
@@ -582,10 +544,9 @@ func (a *app) changeParams() int {
 			a.cdn, a.cdnHost = "", ""
 		} else {
 			a.listCDN()
-			if !a.askInput(fmt.Sprintf("优选序号 1-%d 或域名/IP[:端口] [%s]: ", len(cdnDomains), strOr(a.cdn, "1")), strOr(a.cdn, "1"), vNonempty) {
+			if !a.askCDNChoice() {
 				return 0
 			}
-			a.cdn = inputVal
 			if !a.askInput(fmt.Sprintf("你的 Cloudflare 域名（必填）[%s]: ", a.vlessDomain), a.vlessDomain, vDomain) {
 				return 0
 			}
@@ -651,14 +612,9 @@ func (a *app) changeParams() int {
 			a.hy2Realm = "false"
 		case "3":
 			a.hy2Realm, a.hy2Hopping = "true", ""
-			if !a.askInput(fmt.Sprintf("realm server URL [%s]: ", a.hy2RealmURL), a.hy2RealmURL, vNonempty) {
+			if !a.askRealmCreds() {
 				return 0
 			}
-			a.hy2RealmURL = inputVal
-			if !a.askInput(fmt.Sprintf("realm token [%s]: ", a.hy2RealmToken), a.hy2RealmToken, vNonempty) {
-				return 0
-			}
-			a.hy2RealmToken = inputVal
 			if !a.askInput(fmt.Sprintf("realm_id（回车用 UUID）[%s]: ", a.hy2RealmID), a.hy2RealmID, nil) {
 				return 0
 			}
@@ -712,12 +668,6 @@ func (a *app) changeProtocols() int {
 	if !a.requireInstalled() {
 		return 1
 	}
-	if _, e1 := os.Stat(filepath.Join(a.configDir, "conf/last-args.conf")); e1 != nil {
-		if _, e2 := os.Stat(a.configFile()); e2 != nil {
-			a.printf("找不到现有安装（%s），无法增删协议；请重跑 install。\n", a.configFile())
-			return 1
-		}
-	}
 	a.loadLastArgs()
 	cur := strOr(a.protocols, defaultProtocols())
 	a.println("=== 增加 / 删除协议 ===")
@@ -736,12 +686,12 @@ func (a *app) changeProtocols() int {
 	if a.argo == "" {
 		a.argo = "true"
 	}
-	if strings.Contains(","+newProtos+",", ",vless-ws-tls,") && a.cdn == "" && a.argo != "true" {
+	if hasProto(newProtos, "vless-ws-tls") && a.cdn == "" && a.argo != "true" {
 		if !a.askInput("vless-ws-tls 需要 CDN 或 Argo 才能用，开启 Argo 临时隧道吗 [Y/n]: ", "y", vYN) {
 			return 0
 		}
 		if inputVal == "Y" || inputVal == "y" {
-			a.argo, a.argoDomain, a.argoAuth = "true", "", ""
+			a.setArgoTemp()
 		} else if newProtos == "vless-ws-tls" {
 			a.println("只选 vless-ws-tls 又不开 CDN/Argo 没法生成，已取消。")
 			return 1
@@ -758,75 +708,77 @@ func (a *app) changeProtocols() int {
 	return 0
 }
 
+// systemctlToggle enable/disable --now，失败退 start/stop
+func systemctlToggle(unit string, on bool) {
+	if on {
+		if !cmdOK("systemctl", "enable", "--now", unit) {
+			cmdOK("systemctl", "start", unit)
+		}
+	} else {
+		if !cmdOK("systemctl", "disable", "--now", unit) {
+			cmdOK("systemctl", "stop", unit)
+		}
+	}
+}
+
 func (a *app) toggleService(svc, label string) int {
 	a.checkRoot()
 	a.detectOS()
 	if svc == "argo" {
-		if a.isAlpine() {
-			var names []string
-			for _, n := range []string{"argo", "argo-ws"} {
-				if a.serviceConfigured(n) {
-					names = append(names, n)
-				}
+		alpine := a.isAlpine()
+		var names []string
+		for _, n := range []string{"argo", "argo-ws"} {
+			configured := a.serviceConfigured(n)
+			if !alpine {
+				_, err := os.Stat(filepath.Join(a.systemdDir, n+".service"))
+				configured = err == nil
 			}
-			if len(names) == 0 {
-				a.println("Argo 还没有配置，请先用 sb -d 开启 Argo（或重跑 install，默认开临时隧道）。")
-				return 1
-			}
-			anyActive := false
-			for _, n := range names {
-				if a.manualRunning(n) {
-					anyActive = true
-				}
-			}
-			if anyActive {
-				for _, n := range names {
-					a.manualStop(n, n)
-				}
-				a.println("Argo 已停止（sb-agent 保持运行，统计/本地订阅不受影响）")
-			} else {
-				if a.serviceConfigured("agent") {
-					a.manualStart("agent", "sb-agent 守护进程")
-				}
-				for _, n := range names {
-					a.manualStart(n, n)
-				}
-				a.println("Argo 已启动")
-			}
-			return 0
-		}
-		var units []string
-		for _, u := range []string{"argo", "argo-ws"} {
-			if _, err := os.Stat(filepath.Join(a.systemdDir, u+".service")); err == nil {
-				units = append(units, u)
+			if configured {
+				names = append(names, n)
 			}
 		}
-		if len(units) == 0 {
-			a.println("Argo 还没有配置，请先用 sb -d 开启 Argo。")
+		if len(names) == 0 {
+			msg := "Argo 还没有配置，请先用 sb -d 开启 Argo"
+			if alpine {
+				msg += "（或重跑 install，默认开临时隧道）"
+			}
+			a.println(msg + "。")
 			return 1
 		}
+		active := func(n string) bool {
+			if alpine {
+				return a.manualRunning(n)
+			}
+			return a.serviceActive(n)
+		}
 		anyActive := false
-		for _, u := range units {
-			if a.serviceActive(u) {
+		for _, n := range names {
+			if active(n) {
 				anyActive = true
 			}
 		}
 		if anyActive {
-			for _, u := range units {
-				if !cmdOK("systemctl", "disable", "--now", u) {
-					cmdOK("systemctl", "stop", u)
+			for _, n := range names {
+				if alpine {
+					a.manualStop(n, n)
+				} else {
+					systemctlToggle(n, false)
 				}
 			}
 			a.println("Argo 已停止（sb-agent 保持运行，统计/本地订阅不受影响）")
 		} else {
-			if _, err := os.Stat(filepath.Join(a.systemdDir, "sing-box-agent.service")); err == nil {
-				if !cmdOK("systemctl", "enable", "--now", "sing-box-agent") {
-					cmdOK("systemctl", "start", "sing-box-agent")
+			if alpine {
+				if a.serviceConfigured("agent") {
+					a.manualStart("agent", "sb-agent 守护进程")
 				}
+			} else if _, err := os.Stat(filepath.Join(a.systemdDir, "sing-box-agent.service")); err == nil {
+				systemctlToggle("sing-box-agent", true)
 			}
-			for _, u := range units {
-				if !cmdOK("systemctl", "enable", "--now", u) {
-					cmdOK("systemctl", "start", u)
+			for _, n := range names {
+				if alpine {
+					a.manualStart(n, n)
+				} else {
+					systemctlToggle(n, true)
 				}
 			}
 			a.println("Argo 已启动")
@@ -850,14 +802,10 @@ func (a *app) toggleService(svc, label string) int {
 		return 0
 	}
 	if a.serviceActive(svc) {
-		if !cmdOK("systemctl", "disable", "--now", svc) {
-			cmdOK("systemctl", "stop", svc)
-		}
+		systemctlToggle(svc, false)
 		a.printf("%s 已停止\n", label)
 	} else {
-		if !cmdOK("systemctl", "enable", "--now", svc) {
-			cmdOK("systemctl", "start", svc)
-		}
+		systemctlToggle(svc, true)
 		if a.serviceActive(svc) {
 			a.printf("%s 已启动\n", label)
 		} else {
@@ -868,9 +816,11 @@ func (a *app) toggleService(svc, label string) int {
 	return 0
 }
 
-func (a *app) fastInstall() {
-	if _, err := os.Stat(filepath.Join(a.configDir, "conf/last-args.conf")); err == nil {
-		a.loadLastArgs()
+func (a *app) fastInstall(preloaded bool) {
+	if !preloaded {
+		if _, err := os.Stat(filepath.Join(a.configDir, "conf/last-args.conf")); err == nil {
+			a.loadLastArgs()
+		}
 	}
 	a.println("极速安装：全选 7 协议 + CF443系端口 + Argo（默认临时隧道，WS 靠它连通），其余全用默认值。")
 	a.protocols = defaultProtocols()
@@ -882,10 +832,10 @@ func (a *app) fastInstall() {
 		a.argo = "true"
 		a.printf("沿用已配置的 Argo 固定隧道（%s），不换临时隧道。\n", a.argoDomain)
 	} else {
-		a.argo, a.argoDomain, a.argoAuth = "true", "", ""
+		a.setArgoTemp()
 	}
 	a.subscribe, a.subscribeArgo, a.dynamicSub, a.stats, a.hy2Realm = "true", "true", "false", "true", "false"
-	a.nodeName, a.nodeManual, a.nodeForceAuto, a.nodeLegacy = "", false, true, false
+	a.setNodeName("", false)
 	a.doInstall()
 }
 
@@ -909,11 +859,11 @@ func (a *app) customInstall() {
 		return
 	}
 	a.protocols, _ = lettersToProtocols(inputVal)
-	hasWS := strings.Contains(","+a.protocols+",", ",vless-ws-tls,")
+	hasWS := hasProto(a.protocols, "vless-ws-tls")
 	step++
 	a.println("")
 	a.printf("[步骤 %d] 端口\n", step)
-	a.println("  1. CF443系默认（xtls/hy2 443、tuic/anytls 8443、ws 2096、naive 2083、snell 2053）")
+	a.println("  1. " + cf443Label + "")
 	a.println("  2. 手动指定（逗号分隔，与协议顺序对齐，空位=默认）")
 	defChoice, curPorts := "1", ""
 	if a.ports != "" {
@@ -966,10 +916,9 @@ func (a *app) customInstall() {
 			}
 			a.vlessDomain = inputVal
 			a.listCDN()
-			if !a.askInput(fmt.Sprintf("优选序号 1-%d 或域名/IP[:端口] [%s]: ", len(cdnDomains), strOr(a.cdn, "1")), strOr(a.cdn, "1"), vNonempty) {
+			if !a.askCDNChoice() {
 				return
 			}
-			a.cdn = inputVal
 			break
 		}
 		a.cdn = ""
@@ -1014,7 +963,7 @@ func (a *app) customInstall() {
 	} else {
 		a.portMap = ""
 	}
-	if strings.Contains(","+a.protocols+",", ",hysteria2,") {
+	if hasProto(a.protocols, "hysteria2") {
 		step++
 		a.println("")
 		a.printf("[步骤 %d] Hy2 Realm 打洞（无公网入口/NAT 机器用，有公网入口回车跳过）\n", step)
@@ -1027,14 +976,9 @@ func (a *app) customInstall() {
 		}
 		if inputVal == "y" || inputVal == "Y" {
 			a.hy2Realm, a.hy2Hopping = "true", ""
-			if !a.askInput(fmt.Sprintf("realm server URL [%s]: ", a.hy2RealmURL), a.hy2RealmURL, vNonempty) {
+			if !a.askRealmCreds() {
 				return
 			}
-			a.hy2RealmURL = inputVal
-			if !a.askInput(fmt.Sprintf("realm token [%s]: ", a.hy2RealmToken), a.hy2RealmToken, vNonempty) {
-				return
-			}
-			a.hy2RealmToken = inputVal
 		} else {
 			a.hy2Realm = "false"
 		}
@@ -1049,11 +993,10 @@ func (a *app) customInstall() {
 	if !a.askInput(fmt.Sprintf("节点名主机名部分，国旗固定（回车用主机名）[%s]: ", nodeDef), nodeDef, vNonempty) {
 		return
 	}
-	a.nodeName, a.nodeManual, a.nodeForceAuto, a.nodeLegacy = inputVal, true, false, false
-	if !a.askInput(fmt.Sprintf("SNI [%s]: ", strOr(a.sni, "www.microsoft.com")), strOr(a.sni, "www.microsoft.com"), vNonempty) {
+	a.setNodeName(inputVal, true)
+	if !a.askSNI() {
 		return
 	}
-	a.sni = inputVal
 	a.println("")
 	a.println("=== 汇总确认 ===")
 	a.printf("协议：%s\n", a.protocols)
@@ -1137,7 +1080,7 @@ func (a *app) portMapWizard() int {
 			protos = append(protos, norm)
 		}
 	}
-	a.println("内网监听端口：1. CF443系默认（xtls/hy2 443、tuic/anytls 8443、ws 2096、naive 2083、snell 2053）")
+	a.println("内网监听端口：1. " + cf443Label + "")
 	a.println("              2. 手动指定（逗号分隔，与协议顺序对齐，空位=默认）")
 	layoutInput, _ := a.readLine("请选择 [1]: ")
 	if layoutInput == "" {
@@ -1287,7 +1230,7 @@ func (a *app) mainMenu() {
 		}
 		switch choice {
 		case "1":
-			a.fastInstall()
+			a.fastInstall(false)
 		case "2":
 			a.customInstall()
 		case "3":
@@ -1400,6 +1343,15 @@ func (a *app) doUpdate() int {
 				bak = f.Name()
 			}
 		}
+		restoreBak := func(msg string) {
+			if bak != "" {
+				if data, err := os.ReadFile(bak); err == nil && len(data) > 0 {
+					os.WriteFile(a.binPath, data, 0o755)
+					a.warnf(msg, strOr(installed, "未知"))
+				}
+				os.Remove(bak)
+			}
+		}
 		kind := "稳定版"
 		if strings.Contains(latest, "-") {
 			kind = "预发布版"
@@ -1412,28 +1364,12 @@ func (a *app) doUpdate() int {
 			if a.installSingbox(stable) {
 				a.logf("已回退到 sing-box 稳定版 v%s", a.installedVersion())
 			} else {
-				if bak != "" {
-					if data, err := os.ReadFile(bak); err == nil && len(data) > 0 {
-						os.WriteFile(a.binPath, data, 0o755)
-						a.warnf("回退稳定版也失败，已恢复更新前的二进制 v%s", strOr(installed, "未知"))
-					}
-				}
-				if bak != "" {
-					os.Remove(bak)
-				}
+				restoreBak("回退稳定版也失败，已恢复更新前的二进制 v%s")
 				a.errf("sing-box 更新失败且回退失败，请检查网络后重跑 sb -v")
 				return 1
 			}
 		} else {
-			if bak != "" {
-				if data, err := os.ReadFile(bak); err == nil && len(data) > 0 {
-					os.WriteFile(a.binPath, data, 0o755)
-					a.warnf("已恢复更新前的二进制 v%s", strOr(installed, "未知"))
-				}
-			}
-			if bak != "" {
-				os.Remove(bak)
-			}
+			restoreBak("已恢复更新前的二进制 v%s")
 			a.errf("sing-box 更新到 v%s 失败，请检查网络后重跑 sb -v", latest)
 			return 1
 		}
@@ -1475,7 +1411,8 @@ func (a *app) doUninstall() {
 			a.openrcRemove(n)
 		}
 	}
-	for _, u := range []string{"sing-box", "argo", "argo-temp-watch", "argo-ws-temp-watch", "argo-sub-temp-watch", "argo-ws", "argo-subscribe", "sing-box-subscribe", "sing-box-stats", "sing-box-agent"} {
+	systemdUnits := []string{"sing-box", "argo", "argo-temp-watch", "argo-ws-temp-watch", "argo-sub-temp-watch", "argo-ws", "argo-subscribe", "sing-box-subscribe", "sing-box-stats", "sing-box-agent"}
+	for _, u := range systemdUnits {
 		cmdOK("systemctl", "stop", u)
 		cmdOK("systemctl", "disable", u)
 	}
@@ -1489,7 +1426,7 @@ func (a *app) doUninstall() {
 	default:
 		os.Remove(a.binPath)
 	}
-	for _, u := range []string{"sing-box", "argo", "argo-temp-watch", "argo-ws-temp-watch", "argo-sub-temp-watch", "argo-ws", "argo-subscribe", "sing-box-subscribe", "sing-box-stats", "sing-box-agent"} {
+	for _, u := range systemdUnits {
 		os.Remove(filepath.Join(a.systemdDir, u+".service"))
 	}
 	// 完全清除在下方 rm -rf configDir 一并完成（含旧清单文件）
@@ -1513,9 +1450,9 @@ func (a *app) doUninstall() {
 			case "sysctl":
 				key, existed, orig := parts[1], parts[2], parts[3]
 				optVal := ""
-				for i, k := range sysctlKeys {
-					if k == key {
-						optVal = sysctlVals[i]
+				for _, kv := range sysctlPairs {
+					if kv.key == key {
+						optVal = kv.val
 					}
 				}
 				if existed == "1" && orig == optVal {
@@ -1590,7 +1527,6 @@ func (a *app) doStatus() {
 		// bash 原版：systemctl status 失败走 || echo
 		a.println("systemd 未运行 sing-box")
 	}
-	_ = time.Now
 }
 
 // runCLI 入口分发，返回退出码
@@ -1602,7 +1538,7 @@ func runCLI(args []string) int {
 	case "menu":
 		a.mainMenu()
 	case "fast":
-		a.fastInstall()
+		a.fastInstall(true)
 	case "nodes":
 		return a.showNodes()
 	case "stats":
