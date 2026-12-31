@@ -53,6 +53,12 @@ type genParams struct {
 	CDNHost         string     `json:"cdn_host"`
 	CDNPort         int        `json:"cdn_port"`
 	VlessDomain     string     `json:"vless_domain"`
+	// 阶段 4：模板注入 / info 全文 / 服务端 config 组装
+	TemplateFile string   `json:"template_file"`
+	StatsEnabled bool     `json:"stats_enabled"`
+	StatsSecret  string   `json:"stats_secret"`
+	StatsPort    int      `json:"stats_port"`
+	Info         *genInfo `json:"info"`
 }
 
 type genOut struct {
@@ -92,10 +98,7 @@ func runGen(args []string) error {
 			return err
 		}
 	}
-	if err := os.WriteFile(filepath.Join(*outDir, "links.txt"), []byte(strings.Join(g.links, "\n")+"\n"), 0o600); err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(*outDir, "info.txt"), []byte(g.info.String()), 0o600)
+	return g.writeGenExtras()
 }
 
 func (g *genOut) writeJSON(name string, v any) error {
