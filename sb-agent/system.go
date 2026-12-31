@@ -49,9 +49,7 @@ func (a *app) checkRoot() {
 		os.Exit(1)
 	}
 	os.MkdirAll(filepath.Dir(a.logFile), 0o755)
-	for _, d := range []string{"conf", "sub", "cert", "log"} {
-		os.MkdirAll(filepath.Join(a.configDir, d), 0o755)
-	}
+	a.ensureDirs()
 	if f, err := os.OpenFile(a.logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
 		f.Close()
 	}
@@ -126,27 +124,30 @@ func isMusl() bool {
 }
 
 func (a *app) installDeps() {
-	a.infof("安装依赖：curl jq tar openssl...")
+	a.infof("安装依赖：curl openssl...")
 	switch a.pkg {
 	case "deb":
 		runCmd("apt-get", "update", "-qq")
-		runCmd("apt-get", "install", "-y", "-qq", "curl", "jq", "tar", "openssl", "ca-certificates")
+		runCmd("apt-get", "install", "-y", "-qq", "curl", "openssl", "ca-certificates")
 	case "rpm":
-		if runCmd("dnf", "install", "-y", "-q", "curl", "jq", "tar", "openssl", "ca-certificates") != nil {
-			runCmd("yum", "install", "-y", "-q", "curl", "jq", "tar", "openssl", "ca-certificates")
+		if runCmd("dnf", "install", "-y", "-q", "curl", "openssl", "ca-certificates") != nil {
+			runCmd("yum", "install", "-y", "-q", "curl", "openssl", "ca-certificates")
 		}
 	case "apk":
-		runCmd("apk", "add", "--no-cache", "bash", "curl", "jq", "tar", "openssl", "ca-certificates", "openrc")
+		runCmd("apk", "add", "--no-cache", "bash", "curl", "openssl", "ca-certificates", "openrc")
 	case "arch":
-		runCmd("pacman", "-Sy", "--noconfirm", "curl", "jq", "tar", "openssl", "ca-certificates")
+		runCmd("pacman", "-Sy", "--noconfirm", "curl", "openssl", "ca-certificates")
 	default:
-		a.warnf("未知包管理器，请手动确保 curl / jq / tar 已安装")
+		a.warnf("未知包管理器，请手动确保 curl / openssl 已安装")
 	}
 }
 
 // ---------- 安装状态记录 ----------
-var sysctlKeys = []string{"net.core.default_qdisc", "net.ipv4.tcp_congestion_control", "net.ipv4.tcp_fastopen", "net.core.rmem_max", "net.core.wmem_max", "fs.file-max"}
-var sysctlVals = []string{"fq", "bbr", "3", "16777216", "16777216", "1000000"}
+var sysctlPairs = []struct{ key, val string }{
+	{"net.core.default_qdisc", "fq"}, {"net.ipv4.tcp_congestion_control", "bbr"},
+	{"net.ipv4.tcp_fastopen", "3"}, {"net.core.rmem_max", "16777216"},
+	{"net.core.wmem_max", "16777216"}, {"fs.file-max", "1000000"},
+}
 
 func (a *app) installStateFile() string { return filepath.Join(a.configDir, ".install-state") }
 func (a *app) stateRecorded(prefix string) bool {
@@ -162,9 +163,7 @@ func (a *app) stateRecorded(prefix string) bool {
 	return false
 }
 func (a *app) stateAppend(line string) {
-	for _, d := range []string{"conf", "sub", "cert", "log"} {
-		os.MkdirAll(filepath.Join(a.configDir, d), 0o755)
-	}
+	a.ensureDirs()
 	f, err := os.OpenFile(a.installStateFile(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return
@@ -179,7 +178,8 @@ func (a *app) recordSysctlState() {
 	}
 	data, _ := os.ReadFile(a.sysctlConf)
 	lines := strings.Split(string(data), "\n")
-	for _, key := range sysctlKeys {
+	for _, kv := range sysctlPairs {
+		key := kv.key
 		val, found := "", false
 		re := regexp.MustCompile(`^\s*` + regexp.QuoteMeta(key) + `=`)
 		for _, line := range lines {
@@ -229,10 +229,10 @@ func (a *app) optimizeSystem() {
 	content := string(data)
 	if !strings.Contains(content, "net.core.default_qdisc=fq") {
 		var add strings.Builder
-		for i, key := range sysctlKeys {
-			re := regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(key) + `=` + regexp.QuoteMeta(sysctlVals[i]) + `$`)
+		for _, kv := range sysctlPairs {
+			re := regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(kv.key) + `=` + regexp.QuoteMeta(kv.val) + `$`)
 			if !re.MatchString(content) {
-				fmt.Fprintf(&add, "%s=%s\n", key, sysctlVals[i])
+				fmt.Fprintf(&add, "%s=%s\n", kv.key, kv.val)
 			}
 		}
 		if f, err := os.OpenFile(a.sysctlConf, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
@@ -296,53 +296,61 @@ func maxVersion(vs []string) string {
 	sort.Slice(vs, func(i, j int) bool { return versionCompare(vs[i], vs[j]) < 0 })
 	return vs[len(vs)-1]
 }
+
+var (
+	atomTagRe    = regexp.MustCompile(`releases/tag/v([0-9][^"<]*)`)
+	apiTagRe     = regexp.MustCompile(`"tag_name":\s*"v([^"]*)"`)
+	stableVerRe  = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+	anyVerRe     = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`)
+	versionNumRe = regexp.MustCompile(`[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?`)
+)
+
 func (a *app) atomVersions(stableOnly bool) []string {
 	body := a.httpGet("https://github.com/SagerNet/sing-box/releases.atom", 10*time.Second)
+	re := anyVerRe
+	if stableOnly {
+		re = stableVerRe
+	}
 	var out []string
-	for _, m := range regexp.MustCompile(`releases/tag/v([0-9][^"<]*)`).FindAllStringSubmatch(body, -1) {
-		v := m[1]
-		if stableOnly {
-			if regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`).MatchString(v) {
-				out = append(out, v)
-			}
-		} else if regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`).MatchString(v) {
-			out = append(out, v)
+	for _, m := range atomTagRe.FindAllStringSubmatch(body, -1) {
+		if re.MatchString(m[1]) {
+			out = append(out, m[1])
 		}
 	}
 	return out
 }
-func (a *app) getLatestStable() string {
-	if v := maxVersion(a.atomVersions(true)); v != "" {
+
+// latestVersion atom 优先、API 兜底；stableOnly 只认正式版
+func (a *app) latestVersion(stableOnly bool) string {
+	if v := maxVersion(a.atomVersions(stableOnly)); v != "" {
 		return v
 	}
-	body := a.httpGet("https://api.github.com/repos/SagerNet/sing-box/releases/latest", 15*time.Second)
-	if m := regexp.MustCompile(`"tag_name":\s*"v([^"]*)"`).FindStringSubmatch(body); m != nil &&
-		regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`).MatchString(m[1]) {
-		return m[1]
-	}
-	a.warnf("atom 和 API 都抓不到最新稳定版，用 fallback：v%s", fallbackVersion)
-	return fallbackVersion
-}
-func (a *app) getLatestAny() string {
-	if v := maxVersion(a.atomVersions(false)); v != "" {
-		return v
+	if stableOnly {
+		body := a.httpGet("https://api.github.com/repos/SagerNet/sing-box/releases/latest", 15*time.Second)
+		if m := apiTagRe.FindStringSubmatch(body); m != nil && stableVerRe.MatchString(m[1]) {
+			return m[1]
+		}
+		a.warnf("atom 和 API 都抓不到最新稳定版，用 fallback：v%s", fallbackVersion)
+		return fallbackVersion
 	}
 	body := a.httpGet("https://api.github.com/repos/SagerNet/sing-box/releases?per_page=20", 15*time.Second)
 	var out []string
-	for _, m := range regexp.MustCompile(`"tag_name":\s*"v([^"]*)"`).FindAllStringSubmatch(body, -1) {
-		if regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`).MatchString(m[1]) {
+	for _, m := range apiTagRe.FindAllStringSubmatch(body, -1) {
+		if anyVerRe.MatchString(m[1]) {
 			out = append(out, m[1])
 		}
 	}
 	return maxVersion(out)
 }
+func (a *app) getLatestStable() string { return a.latestVersion(true) }
+func (a *app) getLatestAny() string    { return a.latestVersion(false) }
 func (a *app) installedVersion() string {
 	if st, err := os.Stat(a.binPath); err != nil || st.Mode()&0o111 == 0 {
 		return ""
 	}
 	out := cmdOut(a.binPath, "version")
 	first := strings.SplitN(out, "\n", 2)[0]
-	if m := regexp.MustCompile(`[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?`).FindString(first); m != "" {
+	if m := versionNumRe.FindString(first); m != "" {
 		return m
 	}
 	return ""
@@ -456,34 +464,21 @@ func (a *app) installSingboxTar(version, workDir string) bool {
 	tr := tar.NewReader(gz)
 	for {
 		hdr, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
 		if err != nil {
 			return false
 		}
-		if hdr.Typeflag != tar.TypeReg {
+		if hdr.Name != base+"/sing-box" || hdr.Typeflag != tar.TypeReg {
 			continue
 		}
-		target := filepath.Join(workDir, hdr.Name)
-		if !strings.HasPrefix(target, workDir) {
-			continue
-		}
-		os.MkdirAll(filepath.Dir(target), 0o755)
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, os.FileMode(hdr.Mode))
+		os.MkdirAll(filepath.Dir(a.binPath), 0o755)
+		out, err := os.OpenFile(a.binPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
 		if err != nil {
 			return false
 		}
-		io.Copy(out, tr)
+		_, err = io.Copy(out, tr)
 		out.Close()
+		return err == nil
 	}
-	src := filepath.Join(workDir, base, "sing-box")
-	data, err := os.ReadFile(src)
-	if err != nil {
-		return false
-	}
-	os.MkdirAll(filepath.Dir(a.binPath), 0o755)
-	return os.WriteFile(a.binPath, data, 0o755) == nil
 }
 
 func (a *app) verifySingboxBin() bool {
@@ -587,28 +582,20 @@ func (a *app) ensureCert200() string {
 	key := filepath.Join(a.configDir, "cert/key.pem")
 	sni := strOr(a.sni, "www.microsoft.com")
 	need := false
-	data, err := os.ReadFile(cert200)
-	if err != nil {
+	if c := parseCertFile(cert200); c == nil {
 		need = true
 	} else {
-		block, _ := pem.Decode(data)
-		if block == nil {
+		if time.Now().After(c.NotAfter) {
 			need = true
-		} else if c, err := x509.ParseCertificate(block.Bytes); err != nil {
+		}
+		sanOK := false
+		for _, d := range c.DNSNames {
+			if d == sni {
+				sanOK = true
+			}
+		}
+		if !sanOK {
 			need = true
-		} else {
-			if time.Now().After(c.NotAfter) {
-				need = true
-			}
-			sanOK := false
-			for _, d := range c.DNSNames {
-				if d == sni {
-					sanOK = true
-				}
-			}
-			if !sanOK {
-				need = true
-			}
 		}
 	}
 	if need {
@@ -619,17 +606,24 @@ func (a *app) ensureCert200() string {
 	}
 	return cert200
 }
-func certPins(certPath string) (string, string) {
-	data, err := os.ReadFile(certPath)
+func parseCertFile(path string) *x509.Certificate {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return "", ""
+		return nil
 	}
 	block, _ := pem.Decode(data)
 	if block == nil {
-		return "", ""
+		return nil
 	}
 	c, err := x509.ParseCertificate(block.Bytes)
 	if err != nil {
+		return nil
+	}
+	return c
+}
+func certPins(certPath string) (string, string) {
+	c := parseCertFile(certPath)
+	if c == nil {
 		return "", ""
 	}
 	spki := sha256.Sum256(c.RawSubjectPublicKeyInfo)
@@ -663,41 +657,18 @@ func addIptablesRule(proto, dport string) {
 	cmdOK("iptables", "-A", "INPUT", "-p", proto, "--dport", dport, "-j", "ACCEPT")
 }
 func (a *app) openFirewall(port, proto string) {
-	if proto == "" {
-		proto = "both"
-	}
-	if proto == "tcp" || proto == "both" {
-		a.recordFWState("tcp", port)
-	}
-	if proto == "udp" || proto == "both" {
-		a.recordFWState("udp", port)
-	}
+	a.recordFWState(proto, port)
 	if lookPath("ufw") && strings.Contains(cmdOut("ufw", "status"), "Status: active") {
-		if proto == "tcp" || proto == "both" {
-			cmdOK("ufw", "allow", port+"/tcp")
-		}
-		if proto == "udp" || proto == "both" {
-			cmdOK("ufw", "allow", port+"/udp")
-		}
+		cmdOK("ufw", "allow", port+"/"+proto)
 		a.infof("ufw 已放行 %s/%s", port, proto)
 	} else if lookPath("firewall-cmd") && strings.Contains(cmdOut("firewall-cmd", "--state"), "running") {
-		if proto == "tcp" || proto == "both" {
-			cmdOK("firewall-cmd", "--permanent", "--add-port="+port+"/tcp")
-		}
-		if proto == "udp" || proto == "both" {
-			cmdOK("firewall-cmd", "--permanent", "--add-port="+port+"/udp")
-		}
+		cmdOK("firewall-cmd", "--permanent", "--add-port="+port+"/"+proto)
 		cmdOK("firewall-cmd", "--reload")
 		a.infof("firewalld 已放行 %s/%s", port, proto)
 	} else {
 		a.infof("未检测到启用中的防火墙，尝试 iptables 直插")
 	}
-	if proto == "tcp" || proto == "both" {
-		addIptablesRule("tcp", port)
-	}
-	if proto == "udp" || proto == "both" {
-		addIptablesRule("udp", port)
-	}
+	addIptablesRule(proto, port)
 }
 func (a *app) openProtocolFirewall(proto string, port int) {
 	if proto == "vless-ws-tls" {
@@ -741,8 +712,11 @@ func (a *app) clearHoppingRedirect() {
 		os.Remove(state)
 	}
 }
+
+var hoppingRe = regexp.MustCompile(`^[0-9]+:[0-9]+$`)
+
 func (a *app) setupHoppingRedirect(rng string, port int) {
-	if !regexp.MustCompile(`^[0-9]+:[0-9]+$`).MatchString(rng) {
+	if !hoppingRe.MatchString(rng) {
 		a.warnf("端口跳跃范围格式不对（应为 起:止，如 50000:51000）：%s，跳过重定向", rng)
 		return
 	}
@@ -759,9 +733,7 @@ func (a *app) setupHoppingRedirect(rng string, port int) {
 		}
 	}
 	if ok {
-		for _, d := range []string{"conf", "sub", "cert", "log"} {
-			os.MkdirAll(filepath.Join(a.configDir, d), 0o755)
-		}
+		a.ensureDirs()
 		os.WriteFile(filepath.Join(a.configDir, "hy2-hopping.state"), []byte(fmt.Sprintf("%s %d\n", rng, port)), 0o644)
 		a.logf("Hy2 端口跳跃已启用：UDP %s -> %d（nat REDIRECT，重启后需重新生成配置恢复）", rng, port)
 	} else {
@@ -885,7 +857,6 @@ func (a *app) manualStart(name, label string) bool {
 		return true
 	}
 	a.legacyPIDStop(name)
-	os.Remove(filepath.Join(a.configDir, name+".pid"))
 	os.Remove(filepath.Join(a.configDir, "run-"+name+".sh"))
 	if cmdOK("rc-service", svc, "start") {
 		time.Sleep(time.Second)
@@ -905,7 +876,6 @@ func (a *app) manualStop(name, label string) {
 		a.printf("%s 已停止（pid %s）\n", label, pid)
 	}
 	a.legacyPIDStop(name)
-	os.Remove(filepath.Join(a.configDir, name+".pid"))
 }
 func (a *app) manualRestart(name, label string) bool {
 	a.manualStop(name, label)
@@ -917,10 +887,8 @@ func (a *app) alpineNote() string {
 func (a *app) serviceActive(name string) bool {
 	if a.isAlpine() {
 		switch name {
-		case "sing-box", "argo", "argo-ws", "argo-subscribe":
+		case "sing-box", "argo", "argo-ws":
 			return a.manualRunning(name)
-		case "sing-box-agent":
-			return a.manualRunning("agent")
 		}
 		return false
 	}
@@ -962,9 +930,7 @@ func (a *app) resolveAgentMode() {
 		if !cmdOK(cand, "--version") {
 			continue
 		}
-		for _, d := range []string{"conf", "sub", "cert", "log"} {
-			os.MkdirAll(filepath.Join(a.configDir, d), 0o755)
-		}
+		a.ensureDirs()
 		dest := filepath.Join(a.configDir, "sb-agent")
 		candReal, _ := filepath.EvalSymlinks(cand)
 		destReal, _ := filepath.EvalSymlinks(dest)
@@ -981,9 +947,7 @@ func (a *app) resolveAgentMode() {
 	if a.agentURL != "" {
 		url := strings.ReplaceAll(a.agentURL, "{arch}", arch)
 		a.infof("下载 sb-agent（%s）...", arch)
-		for _, d := range []string{"conf", "sub", "cert", "log"} {
-			os.MkdirAll(filepath.Join(a.configDir, d), 0o755)
-		}
+		a.ensureDirs()
 		dest := filepath.Join(a.configDir, "sb-agent")
 		if a.downloadBinary(url, dest, verifyExecVersion) {
 			a.agentBin = dest
@@ -1008,6 +972,10 @@ func (a *app) agentNeeded() bool {
 		(a.argoType == "token" && a.argoEnabled)
 }
 func (a *app) cleanupLegacy() {
+	if a.legacyCleaned {
+		return
+	}
+	a.legacyCleaned = true
 	pairs := [][2]string{
 		{"subscribe", "sing-box-subscribe"}, {"stats", "sing-box-stats"},
 		{"argo-ws-temp-watch", "argo-ws-temp-watch"}, {"argo-sub-temp-watch", "argo-sub-temp-watch"},
@@ -1019,8 +987,10 @@ func (a *app) cleanupLegacy() {
 			a.openrcRemove(p[0])
 		}
 		a.removeServiceUnit(p[1])
-		os.Remove(filepath.Join(a.configDir, "run-"+p[0]+".sh"))
-		os.Remove(filepath.Join(a.configDir, p[0]+".pid"))
+		if !a.isAlpine() {
+			os.Remove(filepath.Join(a.configDir, "run-"+p[0]+".sh"))
+			os.Remove(filepath.Join(a.configDir, p[0]+".pid"))
+		}
 	}
 	for _, f := range []string{"subscribe-server.py", "stats-sampler.py", "argo-ws-temp-watch.sh", "argo-sub-temp-watch.sh"} {
 		os.Remove(filepath.Join(a.configDir, f))
@@ -1061,49 +1031,49 @@ func (a *app) setupAgentService() {
 		a.agentBin, a.configDir, agentPort, subscribePort, argoOriginPort, metricsPortWS, statsPort,
 		a.subscribeEnabled, a.argoEnabled, watch, strOr(a.stats, "true"), restartCmd, serverIP, strOr(a.dynamicSub, "false"))
 	a.registerService("agent", "sb-agent 守护进程", agentCmd)
+	if a.restartRegisteredService("agent", "sb-agent 守护进程", "sing-box-agent") && !a.isAlpine() {
+		a.logf("sb-agent 已启动（sing-box-agent.service，分流 127.0.0.1:%d）", agentPort)
+	}
+}
+
+// restartRegisteredService 重启已注册服务（Alpine OpenRC / systemd）
+func (a *app) restartRegisteredService(key, label, unit string) bool {
 	if a.isAlpine() {
-		if !a.manualRestart("agent", "sb-agent 守护进程") {
-			a.warnf("sb-agent 启动失败，看日志：tail -n 20 %s/log/agent.log", a.configDir)
+		if !a.manualRestart(key, label) {
+			a.warnf("%s 启动失败，看日志：tail -n 20 %s/log/%s.log", label, a.configDir, key)
+			return false
 		}
-		return
+		return true
 	}
-	if !cmdOK("systemctl", "restart", "sing-box-agent") && !cmdOK("systemctl", "start", "sing-box-agent") {
-		a.warnf("sb-agent 启动失败，请用 systemctl status sing-box-agent 查看")
-		return
+	if !cmdOK("systemctl", "restart", unit) && !cmdOK("systemctl", "start", unit) {
+		a.warnf("%s 启动失败，请用 systemctl status %s 查看", label, unit)
+		return false
 	}
-	a.logf("sb-agent 已启动（sing-box-agent.service，分流 127.0.0.1:%d）", agentPort)
+	return true
+}
+
+// removeService 停用并移除服务（OpenRC + systemd 两套都清，兼容残留）
+func (a *app) removeService(key, label, unit string) {
+	if a.isAlpine() {
+		a.manualStop(key, label)
+		a.openrcRemove(key)
+	}
+	a.removeServiceUnit(unit)
 }
 func (a *app) removeAgentService() {
-	if a.isAlpine() {
-		a.manualStop("agent", "sb-agent 守护进程")
-		a.openrcRemove("agent")
-	}
-	a.removeServiceUnit("sing-box-agent")
-	os.Remove(filepath.Join(a.configDir, "run-agent.sh"))
-	os.Remove(filepath.Join(a.configDir, "agent.pid"))
+	a.removeService("agent", "sb-agent 守护进程", "sing-box-agent")
 }
-func (a *app) ensureSubscribeToken() {
-	if a.subscribeToken == "" {
-		a.subscribeToken = randHex(16)
+func (a *app) ensureSecretFile(name string, cur *string) {
+	if *cur == "" {
+		*cur = randHex(16)
 	}
-	for _, d := range []string{"conf", "sub", "cert", "log"} {
-		os.MkdirAll(filepath.Join(a.configDir, d), 0o755)
-	}
-	p := filepath.Join(a.configDir, ".subscribe-token")
-	os.WriteFile(p, []byte(a.subscribeToken), 0o600)
+	a.ensureDirs()
+	p := filepath.Join(a.configDir, name)
+	os.WriteFile(p, []byte(*cur), 0o600)
 	os.Chmod(p, 0o600)
 }
-func (a *app) ensureStatsSecret() {
-	if a.statsSecret == "" {
-		a.statsSecret = randHex(16)
-	}
-	for _, d := range []string{"conf", "sub", "cert", "log"} {
-		os.MkdirAll(filepath.Join(a.configDir, d), 0o755)
-	}
-	p := filepath.Join(a.configDir, ".stats-secret")
-	os.WriteFile(p, []byte(a.statsSecret), 0o600)
-	os.Chmod(p, 0o600)
-}
+func (a *app) ensureSubscribeToken() { a.ensureSecretFile(".subscribe-token", &a.subscribeToken) }
+func (a *app) ensureStatsSecret()    { a.ensureSecretFile(".stats-secret", &a.statsSecret) }
 
 // ---------- Argo ----------
 func (a *app) detectArgoType(protocols string) {
@@ -1138,9 +1108,7 @@ func (a *app) detectArgoType(protocols string) {
 			a.errf("Argo Json 里找不到 TunnelID，请检查 --argo-auth 的内容")
 			os.Exit(1)
 		}
-		for _, d := range []string{"conf", "sub", "cert", "log"} {
-			os.MkdirAll(filepath.Join(a.configDir, d), 0o755)
-		}
+		a.ensureDirs()
 		os.WriteFile(filepath.Join(a.configDir, "tunnel.json"), []byte(a.argoAuth), 0o600)
 		os.Chmod(filepath.Join(a.configDir, "tunnel.json"), 0o600)
 		if a.subscribeArgo == "true" {
@@ -1161,7 +1129,7 @@ func (a *app) detectArgoType(protocols string) {
 		a.infof("Argo：Token 模式，订阅走固定域名 %s（面板 ingress 请指向 http://127.0.0.1:%d），ws 走独立临时隧道", a.argoDomain, agentPort)
 	case a.argoAuth == "" && a.argoDomain == "":
 		a.argoType, a.argoDomainEff = "temp", ""
-		a.argoRuns = fmt.Sprintf("%s tunnel --edge-ip-version auto --protocol http2 --no-autoupdate --metrics 127.0.0.1:%d --url http://127.0.0.1:%d", a.cloudflaredBin(), metricsPortWS, agentPort)
+		a.argoRuns = a.tempTunnelCmd()
 		a.infof("Argo：临时隧道模式，域名将从启动日志里抓（trycloudflare.com，每次重启都会变）")
 	case a.argoDomain != "" && a.argoAuth == "":
 		a.errf("给了 --argo-domain 却没给 --argo-auth：固定隧道需要 Json 或 Token 认证；想用临时隧道就别给域名，用 --argo-temp")
@@ -1173,6 +1141,9 @@ func (a *app) detectArgoType(protocols string) {
 	a.argoEnabled = hasWS
 	a.subscribeEnabled = a.subscribeArgo == "true"
 	a.argoTunnel = true
+}
+func (a *app) tempTunnelCmd() string {
+	return fmt.Sprintf("%s tunnel --edge-ip-version auto --protocol http2 --no-autoupdate --metrics 127.0.0.1:%d --url http://127.0.0.1:%d", a.cloudflaredBin(), metricsPortWS, agentPort)
 }
 func (a *app) installCloudflared() bool {
 	if !a.argoTunnel {
@@ -1188,9 +1159,7 @@ func (a *app) installCloudflared() bool {
 		return false
 	}
 	a.infof("下载 cloudflared（Argo 用）...")
-	for _, d := range []string{"conf", "sub", "cert", "log"} {
-		os.MkdirAll(filepath.Join(a.configDir, d), 0o755)
-	}
+	a.ensureDirs()
 	if a.downloadBinary("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-"+cfArch, a.cloudflaredBin(), verifyExecVersion) {
 		a.infof("cloudflared 已安装")
 		return true
@@ -1209,6 +1178,11 @@ func (a *app) setupSubscribeService() {
 	a.cleanupLegacy()
 }
 func (a *app) setupStatsService() {
+	// 调用点恒为 setupArgo 后：隧道开时 setupArgo 已 setupAgentService（含
+	// ensureStatsSecret），此处不重复注册/重启 agent
+	if a.argoTunnel {
+		return
+	}
 	a.resolveAgentMode()
 	if a.stats != "true" {
 		a.cleanupLegacy()
@@ -1219,43 +1193,29 @@ func (a *app) setupStatsService() {
 	a.setupAgentService()
 }
 func (a *app) queryTempDomain() string {
-	body := a.httpGet(fmt.Sprintf("http://127.0.0.1:%d/quicktunnel", metricsPortWS), 3*time.Second)
-	if m := regexp.MustCompile(`[a-zA-Z0-9.-]+\.trycloudflare\.com`).FindString(body); m != "" {
-		return m
+	if d := fetchTempDomainFrom(metricsPortWS); d != "" {
+		return d
+	}
+	if a.isAlpine() {
+		return ""
 	}
 	for _, unit := range []string{"argo", "argo-ws"} {
 		out := cmdOut("journalctl", "-u", unit, "--no-pager", "-n", "500")
-		matches := regexp.MustCompile(`https://([a-zA-Z0-9.-]+\.trycloudflare\.com)`).FindAllStringSubmatch(out, -1)
+		matches := journalTempDomainRe.FindAllStringSubmatch(out, -1)
 		if len(matches) > 0 {
 			return matches[len(matches)-1][1]
 		}
 	}
 	return ""
 }
+
+var journalTempDomainRe = regexp.MustCompile(`https://([a-zA-Z0-9.-]+\.trycloudflare\.com)`)
+
 func (a *app) applyTempDomain(domain string) {
 	if domain == "" {
 		return
 	}
-	oldB, _ := os.ReadFile(filepath.Join(a.configDir, ".argo-domain"))
-	old := strings.TrimSpace(string(oldB))
-	for _, f := range []string{"sub/subscription.txt", "sub/subscription-info.txt", "sub/sing-box.json"} {
-		p := filepath.Join(a.configDir, f)
-		data, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		s := strings.ReplaceAll(string(data), "TRY_CLOUDFLARE_WS", domain)
-		s = strings.ReplaceAll(s, "TRY_CLOUDFLARE_SUB", domain)
-		if old != "" && old != domain {
-			s = strings.ReplaceAll(s, old, domain)
-		}
-		os.WriteFile(p, []byte(s), 0o600)
-	}
-	if data, err := os.ReadFile(filepath.Join(a.configDir, "sub/subscription.txt")); err == nil {
-		os.WriteFile(filepath.Join(a.configDir, "sub/subscription.b64"),
-			[]byte(base64.StdEncoding.EncodeToString(data)), 0o600)
-	}
-	os.WriteFile(filepath.Join(a.configDir, ".argo-domain"), []byte(domain), 0o644)
+	refreshTempDomainFiles(a.configDir, domain)
 	a.argoDomainEff = domain
 }
 func (a *app) fetchTempDomain() {
@@ -1281,24 +1241,12 @@ func (a *app) refreshTempDomainLive() {
 }
 func (a *app) startCloudflaredService(name, cmd, label string) {
 	a.registerService(name, label, cmd)
-	if a.isAlpine() {
-		if !a.manualRestart(name, label) {
-			a.warnf("%s 启动失败，看日志：tail -n 20 %s/log/%s.log", label, a.configDir, name)
-		}
-		return
+	if a.restartRegisteredService(name, label, name) && !a.isAlpine() {
+		a.logf("%s 服务已启动（%s.service）", label, name)
 	}
-	if !cmdOK("systemctl", "restart", name) && !cmdOK("systemctl", "start", name) {
-		a.warnf("%s 服务启动失败，请用 systemctl status %s 查看", name, name)
-		return
-	}
-	a.logf("%s 服务已启动（%s.service）", label, name)
 }
 func (a *app) stopCloudflaredService(name, label string) {
-	if a.isAlpine() {
-		a.manualStop(name, label)
-		a.openrcRemove(name)
-	}
-	a.removeServiceUnit(name)
+	a.removeService(name, label, name)
 }
 func (a *app) setupArgo() {
 	a.resolveAgentMode()
@@ -1330,7 +1278,7 @@ func (a *app) setupArgo() {
 			a.stopCloudflaredService("argo", "Argo 固定隧道（订阅）")
 		}
 		if a.argoEnabled {
-			wsCmd := fmt.Sprintf("%s tunnel --edge-ip-version auto --protocol http2 --no-autoupdate --metrics 127.0.0.1:%d --url http://127.0.0.1:%d", a.cloudflaredBin(), metricsPortWS, agentPort)
+			wsCmd := a.tempTunnelCmd()
 			a.startCloudflaredService("argo-ws", wsCmd, "ws 临时隧道")
 			a.fetchTempDomain()
 		} else {
@@ -1403,19 +1351,43 @@ func fmtBytes(b float64) string {
 	}
 	return fmt.Sprintf("%.2f %s", b, units[i])
 }
+
+type protoRow struct {
+	tag      string
+	up, down int64
+}
+
+// protoRows 按协议行：修复旧状态 "tag\tup\tdown" 键、同 tag 合并、按总量降序
+func protoRows(proto map[string]*protoState) []protoRow {
+	merged := map[string]*protoRow{}
+	for key, v := range proto {
+		tag, up, down := normalizeProtoKey(key, v.Up, v.Down)
+		r := merged[tag]
+		if r == nil {
+			r = &protoRow{tag: tag}
+			merged[tag] = r
+		}
+		r.up += up
+		r.down += down
+	}
+	rows := make([]protoRow, 0, len(merged))
+	for _, r := range merged {
+		rows = append(rows, *r)
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].up+rows[i].down > rows[j].up+rows[j].down })
+	return rows
+}
+
 func (a *app) showStats(action string) int {
 	lastArgs := filepath.Join(a.configDir, "conf/last-args.conf")
-	if _, e1 := os.Stat(lastArgs); e1 != nil {
-		if _, e2 := os.Stat(a.configFile()); e2 != nil {
-			a.println("sing-box 还没有安装，请先安装。")
-			return 1
-		}
-	}
 	if _, err := os.Stat(lastArgs); err == nil {
 		save := a.loadMigrate
 		a.loadMigrate = false
 		a.loadLastArgsFile(lastArgs)
 		a.loadMigrate = save
+	} else if _, err := os.Stat(a.configFile()); err != nil {
+		a.println("sing-box 还没有安装，请先安装。")
+		return 1
 	}
 	// stats 开关以 config 反推为准（与 derive 一致）
 	a.deriveStateFromConfig()
@@ -1441,21 +1413,11 @@ func (a *app) showStats(action string) int {
 	if _, err := os.Stat(agentPath); err == nil {
 		cmdOK(agentPath, "--config-dir", a.configDir, "--stats-port", strconv.Itoa(statsPort), "--once")
 	}
-	secret := strings.TrimSpace(string(secretB))
-	live := ""
-	req, _ := http.NewRequest("GET", fmt.Sprintf("http://127.0.0.1:%d/connections", statsPort), nil)
-	req.Header.Set("Authorization", "Bearer "+secret)
-	if resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req); err == nil {
-		data, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if resp.StatusCode == 200 {
-			live = string(data)
-		}
-	}
+	live, _ := fetchConnections(statsPort, strings.TrimSpace(string(secretB)))
 	a.println("==================================================")
 	a.println(" 流量统计（本地统计，不上报；上传=客户端→服务器，下载=服务器→客户端）")
 	a.println("==================================================")
-	if live == "" {
+	if live == nil {
 		a.printf("sing-box 未运行或统计 API（127.0.0.1:%d）不可达，下面是采样守护最后记录的累计值。\n", statsPort)
 	}
 	stateData, err := os.ReadFile(filepath.Join(a.configDir, ".stats-state.json"))
@@ -1463,61 +1425,28 @@ func (a *app) showStats(action string) int {
 		a.println("还没有采样数据（采样守护刚启动或 sing-box 还没跑起来），稍后再 sb -t。")
 		return 0
 	}
-	var state struct {
-		Since      string  `json:"since"`
-		OffsetUp   float64 `json:"offset_up"`
-		OffsetDown float64 `json:"offset_down"`
-		LastUp     float64 `json:"last_up"`
-		LastDown   float64 `json:"last_down"`
-		Proto      map[string]struct {
-			Up   float64 `json:"up"`
-			Down float64 `json:"down"`
-		} `json:"proto"`
-	}
+	var state statsState
 	json.Unmarshal(stateData, &state)
-	since := state.Since
-	if since == "" {
-		since = "未知"
-	}
+	since := strOr(state.Since, "未知")
 	cumUp := state.OffsetUp + state.LastUp
 	cumDown := state.OffsetDown + state.LastDown
 	a.printf("统计起始：%s（跨 sing-box 重启累计，sb -t reset 重置）\n", since)
-	a.printf("累计上传：%s\n", fmtBytes(cumUp))
-	a.printf("累计下载：%s\n", fmtBytes(cumDown))
-	a.printf("累计合计：%s\n", fmtBytes(cumUp+cumDown))
+	a.printf("累计上传：%s\n", fmtBytes(float64(cumUp)))
+	a.printf("累计下载：%s\n", fmtBytes(float64(cumDown)))
+	a.printf("累计合计：%s\n", fmtBytes(float64(cumUp+cumDown)))
 	activeByTag := map[string]int{}
-	if live != "" {
-		var lv struct {
-			UploadTotal   float64 `json:"uploadTotal"`
-			DownloadTotal float64 `json:"downloadTotal"`
-			Connections   []struct {
-				Metadata struct {
-					Type string `json:"type"`
-				} `json:"metadata"`
-			} `json:"connections"`
-		}
-		json.Unmarshal([]byte(live), &lv)
-		a.printf("本次启动：上传 %s / 下载 %s\n", fmtBytes(lv.UploadTotal), fmtBytes(lv.DownloadTotal))
-		a.printf("当前连接：%d\n", len(lv.Connections))
-		for _, c := range lv.Connections {
-			parts := strings.Split(c.Metadata.Type, "/")
-			activeByTag[parts[len(parts)-1]]++
+	if live != nil {
+		a.printf("本次启动：上传 %s / 下载 %s\n", fmtBytes(float64(live.UploadTotal)), fmtBytes(float64(live.DownloadTotal)))
+		a.printf("当前连接：%d\n", len(live.Connections))
+		for _, c := range live.Connections {
+			activeByTag[connTag(c.Metadata.Type)]++
 		}
 	}
 	a.println("")
 	a.println("按协议累计（采样聚合，连接在采样间隔内关闭会少计最后几秒）：")
 	a.printf("  %-16s %14s %14s %8s\n", "协议", "上传", "下载", "连接")
-	type kv struct {
-		tag      string
-		up, down float64
-	}
-	var rows []kv
-	for tag, v := range state.Proto {
-		rows = append(rows, kv{tag, v.Up, v.Down})
-	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].up+rows[i].down > rows[j].up+rows[j].down })
-	for _, r := range rows {
-		a.printf("  %-16s %14s %14s %8d\n", r.tag, fmtBytes(r.up), fmtBytes(r.down), activeByTag[r.tag])
+	for _, r := range protoRows(state.Proto) {
+		a.printf("  %-16s %14s %14s %8d\n", r.tag, fmtBytes(float64(r.up)), fmtBytes(float64(r.down)), activeByTag[r.tag])
 	}
 	return 0
 }
