@@ -35,35 +35,46 @@ func testParams() genParams {
 func runGenParams(t *testing.T, p genParams) string {
 	t.Helper()
 	dir := t.TempDir()
-	b, _ := json.Marshal(p)
-	pf := filepath.Join(dir, "params.json")
-	if err := os.WriteFile(pf, b, 0o600); err != nil {
-		t.Fatal(err)
+	if p.TemplateFile == "" {
+		p.TemplateFile = filepath.Join(dir, "template.json")
+		if err := os.WriteFile(p.TemplateFile, []byte(embeddedTemplate), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	out := filepath.Join(dir, "out")
-	if err := runGen([]string{"--params", pf, "--out", out}); err != nil {
+	if err := generate(&p, out); err != nil {
 		t.Fatal(err)
 	}
 	return out
 }
 
+func readJSON(t *testing.T, path string) map[string]any {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v map[string]any
+	if err := json.Unmarshal(data, &v); err != nil {
+		t.Fatalf("%s invalid json: %v", path, err)
+	}
+	return v
+}
+
 func TestGenSevenProtocols(t *testing.T) {
 	out := runGenParams(t, testParams())
-	for i := 0; i < 7; i++ {
-		if _, err := os.Stat(filepath.Join(out, "inbound-"+string(rune('0'+i))+".json")); err != nil {
-			t.Errorf("missing inbound-%d: %v", i, err)
-		}
+	cfg := readJSON(t, filepath.Join(out, "config.json"))
+	if inbounds, _ := cfg["inbounds"].([]any); len(inbounds) != 7 {
+		t.Errorf("inbounds = %d, want 7", len(inbounds))
 	}
+	client := readJSON(t, filepath.Join(out, "sing-box.json"))
+	clientText, _ := os.ReadFile(filepath.Join(out, "sing-box.json"))
 	for _, proto := range []string{"xtls-reality", "hysteria2", "tuic", "vless-ws-tls", "anytls-reality", "naive", "snell"} {
-		data, err := os.ReadFile(filepath.Join(out, "outbound-"+proto+".json"))
-		if err != nil {
-			t.Errorf("missing outbound %s", proto)
-			continue
-		}
-		if !json.Valid(data) {
-			t.Errorf("outbound %s invalid json", proto)
+		if !strings.Contains(string(clientText), "-"+proto) {
+			t.Errorf("client config missing outbound %s", proto)
 		}
 	}
+	_ = client
 	links, _ := os.ReadFile(filepath.Join(out, "links.txt"))
 	if n := len(strings.Split(strings.TrimSpace(string(links)), "\n")); n != 8 {
 		t.Errorf("links = %d lines, want 8 (naive x2)", n)
@@ -74,9 +85,7 @@ func TestGenSevenProtocols(t *testing.T) {
 		}
 	}
 	// hy2 客户端带宽与服务端互换
-	var hy2 map[string]any
-	data, _ := os.ReadFile(filepath.Join(out, "outbound-hysteria2.json"))
-	json.Unmarshal(data, &hy2)
+	hy2 := findOutbound(t, out, "hysteria2")
 	if hy2["up_mbps"] != float64(200) || hy2["down_mbps"] != float64(100) {
 		t.Errorf("hy2 bw swap wrong: %v", hy2)
 	}
@@ -102,14 +111,31 @@ func TestGenVariants(t *testing.T) {
 	// realm
 	p.Hy2Realm = true
 	out = runGenParams(t, p)
-	data, _ := os.ReadFile(filepath.Join(out, "outbound-hysteria2.json"))
-	if !strings.Contains(string(data), `"realm"`) || strings.Contains(string(data), `"server"`) {
-		t.Errorf("realm outbound wrong: %s", data)
+	hy2 := findOutbound(t, out, "hysteria2")
+	if _, ok := hy2["realm"]; !ok {
+		t.Errorf("realm outbound missing realm: %v", hy2)
+	}
+	if _, ok := hy2["server"]; ok {
+		t.Errorf("realm outbound should not have server: %v", hy2)
 	}
 	// disabled ws skipped
 	p.Protocols[3].Enabled = false
 	out = runGenParams(t, p)
-	if _, err := os.Stat(filepath.Join(out, "inbound-3.json")); !os.IsNotExist(err) {
-		t.Error("disabled ws should not generate inbound-3")
+	cfg := readJSON(t, filepath.Join(out, "config.json"))
+	if inbounds, _ := cfg["inbounds"].([]any); len(inbounds) != 6 {
+		t.Errorf("disabled ws: inbounds = %d, want 6", len(inbounds))
 	}
+}
+
+func findOutbound(t *testing.T, out, typ string) map[string]any {
+	t.Helper()
+	client := readJSON(t, filepath.Join(out, "sing-box.json"))
+	for _, ov := range client["outbounds"].([]any) {
+		o, _ := ov.(map[string]any)
+		if o["type"] == typ {
+			return o
+		}
+	}
+	t.Fatalf("outbound type %s not found", typ)
+	return nil
 }
