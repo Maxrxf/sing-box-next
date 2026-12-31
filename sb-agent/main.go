@@ -53,7 +53,7 @@ import (
 	"time"
 )
 
-const version = "sb-agent v1.0.0"
+const version = "sb-agent v1.1.0"
 
 type config struct {
 	configDir          string
@@ -79,13 +79,27 @@ type config struct {
 var cfg config
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "gen" {
-		if err := runGen(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "gen:", err)
+	if len(os.Args) > 1 {
+		var err error
+		switch os.Args[1] {
+		case "gen":
+			err = runGen(os.Args[2:])
+		case "svc":
+			err = runSvc(os.Args[2:])
+		case "validate-template":
+			err = runValidateTemplate(os.Args[2:])
+		case "embedded-template":
+			fmt.Fprint(os.Stdout, embeddedTemplate)
+		default:
+			goto daemon
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, os.Args[1]+":", err)
 			os.Exit(1)
 		}
 		return
 	}
+daemon:
 	var showVersion bool
 	flag.StringVar(&cfg.configDir, "config-dir", "/etc/sing-box", "config directory")
 	flag.IntVar(&cfg.dispatchPort, "dispatch-port", 18080, "ws/subscribe dispatch port (tunnel origin)")
