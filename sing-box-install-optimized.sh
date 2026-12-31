@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box 安装脚本 v6.39 —— 基于 fscarmen/sing-box 的 sing-box.sh 修改，只保留七个协议
+# sing-box 安装脚本 v6.41 —— 基于 fscarmen/sing-box 的 sing-box.sh 修改，只保留七个协议
 # v6.39 第一性原理优化阶段2：配置即状态——协议/端口/UUID/SNI/Reality 私钥/
 #   Hy2 obfs/带宽/Realm/统计开关从 conf/config.json 反推，不再双写 last-args；
 #   last-args 只剩不可反推项（port-map/节点名/CDN/Argo/订阅开关/模板/agent-url/
@@ -195,7 +195,7 @@ BIN_PATH="/usr/local/bin/sing-box"
 SERVICE_NAME="sing-box"
 LOG_FILE="/var/log/sing-box-install.log"
 FALLBACK_VERSION="1.14.11"                        # 版本探测全失败时的兜底版本
-SCRIPT_VERSION="v6.39"
+SCRIPT_VERSION="v6.41"
 FSCARMEN_BASE="v1.3.34 (2026.12.26)"  # 底本 fscarmen/sing-box sing-box.sh 版本
 SB_PATH="${SB_PATH:-/usr/bin/sb}"                  # sb 快捷指令位置（指向 $CONFIG_DIR/sb.sh）
 
@@ -730,6 +730,9 @@ derive_state_from_config() {
         fi
     fi
     STATS="$d_stats"
+    # 订阅 token / stats secret 在隐藏状态文件里，反推时一并读回（v6.41 修：删双写后漏读导致 token 每次重生成）
+    [[ -s "$CONFIG_DIR/.subscribe-token" ]] && SUBSCRIBE_TOKEN="$(cat "$CONFIG_DIR/.subscribe-token")"
+    [[ -s "$CONFIG_DIR/.stats-secret" ]] && STATS_SECRET="$(cat "$CONFIG_DIR/.stats-secret")"
     # Reality 公钥不在服务端 config 里，从客户端 sing-box.json 出站反推
     local client="$CONFIG_DIR/sub/sing-box.json" d_pub=""
     if [[ -f "$client" ]]; then
@@ -1129,8 +1132,7 @@ ensure_cert_200() {
 }
 
 # ================= 9. 配置生成 =================
-# 生成上下文：下面这些全局变量由 generate_config 填好，各协议的 gen_inbound_* 直接读，
-# 避免每个函数传十几个参数。gen_inbound_* 的参数统一为：监听端口 链接端口 short_id 输出文件。
+# 生成上下文：generate_config 填好全局变量后组 params.json 调 sb-agent gen（Go 生成核心）。
 protocols_arr=()                                  # 本次选中的协议（归一化后，顺序即端口顺序）
 ports_arr=()                                      # --ports 逐个指定端口（可空位）
 map_arr=()                                        # --port-map 外网映射端口（可空位）
@@ -1390,171 +1392,6 @@ ports_label() {
 }
 
 # ---- 各协议 inbound + 订阅链接 + client-info（防火墙放行统一在 open_protocol_firewall）----
-gen_inbound_xtls_reality() {
-    local port="$1" link_port="$2" shortid="$3" f="$4"
-    # 只留 vision：flow=xtls-rprx-vision，不写 multiplex 字段
-    cat > "$f" <<EOF
-{"type":"vless","tag":"xtls-reality","listen":"::","listen_port":$port,"tcp_fast_open":true,"users":[{"uuid":"$uuid","flow":"xtls-rprx-vision"}],"tls":{"enabled":true,"server_name":"$sni","reality":{"enabled":true,"handshake":{"server":"$sni","server_port":443},"private_key":"$priv","short_id":["$shortid"]}}}
-EOF
-    jq -n --arg tag "$node_name-xtls-reality" --arg server "$server_ip" --argjson port "$link_port" \
-        --arg uuid "$uuid" --arg sni "$sni" --arg pbk "$pub" --arg sid "$shortid" \
-        '{type:"vless",tag:$tag,server:$server,server_port:$port,uuid:$uuid,flow:"xtls-rprx-vision",tls:{enabled:true,server_name:$sni,utls:{enabled:true,fingerprint:"chrome"},reality:{enabled:true,public_key:$pbk,short_id:$sid}}}' \
-        > "$gen_tmp/outbound-xtls-reality.json"
-    echo "vless://$uuid@$server_ip:$link_port?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$sni&fp=chrome&pbk=$pub&sid=$shortid&type=tcp&headerType=none#$node_name_enc-xtls-reality" >> "$gen_tmp/links.txt"
-    { echo "协议：XTLS + Reality（只留 vision 流控）"; echo "地址：$server_ip 端口：$port UUID：$uuid SNI：$sni PublicKey：$pub ShortId：$shortid"; echo ""; } >> "$CONFIG_DIR/sub/subscription-info.txt"
-}
-
-gen_inbound_hysteria2() {
-    local port="$1" link_port="$2" shortid="$3" f="$4"
-    local obfs_block=""
-    if [[ "$HY2_OBFS" == "gecko" ]]; then
-        obfs_block=",\"obfs\":{\"type\":\"gecko\",\"password\":\"$hy2_obfs_password\",\"min_packet_size\":512,\"max_packet_size\":1200}"
-    elif [[ "$HY2_OBFS" == "salamander" ]]; then
-        obfs_block=",\"obfs\":{\"type\":\"salamander\",\"password\":\"$hy2_obfs_password\"}"
-    fi
-    local bw_block=""
-    if [[ -n "$HY2_UP" ]]; then bw_block="$bw_block,\"up_mbps\":$HY2_UP"; fi
-    if [[ -n "$HY2_DOWN" ]]; then bw_block="$bw_block,\"down_mbps\":$HY2_DOWN"; fi
-    local realm_block=""
-    if [[ "${HY2_REALM:-false}" == "true" ]]; then
-        local stun_json
-        stun_json=$(printf '%s' "$HY2_REALM_STUN" | jq -R 'split(",") | map(select(length > 0))')
-        realm_block=",\"realm\":{\"server_url\":\"$HY2_REALM_URL\",\"token\":\"$HY2_REALM_TOKEN\",\"realm_id\":\"${HY2_REALM_ID:-$uuid}\",\"stun_servers\":$stun_json}"
-    fi
-    cat > "$f" <<EOF
-{"type":"hysteria2","tag":"hysteria2","listen":"::","listen_port":$port$bw_block,"users":[{"password":"$uuid"}],"ignore_client_bandwidth":false,"idle_timeout":"60s","keep_alive_period":"15s"$obfs_block$realm_block,"tls":{"enabled":true,"server_name":"$sni","alpn":["h3"],"certificate_path":"$cert","key_path":"$key"}}
-EOF
-    # 客户端带宽与服务端上限对应：客户端上行=服务端接收上限 HY2_DOWN，下行=服务端发送上限 HY2_UP
-    jq -n --arg tag "$node_name-hysteria2" --arg server "$server_ip" --argjson port "$link_port" \
-        --arg uuid "$uuid" --arg sni "$sni" --arg obfs "$HY2_OBFS" --arg obfspw "$hy2_obfs_password" \
-        --argjson up "${HY2_DOWN:-0}" --argjson down "${HY2_UP:-0}" --arg hopping "$HY2_HOPPING" \
-        --arg pin "$cert_pubkey_sha256" \
-        --arg realm "${HY2_REALM:-false}" --arg realm_url "$HY2_REALM_URL" --arg realm_token "$HY2_REALM_TOKEN" \
-        --arg realm_id "${HY2_REALM_ID:-$uuid}" --arg realm_stun "$HY2_REALM_STUN" \
-        '{type:"hysteria2",tag:$tag,password:$uuid}
-         + (if $realm == "true" then {realm:{server_url:$realm_url,token:$realm_token,realm_id:$realm_id,stun_servers:($realm_stun | split(",") | map(select(length > 0)))}} else {server:$server,server_port:$port} end)
-         + (if $up > 0 then {up_mbps:$up} else {} end)
-         + (if $down > 0 then {down_mbps:$down} else {} end)
-         + (if $hopping != "" then {server_ports:[$hopping],hop_interval:"30s"} else {} end)
-         + (if $obfs != "none" then {obfs:({type:$obfs,password:$obfspw} + (if $obfs == "gecko" then {min_packet_size:512,max_packet_size:1200} else {} end))} else {} end)
-         + {tls:({enabled:true,server_name:$sni,alpn:["h3"]} + (if $pin != "" then {certificate_public_key_sha256:[$pin]} else {insecure:true} end))}' \
-        > "$gen_tmp/outbound-hysteria2.json"
-    local hy2_link="hysteria2://$uuid@$server_ip:$link_port?sni=$sni"
-    if [[ -n "$cert_pubkey_sha256" ]]; then hy2_link="$hy2_link&pinSHA256=$cert_pubkey_sha256_hex"; else hy2_link="$hy2_link&insecure=1"; fi
-    if [[ -n "$HY2_HOPPING" ]]; then hy2_link="$hy2_link&mport=${HY2_HOPPING/:/-}"; fi
-    if [[ "$HY2_OBFS" != "none" ]]; then hy2_link="$hy2_link&obfs=$HY2_OBFS&obfs-password=$hy2_obfs_password"; fi
-    echo "${hy2_link}#$node_name_enc-hysteria2" >> "$gen_tmp/links.txt"
-    { echo "协议：Hysteria2（UDP，obfs=$HY2_OBFS，无伪装页）"; echo "地址：$server_ip 端口：$port 密码：$uuid SNI：$sni 混淆密码：$hy2_obfs_password"; if [[ "$HY2_OBFS" == "gecko" ]]; then echo "注意：gecko 需客户端 sing-box >=1.14 或 Mihomo >=1.19.34，v2rayNG 会按 salamander 解析而失败"; fi; if [[ -n "$HY2_HOPPING" ]]; then echo "端口跳跃：$HY2_HOPPING"; fi; if [[ "${HY2_REALM:-false}" == "true" ]]; then echo "Realm 打洞：server_url=$HY2_REALM_URL token=$HY2_REALM_TOKEN realm_id=${HY2_REALM_ID:-$uuid} stun=$HY2_REALM_STUN"; echo "注意：普通 hysteria2:// 分享链接不带 realm（上面链接是直连地址，无公网入口时连不上）；realm 客户端请用 sing-box.json 的 hysteria2 出站，或在 Mihomo 里加 realm-opts: {enable: true, server-url: $HY2_REALM_URL, token: $HY2_REALM_TOKEN, realm-id: ${HY2_REALM_ID:-$uuid}, stun-servers: [$HY2_REALM_STUN]}；v2rayN 可填 Hy2RealmUrl: realm://$HY2_REALM_TOKEN@${HY2_REALM_URL#https://}/${HY2_REALM_ID:-$uuid}（stun 参数按需加）"; fi; echo ""; } >> "$CONFIG_DIR/sub/subscription-info.txt"
-}
-
-gen_inbound_tuic() {
-    local port="$1" link_port="$2" shortid="$3" f="$4"
-    cat > "$f" <<EOF
-{"type":"tuic","tag":"tuic","listen":"::","listen_port":$port,"users":[{"uuid":"$uuid","password":"$uuid"}],"congestion_control":"bbr","zero_rtt_handshake":false,"heartbeat":"10s","idle_timeout":"60s","keep_alive_period":"15s","tls":{"enabled":true,"server_name":"$sni","alpn":["h3"],"certificate_path":"$cert","key_path":"$key"}}
-EOF
-    jq -n --arg tag "$node_name-tuic" --arg server "$server_ip" --argjson port "$link_port" \
-        --arg uuid "$uuid" --arg sni "$sni" --arg pin "$cert_pubkey_sha256" \
-        '{type:"tuic",tag:$tag,server:$server,server_port:$port,uuid:$uuid,password:$uuid,congestion_control:"bbr",udp_relay_mode:"native",zero_rtt_handshake:false,heartbeat:"10s",tls:({enabled:true,server_name:$sni,alpn:["h3"]} + (if $pin != "" then {certificate_public_key_sha256:[$pin]} else {insecure:true} end))}' \
-        > "$gen_tmp/outbound-tuic.json"
-    local tuic_link="tuic://$uuid:$uuid@$server_ip:$link_port?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni=$sni"
-    if [[ -n "$cert_pubkey_sha256" ]]; then tuic_link="$tuic_link&pinSHA256=$cert_pubkey_sha256_hex"; else tuic_link="$tuic_link&allow_insecure=1"; fi
-    echo "${tuic_link}#$node_name_enc-tuic" >> "$gen_tmp/links.txt"
-    { echo "协议：TUIC v5（UDP + QUIC，BBR，zero_rtt=false）"; echo "地址：$server_ip 端口：$port UUID：$uuid 密码：$uuid SNI：$sni"; echo ""; } >> "$CONFIG_DIR/sub/subscription-info.txt"
-}
-
-gen_inbound_vless_ws_tls() {
-    local port="$1" link_port="$2" shortid="$3" f="$4"
-    # WS 路径 /<uuid>-vless，max_early_data=2560，TLS 1.3，multiplex 开启
-    local ws_path="/${uuid}-vless"
-    if [[ "$ARGO_ENABLED" == "true" ]]; then
-        # 本机纯 WS（127.0.0.1:18081，不带 TLS）：cloudflared 回源就是它，TLS 在 CF 边缘。
-        cat > "$f" <<EOF
-{"type":"vless","tag":"vless-ws-tls","listen":"127.0.0.1","listen_port":18081,"users":[{"uuid":"$uuid"}],"transport":{"type":"ws","path":"$ws_path","max_early_data":2560,"early_data_header_name":"Sec-WebSocket-Protocol"},"multiplex":{"enabled":true,"padding":true}}
-EOF
-        if [[ "$ARGO_ENABLED" == "true" ]]; then
-            { echo "协议：VLESS + WS + TLS（Argo 隧道：cloudflared 回源到本机 18081，类型：$ARGO_TYPE，隧道域名：${ARGO_DOMAIN_EFF:-TRY_CLOUDFLARE_WS（临时隧道）}）"; echo ""; } >> "$CONFIG_DIR/sub/subscription-info.txt"
-        fi
-    else
-        cat > "$f" <<EOF
-{"type":"vless","tag":"vless-ws-tls","listen":"::","listen_port":$port,"tcp_fast_open":true,"users":[{"uuid":"$uuid"}],"transport":{"type":"ws","path":"$ws_path","max_early_data":2560,"early_data_header_name":"Sec-WebSocket-Protocol"},"tls":{"enabled":true,"server_name":"$vless_domain","min_version":"1.3","max_version":"1.3","certificate_path":"$cert","key_path":"$key"},"multiplex":{"enabled":true,"padding":true}}
-EOF
-        { echo "协议：VLESS + WS + TLS（CDN 回源入站，无直连链接）"; echo "地址：$server_ip 端口：$port UUID：$uuid 域名/SNI：$vless_domain WS 路径：$ws_path（自签证书，客户端需 allow insecure）"; echo ""; } >> "$CONFIG_DIR/sub/subscription-info.txt"
-    fi
-    if [[ "$ARGO_ENABLED" == "true" ]]; then
-        jq -n --arg tag "$node_name-vless-ws-tls-argo" --arg server "${ARGO_DOMAIN_EFF:-TRY_CLOUDFLARE_WS}" \
-            --arg uuid "$uuid" --arg path "$ws_path" \
-            '{type:"vless",tag:$tag,server:$server,server_port:443,uuid:$uuid,tls:{enabled:true,server_name:$server,utls:{enabled:true,fingerprint:"chrome"}},transport:{type:"ws",path:$path,headers:{Host:$server},max_early_data:2560,early_data_header_name:"Sec-WebSocket-Protocol"},multiplex:{enabled:true,padding:true}}' \
-            > "$gen_tmp/outbound-vless-ws-tls.json"
-    elif [[ -n "$CDN_HOST" ]]; then
-        jq -n --arg tag "$node_name-vless-ws-tls-cdn" --arg server "$CDN_HOST" --argjson port "$CDN_PORT" \
-            --arg uuid "$uuid" --arg sni "$vless_domain" --arg path "$ws_path" \
-            '{type:"vless",tag:$tag,server:$server,server_port:$port,uuid:$uuid,tls:{enabled:true,server_name:$sni,utls:{enabled:true,fingerprint:"chrome"}},transport:{type:"ws",path:$path,headers:{Host:$sni},max_early_data:2560,early_data_header_name:"Sec-WebSocket-Protocol"},multiplex:{enabled:true,padding:true}}' \
-            > "$gen_tmp/outbound-vless-ws-tls.json"
-    fi
-    if [[ -n "$CDN_HOST" ]]; then
-        # CDN 优选链接：连 CDN 地址:CDN_PORT，SNI/Host 仍是自己的域名；服务端入站不变
-        echo "vless://$uuid@$CDN_HOST:$CDN_PORT?encryption=none&security=tls&sni=$vless_domain&fp=chrome&type=ws&host=$vless_domain&path=%2F${uuid}-vless#$node_name_enc-vless-ws-tls-cdn" >> "$gen_tmp/links.txt"
-        { echo "  CDN 优选链接：$CDN_HOST:$CDN_PORT（SNI/Host=$vless_domain，需 Cloudflare 橙色云朵 + Origin Rule 回源到端口 $port）"; echo ""; } >> "$CONFIG_DIR/sub/subscription-info.txt"
-    fi
-    if [[ "$ARGO_ENABLED" == "true" ]]; then
-        # Argo 链接：连隧道域名:443，SNI/Host 都是隧道域名，Cloudflare 真证书，不用 allowInsecure
-        local argo_server="${ARGO_DOMAIN_EFF:-TRY_CLOUDFLARE_WS}"
-        echo "vless://$uuid@$argo_server:443?encryption=none&security=tls&sni=$argo_server&fp=chrome&type=ws&host=$argo_server&path=%2F${uuid}-vless#$node_name_enc-vless-ws-tls-argo" >> "$gen_tmp/links.txt"
-        { echo "  Argo 隧道链接：$argo_server:443（类型：$ARGO_TYPE）"; echo ""; } >> "$CONFIG_DIR/sub/subscription-info.txt"
-    fi
-}
-
-gen_inbound_anytls_reality() {
-    local port="$1" link_port="$2" shortid="$3" f="$4"
-    # AnyTLS 用 Reality 形态：tls 里加 reality，与 xtls 共用同一对 Reality 密钥
-    cat > "$f" <<EOF
-{"type":"anytls","tag":"anytls-reality","listen":"::","listen_port":$port,"tcp_fast_open":true,"users":[{"password":"$uuid"}],"tls":{"enabled":true,"server_name":"$sni","reality":{"enabled":true,"handshake":{"server":"$sni","server_port":443},"private_key":"$priv","short_id":["$shortid"]}}}
-EOF
-    jq -n --arg tag "$node_name-anytls-reality" --arg server "$server_ip" --argjson port "$link_port" \
-        --arg uuid "$uuid" --arg sni "$sni" --arg pbk "$pub" --arg sid "$shortid" \
-        '{type:"anytls",tag:$tag,server:$server,server_port:$port,password:$uuid,tls:{enabled:true,server_name:$sni,utls:{enabled:true,fingerprint:"chrome"},reality:{enabled:true,public_key:$pbk,short_id:$sid}}}' \
-        > "$gen_tmp/outbound-anytls-reality.json"
-    echo "anytls://$uuid@$server_ip:$link_port?security=reality&sni=$sni&pbk=$pub&sid=$shortid&fp=chrome#$node_name_enc-anytls-reality" >> "$gen_tmp/links.txt"
-    { echo "协议：AnyTLS + Reality"; echo "地址：$server_ip 端口：$port 密码：$uuid SNI：$sni PublicKey：$pub ShortId：$shortid"; echo ""; } >> "$CONFIG_DIR/sub/subscription-info.txt"
-}
-
-gen_inbound_naive() {
-    local port="$1" link_port="$2" shortid="$3" f="$4"
-    # naive：username=password=UUID，不写 network 即 TCP+UDP 都开
-    # （http2 走 TCP、quic 走 UDP），TLS 用 200 天自签证书 cert_200.pem
-    cat > "$f" <<EOF
-{"type":"naive","tag":"naive","listen":"::","listen_port":$port,"tcp_fast_open":true,"quic_congestion_control":"bbr","users":[{"username":"$uuid","password":"$uuid"}],"tls":{"enabled":true,"certificate_path":"$cert200","key_path":"$key"}}
-EOF
-    jq -n --arg tag2 "$node_name-naive-http2" --arg tagq "$node_name-naive-quic" \
-        --arg server "$server_ip" --argjson port "$link_port" --arg uuid "$uuid" --arg sni "$sni" \
-        --slurpfile certarr <(jq -R -s 'split("\n") | map(select(length > 0))' "$cert200") \
-        '[{type:"naive",tag:$tag2,server:$server,server_port:$port,username:$uuid,password:$uuid,udp_over_tcp:true,quic:false,tls:{enabled:true,server_name:$sni,certificate:$certarr[0]}},
-          {type:"naive",tag:$tagq,server:$server,server_port:$port,username:$uuid,password:$uuid,udp_over_tcp:false,quic:true,quic_congestion_control:"bbr",tls:{enabled:true,server_name:$sni,certificate:$certarr[0]}}]' \
-        > "$gen_tmp/outbound-naive.json"
-    local cert200_url
-    cert200_url=$(jq -sRr @uri "$cert200")
-    echo "naive+https://$uuid:$uuid@$server_ip:$link_port?uot=1&security=tls&sni=$sni&tls_certificate=$cert200_url#$node_name_enc-naive-http2" >> "$gen_tmp/links.txt"
-    echo "naive+quic://$uuid:$uuid@$server_ip:$link_port?congestion_control=bbr&security=tls&sni=$sni&tls_certificate=$cert200_url#$node_name_enc-naive-quic" >> "$gen_tmp/links.txt"
-    { echo "协议：NaiveProxy（TCP http2 + UDP quic 两条链接）"; echo "地址：$server_ip 端口：$port 用户名：$uuid 密码：$uuid SNI：$sni"; echo "证书：$cert200（200 天自签，链接里已带 tls_certificate 钉住；到期后重跑 generate-config 刷新，记得带原 --uuid）"; echo "注意：不是所有客户端都支持 naive，v2rayN / Shadowrocket 可用，Clash 系一般不行；sing-box 客户端需要带 cronet 库的构建，官方标准包会报 cronet: library not found"; echo ""; } >> "$CONFIG_DIR/sub/subscription-info.txt"
-}
-
-gen_inbound_snell() {
-    local port="$1" link_port="$2" shortid="$3" f="$4"
-    # Snell v6，psk=UUID（36 字节，符合 12-255 字节要求），mode=default。
-    # 入站只听 TCP（sing-box 1.14 无 network 字段可开 UDP 监听，实测 unknown
-    # field）；标准 v6 的 UDP 是 over TCP 中继，链接 udp=1 是客户端中继开关，
-    # 与实际一致，保留。NAT 映射只需 TCP。
-    cat > "$f" <<EOF
-{"type":"snell","tag":"snell","listen":"::","listen_port":$port,"tcp_fast_open":true,"version":6,"psk":"$uuid","mode":"default"}
-EOF
-    jq -n --arg tag "$node_name-snell" --arg server "$server_ip" --argjson port "$link_port" --arg uuid "$uuid" \
-        '{type:"snell",tag:$tag,server:$server,server_port:$port,version:6,psk:$uuid,mode:"default",reuse:true}' \
-        > "$gen_tmp/outbound-snell.json"
-    local snell_b64
-    snell_b64=$(printf 'chacha20-ietf-poly1305:%s@%s:%s' "$uuid" "$server_ip" "$link_port" | base64 -w0 2>/dev/null || printf 'chacha20-ietf-poly1305:%s@%s:%s' "$uuid" "$server_ip" "$link_port" | base64)
-    echo "snell://$snell_b64?version=6&mode=default&reuse=1&udp=1#$node_name_enc-snell" >> "$gen_tmp/links.txt"
-    { echo "协议：Snell v6（TCP，UDP over TCP 中继）"; echo "地址：$server_ip 端口：$port PSK：$uuid（mode=default）"; echo ""; } >> "$CONFIG_DIR/sub/subscription-info.txt"
-}
 
 
 # ---- 完整客户端配置（仿 fscarmen：外部订阅模板 + 出站注入）----
@@ -1920,7 +1757,7 @@ generate_config() {
     truncate_logs_once
     detect_argo_type "${protocols_arr[*]}"
     # 订阅/统计/临时隧道依赖 sb-agent，缺失在写配置前报错（无回退）
-    if agent_needed; then require_agent; fi
+    require_agent  # 生成核心在 sb-agent gen，generate 恒需 agent（默认从仓库下载）
 
     if [[ -f "$CONFIG_FILE" ]]; then
         cp "$CONFIG_FILE" "$CONFIG_FILE.bak.$(date +%Y%m%d%H%M%S)"
@@ -1961,28 +1798,48 @@ generate_config() {
         warn "vless-ws-tls 未开 CDN/Argo，已跳过（直连请用 xtls-reality/anytls-reality）"
     fi
 
-    local i=0 proto port link_port shortid f
+    # 生成核心在 sb-agent gen（Go）：bash 组参数 JSON，agent 产 inbound/outbound/links/info
+    local protos_json="[]" i=0 proto port link_port shortid enabled
     for proto in "${protocols_arr[@]}"; do
         port=$(resolve_listen_port "$proto" "$i")
         link_port="${map_arr[$i]:-$port}"
-        f="$gen_tmp/inbound-$i.json"
         shortid=$(openssl rand -hex 4)
-        if [[ "$proto" == "vless-ws-tls" && "$ws_enabled" != "true" ]]; then
-            i=$((i + 1)); continue
-        fi
-        case "$proto" in
-            xtls-reality)   gen_inbound_xtls_reality   "$port" "$link_port" "$shortid" "$f" ;;
-            hysteria2)      gen_inbound_hysteria2      "$port" "$link_port" "$shortid" "$f" ;;
-            tuic)           gen_inbound_tuic           "$port" "$link_port" "$shortid" "$f" ;;
-            vless-ws-tls)   gen_inbound_vless_ws_tls   "$port" "$link_port" "$shortid" "$f" ;;
-            anytls-reality) gen_inbound_anytls_reality "$port" "$link_port" "$shortid" "$f" ;;
-            naive)          gen_inbound_naive          "$port" "$link_port" "$shortid" "$f" ;;
-            snell)          gen_inbound_snell          "$port" "$link_port" "$shortid" "$f" ;;
-        esac
-        open_protocol_firewall "$proto" "$port"
-        jq -e . "$f" >/dev/null || { err "生成 $proto 的 inbound JSON 失败"; exit 1; }
+        enabled=true
+        if [[ "$proto" == "vless-ws-tls" && "$ws_enabled" != "true" ]]; then enabled=false; fi
+        protos_json=$(jq -c --arg name "$proto" --argjson port "$port" --argjson link_port "$link_port" \
+            --arg short_id "$shortid" --argjson enabled "$enabled" \
+            '. + [{name:$name,port:$port,link_port:$link_port,short_id:$short_id,enabled:$enabled}]' <<< "$protos_json")
+        if [[ "$enabled" == "true" ]]; then open_protocol_firewall "$proto" "$port"; fi
         i=$((i + 1))
     done
+    local cert200_content=""
+    [[ -n "${cert200:-}" && -f "$cert200" ]] && cert200_content=$(cat "$cert200"; echo x) && cert200_content="${cert200_content%x}"
+    jq -n --argjson protocols "$protos_json" --arg uuid "$uuid" --arg sni "$sni" \
+        --arg server_ip "$server_ip" --arg node_name "$node_name" --arg node_name_enc "$node_name_enc" \
+        --arg priv "${priv:-}" --arg pub "${pub:-}" --arg cert "${cert:-}" --arg key "${key:-}" \
+        --arg cert200 "${cert200:-}" --arg cert200_content "$cert200_content" \
+        --arg pin_b64 "${cert_pubkey_sha256:-}" --arg pin_hex "${cert_pubkey_sha256_hex:-}" \
+        --arg hy2_obfs "$HY2_OBFS" --arg hy2_obfs_password "$hy2_obfs_password" \
+        --argjson hy2_up "${HY2_UP:-0}" --argjson hy2_down "${HY2_DOWN:-0}" --arg hy2_hopping "${HY2_HOPPING:-}" \
+        --argjson hy2_realm "$([[ "${HY2_REALM:-false}" == "true" ]] && echo true || echo false)" \
+        --arg hy2_realm_url "${HY2_REALM_URL:-}" --arg hy2_realm_token "${HY2_REALM_TOKEN:-}" \
+        --arg hy2_realm_id "${HY2_REALM_ID:-}" --arg hy2_realm_stun "${HY2_REALM_STUN:-}" \
+        --argjson argo_enabled "$([[ "${ARGO_ENABLED:-false}" == "true" ]] && echo true || echo false)" \
+        --arg argo_type "${ARGO_TYPE:-}" --arg argo_domain_eff "${ARGO_DOMAIN_EFF:-}" \
+        --arg cdn_host "${CDN_HOST:-}" --argjson cdn_port "${CDN_PORT:-443}" --arg vless_domain "$vless_domain" \
+        '{protocols:$protocols,uuid:$uuid,sni:$sni,server_ip:$server_ip,node_name:$node_name,
+          node_name_enc:$node_name_enc,priv:$priv,pub:$pub,cert:$cert,key:$key,cert200:$cert200,
+          cert200_content:$cert200_content,pin_b64:$pin_b64,pin_hex:$pin_hex,hy2_obfs:$hy2_obfs,
+          hy2_obfs_password:$hy2_obfs_password,hy2_up:$hy2_up,hy2_down:$hy2_down,hy2_hopping:$hy2_hopping,
+          hy2_realm:$hy2_realm,hy2_realm_url:$hy2_realm_url,hy2_realm_token:$hy2_realm_token,
+          hy2_realm_id:$hy2_realm_id,hy2_realm_stun:$hy2_realm_stun,argo_enabled:$argo_enabled,
+          argo_type:$argo_type,argo_domain_eff:$argo_domain_eff,cdn_host:$cdn_host,cdn_port:$cdn_port,
+          vless_domain:$vless_domain}' > "$gen_tmp/params.json"
+    if ! "$AGENT_BIN" gen --params "$gen_tmp/params.json" --out "$gen_tmp"; then
+        err "sb-agent gen 生成失败（agent 版本过旧？更新 sb-agent 后重跑 generate-config）"
+        rm -rf "$gen_tmp"; exit 1
+    fi
+    cat "$gen_tmp/info.txt" >> "$CONFIG_DIR/sub/subscription-info.txt"
 
     write_generated_outputs
 }
