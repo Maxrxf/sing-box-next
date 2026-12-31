@@ -1,95 +1,88 @@
 package main
 
-// gen 子命令：配置生成核心（原 bash gen_inbound_* 七函数迁入）。
-// 输入 --params state.json --out dir，产物与旧 bash 版等价：
-// inbound-<i>.json、outbound-<proto>.json、links.txt、info.txt（协议段）。
+// 配置生成核心（原 bash gen_inbound_* 七函数迁入）：入站/出站片段内存收集，
+// 产物 links.txt、info.txt、config.json、sing-box.json、subscription.b64。
 
 import (
 	"encoding/base64"
-	"encoding/json"
-	"flag"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 )
 
 type genProto struct {
-	Name     string `json:"name"`
-	Port     int    `json:"port"`
-	LinkPort int    `json:"link_port"`
-	ShortID  string `json:"short_id"`
-	Enabled  bool   `json:"enabled"`
+	Name     string
+	Port     int
+	LinkPort int
+	ShortID  string
+	Enabled  bool
 }
 
 type genParams struct {
-	Protocols       []genProto `json:"protocols"`
-	UUID            string     `json:"uuid"`
-	SNI             string     `json:"sni"`
-	ServerIP        string     `json:"server_ip"`
-	NodeName        string     `json:"node_name"`
-	NodeNameEnc     string     `json:"node_name_enc"`
-	Priv            string     `json:"priv"`
-	Pub             string     `json:"pub"`
-	Cert            string     `json:"cert"`
-	Key             string     `json:"key"`
-	Cert200         string     `json:"cert200"`
-	Cert200Content  string     `json:"cert200_content"`
-	PinB64          string     `json:"pin_b64"`
-	PinHex          string     `json:"pin_hex"`
-	Hy2Obfs         string     `json:"hy2_obfs"`
-	Hy2ObfsPassword string     `json:"hy2_obfs_password"`
-	Hy2Up           int        `json:"hy2_up"`
-	Hy2Down         int        `json:"hy2_down"`
-	Hy2Hopping      string     `json:"hy2_hopping"`
-	Hy2Realm        bool       `json:"hy2_realm"`
-	Hy2RealmURL     string     `json:"hy2_realm_url"`
-	Hy2RealmToken   string     `json:"hy2_realm_token"`
-	Hy2RealmID      string     `json:"hy2_realm_id"`
-	Hy2RealmSTUN    string     `json:"hy2_realm_stun"`
-	ArgoEnabled     bool       `json:"argo_enabled"`
-	ArgoType        string     `json:"argo_type"`
-	ArgoDomainEff   string     `json:"argo_domain_eff"`
-	CDNHost         string     `json:"cdn_host"`
-	CDNPort         int        `json:"cdn_port"`
-	VlessDomain     string     `json:"vless_domain"`
+	Protocols       []genProto
+	UUID            string
+	SNI             string
+	ServerIP        string
+	NodeName        string
+	NodeNameEnc     string
+	Priv            string
+	Pub             string
+	Cert            string
+	Key             string
+	Cert200         string
+	Cert200Content  string
+	PinB64          string
+	PinHex          string
+	Hy2Obfs         string
+	Hy2ObfsPassword string
+	Hy2Up           int
+	Hy2Down         int
+	Hy2Hopping      string
+	Hy2Realm        bool
+	Hy2RealmURL     string
+	Hy2RealmToken   string
+	Hy2RealmID      string
+	Hy2RealmSTUN    string
+	ArgoEnabled     bool
+	ArgoType        string
+	ArgoDomainEff   string
+	CDNHost         string
+	CDNPort         int
+	VlessDomain     string
 	// 阶段 4：模板注入 / info 全文 / 服务端 config 组装
-	TemplateFile string   `json:"template_file"`
-	StatsEnabled bool     `json:"stats_enabled"`
-	StatsSecret  string   `json:"stats_secret"`
-	StatsPort    int      `json:"stats_port"`
-	Info         *genInfo `json:"info"`
+	TemplateFile string
+	StatsEnabled bool
+	StatsSecret  string
+	StatsPort    int
+	Info         *genInfo
 }
 
 type genOut struct {
-	p     *genParams
-	dir   string
-	links []string
-	info  strings.Builder
+	p         *genParams
+	dir       string
+	inbounds  []any
+	outbounds map[string][]any
+	links     []string
+	info      strings.Builder
 }
 
-func runGen(args []string) error {
-	fs := flag.NewFlagSet("gen", flag.ContinueOnError)
-	paramsFile := fs.String("params", "", "params json file")
-	outDir := fs.String("out", "", "output directory")
-	if err := fs.Parse(args); err != nil {
+func (g *genOut) addInbound(v any) { g.inbounds = append(g.inbounds, toOrdered(v)) }
+func (g *genOut) addOutbound(proto string, v any) {
+	if arr, ok := v.([]any); ok { // naive 双出站
+		for _, e := range arr {
+			g.outbounds[proto] = append(g.outbounds[proto], toOrdered(e))
+		}
+		return
+	}
+	g.outbounds[proto] = append(g.outbounds[proto], toOrdered(v))
+}
+
+// generate 生成全部产物到 dir（进程内调用，无子命令/params 文件往返）
+func generate(p *genParams, dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	if *paramsFile == "" || *outDir == "" {
-		return fmt.Errorf("gen 需要 --params 与 --out")
-	}
-	data, err := os.ReadFile(*paramsFile)
-	if err != nil {
-		return err
-	}
-	var p genParams
-	if err := json.Unmarshal(data, &p); err != nil {
-		return fmt.Errorf("params 解析失败: %w", err)
-	}
-	if err := os.MkdirAll(*outDir, 0o700); err != nil {
-		return err
-	}
-	g := &genOut{p: &p, dir: *outDir}
+	g := &genOut{p: p, dir: dir, outbounds: map[string][]any{}}
 	for i, pr := range p.Protocols {
 		if !pr.Enabled {
 			continue
@@ -99,14 +92,6 @@ func runGen(args []string) error {
 		}
 	}
 	return g.writeGenExtras()
-}
-
-func (g *genOut) writeJSON(name string, v any) error {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(g.dir, name), append(b, '\n'), 0o600)
 }
 
 func (g *genOut) genOne(i int, pr genProto) error {
@@ -146,23 +131,61 @@ func realityTLS(sni, key, sid string, server bool) map[string]any {
 	return tls
 }
 
+// pinnedTLS hy2/tuic 客户端 TLS（pin 或 insecure）
+func (g *genOut) pinnedTLS() map[string]any {
+	tls := map[string]any{"enabled": true, "server_name": g.p.SNI, "alpn": []string{"h3"}}
+	if g.p.PinB64 != "" {
+		tls["certificate_public_key_sha256"] = []string{g.p.PinB64}
+	} else {
+		tls["insecure"] = true
+	}
+	return tls
+}
+
+// pinSuffix 链接 pin 后缀（insecure 参数名各协议不同）
+func (g *genOut) pinSuffix(insecureName string) string {
+	if g.p.PinB64 != "" {
+		return "&pinSHA256=" + g.p.PinHex
+	}
+	return "&" + insecureName + "=1"
+}
+
+func (g *genOut) realmMap(realmID string) map[string]any {
+	p := g.p
+	return map[string]any{"server_url": p.Hy2RealmURL, "token": p.Hy2RealmToken,
+		"realm_id": realmID, "stun_servers": splitNonEmpty(p.Hy2RealmSTUN)}
+}
+
+func (g *genOut) obfsMap() map[string]any {
+	obfs := map[string]any{"type": g.p.Hy2Obfs, "password": g.p.Hy2ObfsPassword}
+	if g.p.Hy2Obfs == "gecko" {
+		obfs["min_packet_size"] = 512
+		obfs["max_packet_size"] = 1200
+	}
+	return obfs
+}
+
+// argoServer ws 临时域名兜底占位符
+func (g *genOut) argoServer() string {
+	if g.p.ArgoDomainEff != "" {
+		return g.p.ArgoDomainEff
+	}
+	return "TRY_CLOUDFLARE_WS"
+}
+
 func (g *genOut) xtls(i int, pr genProto) error {
 	p := g.p
-	if err := g.writeJSON(fmt.Sprintf("inbound-%d.json", i), map[string]any{
+	g.addInbound(map[string]any{
 		"type": "vless", "tag": "xtls-reality", "listen": "::", "listen_port": pr.Port,
 		"tcp_fast_open": true,
 		"users":         []any{map[string]any{"uuid": p.UUID, "flow": "xtls-rprx-vision"}},
 		"tls":           realityTLS(p.SNI, p.Priv, pr.ShortID, true),
-	}); err != nil {
-		return err
-	}
-	if err := g.writeJSON("outbound-xtls-reality.json", map[string]any{
+	})
+	g.addOutbound("xtls-reality", map[string]any{
 		"type": "vless", "tag": p.NodeName + "-xtls-reality", "server": p.ServerIP,
 		"server_port": pr.LinkPort, "uuid": p.UUID, "flow": "xtls-rprx-vision",
 		"tls": realityTLS(p.SNI, p.Pub, pr.ShortID, false),
-	}); err != nil {
-		return err
-	}
+	})
 	g.links = append(g.links, fmt.Sprintf("vless://%s@%s:%d?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp&headerType=none#%s-xtls-reality",
 		p.UUID, p.ServerIP, pr.LinkPort, p.SNI, p.Pub, pr.ShortID, p.NodeNameEnc))
 	fmt.Fprintf(&g.info, "协议：XTLS + Reality（只留 vision 流控）\n地址：%s 端口：%d UUID：%s SNI：%s PublicKey：%s ShortId：%s\n\n",
@@ -198,26 +221,20 @@ func (g *genOut) hy2(i int, pr genProto) error {
 	if p.Hy2Down > 0 {
 		in["down_mbps"] = p.Hy2Down
 	}
-	if p.Hy2Obfs == "gecko" {
-		in["obfs"] = map[string]any{"type": "gecko", "password": p.Hy2ObfsPassword, "min_packet_size": 512, "max_packet_size": 1200}
-	} else if p.Hy2Obfs == "salamander" {
-		in["obfs"] = map[string]any{"type": "salamander", "password": p.Hy2ObfsPassword}
+	if p.Hy2Obfs == "gecko" || p.Hy2Obfs == "salamander" {
+		in["obfs"] = g.obfsMap()
 	}
 	realmID := p.Hy2RealmID
 	if realmID == "" {
 		realmID = p.UUID
 	}
 	if p.Hy2Realm {
-		in["realm"] = map[string]any{"server_url": p.Hy2RealmURL, "token": p.Hy2RealmToken,
-			"realm_id": realmID, "stun_servers": splitNonEmpty(p.Hy2RealmSTUN)}
+		in["realm"] = g.realmMap(realmID)
 	}
-	if err := g.writeJSON(fmt.Sprintf("inbound-%d.json", i), in); err != nil {
-		return err
-	}
+	g.addInbound(in)
 	out := map[string]any{"type": "hysteria2", "tag": p.NodeName + "-hysteria2", "password": p.UUID}
 	if p.Hy2Realm {
-		out["realm"] = map[string]any{"server_url": p.Hy2RealmURL, "token": p.Hy2RealmToken,
-			"realm_id": realmID, "stun_servers": splitNonEmpty(p.Hy2RealmSTUN)}
+		out["realm"] = g.realmMap(realmID)
 	} else {
 		out["server"] = p.ServerIP
 		out["server_port"] = pr.LinkPort
@@ -233,29 +250,11 @@ func (g *genOut) hy2(i int, pr genProto) error {
 		out["hop_interval"] = "30s"
 	}
 	if p.Hy2Obfs != "none" {
-		obfs := map[string]any{"type": p.Hy2Obfs, "password": p.Hy2ObfsPassword}
-		if p.Hy2Obfs == "gecko" {
-			obfs["min_packet_size"] = 512
-			obfs["max_packet_size"] = 1200
-		}
-		out["obfs"] = obfs
+		out["obfs"] = g.obfsMap()
 	}
-	tls := map[string]any{"enabled": true, "server_name": p.SNI, "alpn": []string{"h3"}}
-	if p.PinB64 != "" {
-		tls["certificate_public_key_sha256"] = []string{p.PinB64}
-	} else {
-		tls["insecure"] = true
-	}
-	out["tls"] = tls
-	if err := g.writeJSON("outbound-hysteria2.json", out); err != nil {
-		return err
-	}
-	link := fmt.Sprintf("hysteria2://%s@%s:%d?sni=%s", p.UUID, p.ServerIP, pr.LinkPort, p.SNI)
-	if p.PinB64 != "" {
-		link += "&pinSHA256=" + p.PinHex
-	} else {
-		link += "&insecure=1"
-	}
+	out["tls"] = g.pinnedTLS()
+	g.addOutbound("hysteria2", out)
+	link := fmt.Sprintf("hysteria2://%s@%s:%d?sni=%s", p.UUID, p.ServerIP, pr.LinkPort, p.SNI) + g.pinSuffix("insecure")
 	if p.Hy2Hopping != "" {
 		link += "&mport=" + strings.Replace(p.Hy2Hopping, ":", "-", 1)
 	}
@@ -283,36 +282,21 @@ func (g *genOut) hy2(i int, pr genProto) error {
 
 func (g *genOut) tuic(i int, pr genProto) error {
 	p := g.p
-	if err := g.writeJSON(fmt.Sprintf("inbound-%d.json", i), map[string]any{
+	g.addInbound(map[string]any{
 		"type": "tuic", "tag": "tuic", "listen": "::", "listen_port": pr.Port,
 		"users":              []any{map[string]any{"uuid": p.UUID, "password": p.UUID}},
 		"congestion_control": "bbr", "zero_rtt_handshake": false, "heartbeat": "10s",
 		"idle_timeout": "60s", "keep_alive_period": "15s",
 		"tls": map[string]any{"enabled": true, "server_name": p.SNI, "alpn": []string{"h3"},
 			"certificate_path": p.Cert, "key_path": p.Key},
-	}); err != nil {
-		return err
-	}
-	tls := map[string]any{"enabled": true, "server_name": p.SNI, "alpn": []string{"h3"}}
-	if p.PinB64 != "" {
-		tls["certificate_public_key_sha256"] = []string{p.PinB64}
-	} else {
-		tls["insecure"] = true
-	}
-	if err := g.writeJSON("outbound-tuic.json", map[string]any{
+	})
+	g.addOutbound("tuic", map[string]any{
 		"type": "tuic", "tag": p.NodeName + "-tuic", "server": p.ServerIP, "server_port": pr.LinkPort,
 		"uuid": p.UUID, "password": p.UUID, "congestion_control": "bbr", "udp_relay_mode": "native",
-		"zero_rtt_handshake": false, "heartbeat": "10s", "tls": tls,
-	}); err != nil {
-		return err
-	}
+		"zero_rtt_handshake": false, "heartbeat": "10s", "tls": g.pinnedTLS(),
+	})
 	link := fmt.Sprintf("tuic://%s:%s@%s:%d?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni=%s",
-		p.UUID, p.UUID, p.ServerIP, pr.LinkPort, p.SNI)
-	if p.PinB64 != "" {
-		link += "&pinSHA256=" + p.PinHex
-	} else {
-		link += "&allow_insecure=1"
-	}
+		p.UUID, p.UUID, p.ServerIP, pr.LinkPort, p.SNI) + g.pinSuffix("allow_insecure")
 	g.links = append(g.links, link+"#"+p.NodeNameEnc+"-tuic")
 	fmt.Fprintf(&g.info, "协议：TUIC v5（UDP + QUIC，BBR，zero_rtt=false）\n地址：%s 端口：%d UUID：%s 密码：%s SNI：%s\n\n",
 		p.ServerIP, pr.Port, p.UUID, p.UUID, p.SNI)
@@ -326,19 +310,17 @@ func (g *genOut) ws(i int, pr genProto) error {
 		"early_data_header_name": "Sec-WebSocket-Protocol"}
 	mux := map[string]any{"enabled": true, "padding": true}
 	if p.ArgoEnabled {
-		if err := g.writeJSON(fmt.Sprintf("inbound-%d.json", i), map[string]any{
-			"type": "vless", "tag": "vless-ws-tls", "listen": "127.0.0.1", "listen_port": 18081,
+		g.addInbound(map[string]any{
+			"type": "vless", "tag": "vless-ws-tls", "listen": "127.0.0.1", "listen_port": argoOriginPort,
 			"users": []any{map[string]any{"uuid": p.UUID}}, "transport": transport, "multiplex": mux,
-		}); err != nil {
-			return err
-		}
+		})
 		domain := p.ArgoDomainEff
 		if domain == "" {
 			domain = "TRY_CLOUDFLARE_WS（临时隧道）"
 		}
 		fmt.Fprintf(&g.info, "协议：VLESS + WS + TLS（Argo 隧道：cloudflared 回源到本机 18081，类型：%s，隧道域名：%s）\n\n", p.ArgoType, domain)
 	} else {
-		if err := g.writeJSON(fmt.Sprintf("inbound-%d.json", i), map[string]any{
+		g.addInbound(map[string]any{
 			"type": "vless", "tag": "vless-ws-tls", "listen": "::", "listen_port": pr.Port,
 			"tcp_fast_open": true, "users": []any{map[string]any{"uuid": p.UUID}},
 			"transport": transport,
@@ -346,54 +328,40 @@ func (g *genOut) ws(i int, pr genProto) error {
 				"min_version": "1.3", "max_version": "1.3",
 				"certificate_path": p.Cert, "key_path": p.Key},
 			"multiplex": mux,
-		}); err != nil {
-			return err
-		}
+		})
 		fmt.Fprintf(&g.info, "协议：VLESS + WS + TLS（CDN 回源入站，无直连链接）\n地址：%s 端口：%d UUID：%s 域名/SNI：%s WS 路径：%s（自签证书，客户端需 allow insecure）\n\n",
 			p.ServerIP, pr.Port, p.UUID, p.VlessDomain, wsPath)
 	}
-	clientTransport := func(host string) map[string]any {
-		return map[string]any{"type": "ws", "path": wsPath, "headers": map[string]any{"Host": host},
-			"max_early_data": 2560, "early_data_header_name": "Sec-WebSocket-Protocol"}
+	wsOutbound := func(server string, port int, sni, host, suffix string) {
+		g.addOutbound("vless-ws-tls", map[string]any{
+			"type": "vless", "tag": p.NodeName + "-vless-ws-tls-" + suffix, "server": server, "server_port": port,
+			"uuid": p.UUID,
+			"tls": map[string]any{"enabled": true, "server_name": sni,
+				"utls": map[string]any{"enabled": true, "fingerprint": "chrome"}},
+			"transport": map[string]any{"type": "ws", "path": wsPath, "headers": map[string]any{"Host": host},
+				"max_early_data": 2560, "early_data_header_name": "Sec-WebSocket-Protocol"},
+			"multiplex": mux,
+		})
 	}
+	wsLink := func(server string, port int, sni, host, suffix string) string {
+		return fmt.Sprintf("vless://%s@%s:%d?encryption=none&security=tls&sni=%s&fp=chrome&type=ws&host=%s&path=%%2F%s-vless#%s-vless-ws-tls-%s",
+			p.UUID, server, port, sni, host, p.UUID, p.NodeNameEnc, suffix)
+	}
+	// 出站 Argo 优先二选一；链接 CDN+Argo 都发
 	if p.ArgoEnabled {
-		server := p.ArgoDomainEff
-		if server == "" {
-			server = "TRY_CLOUDFLARE_WS"
-		}
-		if err := g.writeJSON("outbound-vless-ws-tls.json", map[string]any{
-			"type": "vless", "tag": p.NodeName + "-vless-ws-tls-argo", "server": server, "server_port": 443,
-			"uuid": p.UUID,
-			"tls": map[string]any{"enabled": true, "server_name": server,
-				"utls": map[string]any{"enabled": true, "fingerprint": "chrome"}},
-			"transport": clientTransport(server), "multiplex": mux,
-		}); err != nil {
-			return err
-		}
+		server := g.argoServer()
+		wsOutbound(server, 443, server, server, "argo")
 	} else if p.CDNHost != "" {
-		if err := g.writeJSON("outbound-vless-ws-tls.json", map[string]any{
-			"type": "vless", "tag": p.NodeName + "-vless-ws-tls-cdn", "server": p.CDNHost, "server_port": p.CDNPort,
-			"uuid": p.UUID,
-			"tls": map[string]any{"enabled": true, "server_name": p.VlessDomain,
-				"utls": map[string]any{"enabled": true, "fingerprint": "chrome"}},
-			"transport": clientTransport(p.VlessDomain), "multiplex": mux,
-		}); err != nil {
-			return err
-		}
+		wsOutbound(p.CDNHost, p.CDNPort, p.VlessDomain, p.VlessDomain, "cdn")
 	}
 	if p.CDNHost != "" {
-		g.links = append(g.links, fmt.Sprintf("vless://%s@%s:%d?encryption=none&security=tls&sni=%s&fp=chrome&type=ws&host=%s&path=%%2F%s-vless#%s-vless-ws-tls-cdn",
-			p.UUID, p.CDNHost, p.CDNPort, p.VlessDomain, p.VlessDomain, p.UUID, p.NodeNameEnc))
+		g.links = append(g.links, wsLink(p.CDNHost, p.CDNPort, p.VlessDomain, p.VlessDomain, "cdn"))
 		fmt.Fprintf(&g.info, "  CDN 优选链接：%s:%d（SNI/Host=%s，需 Cloudflare 橙色云朵 + Origin Rule 回源到端口 %d）\n\n",
 			p.CDNHost, p.CDNPort, p.VlessDomain, pr.Port)
 	}
 	if p.ArgoEnabled {
-		server := p.ArgoDomainEff
-		if server == "" {
-			server = "TRY_CLOUDFLARE_WS"
-		}
-		g.links = append(g.links, fmt.Sprintf("vless://%s@%s:443?encryption=none&security=tls&sni=%s&fp=chrome&type=ws&host=%s&path=%%2F%s-vless#%s-vless-ws-tls-argo",
-			p.UUID, server, server, server, p.UUID, p.NodeNameEnc))
+		server := g.argoServer()
+		g.links = append(g.links, wsLink(server, 443, server, server, "argo"))
 		fmt.Fprintf(&g.info, "  Argo 隧道链接：%s:443（类型：%s）\n\n", server, p.ArgoType)
 	}
 	return nil
@@ -401,21 +369,17 @@ func (g *genOut) ws(i int, pr genProto) error {
 
 func (g *genOut) anytls(i int, pr genProto) error {
 	p := g.p
-	if err := g.writeJSON(fmt.Sprintf("inbound-%d.json", i), map[string]any{
+	g.addInbound(map[string]any{
 		"type": "anytls", "tag": "anytls-reality", "listen": "::", "listen_port": pr.Port,
 		"tcp_fast_open": true,
 		"users":         []any{map[string]any{"password": p.UUID}},
 		"tls":           realityTLS(p.SNI, p.Priv, pr.ShortID, true),
-	}); err != nil {
-		return err
-	}
-	if err := g.writeJSON("outbound-anytls-reality.json", map[string]any{
+	})
+	g.addOutbound("anytls-reality", map[string]any{
 		"type": "anytls", "tag": p.NodeName + "-anytls-reality", "server": p.ServerIP,
 		"server_port": pr.LinkPort, "password": p.UUID,
 		"tls": realityTLS(p.SNI, p.Pub, pr.ShortID, false),
-	}); err != nil {
-		return err
-	}
+	})
 	g.links = append(g.links, fmt.Sprintf("anytls://%s@%s:%d?security=reality&sni=%s&pbk=%s&sid=%s&fp=chrome#%s-anytls-reality",
 		p.UUID, p.ServerIP, pr.LinkPort, p.SNI, p.Pub, pr.ShortID, p.NodeNameEnc))
 	fmt.Fprintf(&g.info, "协议：AnyTLS + Reality\n地址：%s 端口：%d 密码：%s SNI：%s PublicKey：%s ShortId：%s\n\n",
@@ -440,14 +404,12 @@ func jqURI(s string) string {
 
 func (g *genOut) naive(i int, pr genProto) error {
 	p := g.p
-	if err := g.writeJSON(fmt.Sprintf("inbound-%d.json", i), map[string]any{
+	g.addInbound(map[string]any{
 		"type": "naive", "tag": "naive", "listen": "::", "listen_port": pr.Port,
 		"tcp_fast_open": true, "quic_congestion_control": "bbr",
 		"users": []any{map[string]any{"username": p.UUID, "password": p.UUID}},
 		"tls":   map[string]any{"enabled": true, "certificate_path": p.Cert200, "key_path": p.Key},
-	}); err != nil {
-		return err
-	}
+	})
 	certLines := splitNonEmpty(strings.ReplaceAll(p.Cert200Content, "\n", ","))
 	mk := func(tag string, quic bool) map[string]any {
 		m := map[string]any{
@@ -465,11 +427,9 @@ func (g *genOut) naive(i int, pr genProto) error {
 		}
 		return m
 	}
-	if err := g.writeJSON("outbound-naive.json", []any{
+	g.addOutbound("naive", []any{
 		mk(p.NodeName+"-naive-http2", false), mk(p.NodeName+"-naive-quic", true),
-	}); err != nil {
-		return err
-	}
+	})
 	certURL := jqURI(p.Cert200Content)
 	g.links = append(g.links,
 		fmt.Sprintf("naive+https://%s:%s@%s:%d?uot=1&security=tls&sni=%s&tls_certificate=%s#%s-naive-http2",
@@ -483,18 +443,14 @@ func (g *genOut) naive(i int, pr genProto) error {
 
 func (g *genOut) snell(i int, pr genProto) error {
 	p := g.p
-	if err := g.writeJSON(fmt.Sprintf("inbound-%d.json", i), map[string]any{
+	g.addInbound(map[string]any{
 		"type": "snell", "tag": "snell", "listen": "::", "listen_port": pr.Port,
 		"tcp_fast_open": true, "version": 6, "psk": p.UUID, "mode": "default",
-	}); err != nil {
-		return err
-	}
-	if err := g.writeJSON("outbound-snell.json", map[string]any{
+	})
+	g.addOutbound("snell", map[string]any{
 		"type": "snell", "tag": p.NodeName + "-snell", "server": p.ServerIP,
 		"server_port": pr.LinkPort, "version": 6, "psk": p.UUID, "mode": "default", "reuse": true,
-	}); err != nil {
-		return err
-	}
+	})
 	b64 := base64.StdEncoding.EncodeToString([]byte(
 		fmt.Sprintf("chacha20-ietf-poly1305:%s@%s:%d", p.UUID, p.ServerIP, pr.LinkPort)))
 	g.links = append(g.links, fmt.Sprintf("snell://%s?version=6&mode=default&reuse=1&udp=1#%s-snell", b64, p.NodeNameEnc))
