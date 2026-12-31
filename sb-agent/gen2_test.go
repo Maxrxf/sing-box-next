@@ -35,10 +35,10 @@ func TestGenExtras(t *testing.T) {
 	p.Info = &genInfo{
 		ConfigDir: "/etc/sing-box", PortsLabel: "CF443系默认",
 		TemplateSource: "内嵌等价模板", ArgoTunnelEnabled: true,
-		StatsEnabled: true, StatsPort: 19090, SubscribeFiles: true,
+		SubscribeFiles:   true,
 		PortMap:          "59876,59876,59877,,59877,59878,59879",
 		SubscribeEnabled: true, SubscribeToken: "tok123",
-		ArgoFlag: true, SubscribeArgo: true, AgentPort: 18080,
+		ArgoFlag: true, SubscribeArgo: true,
 		AlpineNote: "Alpine + OpenRC：说明\n",
 	}
 	out := runGenParams(t, p)
@@ -112,22 +112,22 @@ func TestGenExtras(t *testing.T) {
 	}
 }
 
-func TestGenClientErrorMarker(t *testing.T) {
+func TestGenClientErrorNoOutput(t *testing.T) {
 	p := testParams()
 	dir := t.TempDir()
 	tpl := filepath.Join(dir, "tpl.json")
 	os.WriteFile(tpl, []byte(`{"outbounds":[]}`), 0o600) // 无占位符：合并后仍有出站？无节点注入
 	p.TemplateFile = tpl
 	out := runGenParams(t, p)
-	// 模板 outbounds 为空：合并后为空，与旧 jq 版 length>0 检查一致判失败
-	if _, err := os.Stat(filepath.Join(out, "client-error.txt")); err != nil {
-		t.Errorf("client-error.txt missing: %v", err)
+	// 模板 outbounds 为空：合并后为空判失败，不产 sing-box.json，gen 本身成功
+	if _, err := os.Stat(filepath.Join(out, "sing-box.json")); !os.IsNotExist(err) {
+		t.Errorf("sing-box.json should not exist on template failure")
 	}
-	// 模板文件不存在 -> client-error.txt，gen 本身成功
+	// 模板文件不存在 -> 同上
 	p.TemplateFile = filepath.Join(dir, "nope.json")
 	out = runGenParams(t, p)
-	if _, err := os.Stat(filepath.Join(out, "client-error.txt")); err != nil {
-		t.Errorf("client-error.txt missing: %v", err)
+	if _, err := os.Stat(filepath.Join(out, "sing-box.json")); !os.IsNotExist(err) {
+		t.Errorf("sing-box.json should not exist on missing template")
 	}
 	if _, err := os.Stat(filepath.Join(out, "config.json")); err != nil {
 		t.Errorf("config.json should still exist: %v", err)
