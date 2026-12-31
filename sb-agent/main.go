@@ -6,7 +6,7 @@
 //     ?format=txt|sing-box 手动覆盖兜底；/<token>、/<token>/ 与其余子路径 404），
 //     按 Host 动态渲染：请求 Host 非 trycloudflare 临时域名时，直连节点地址
 //     替换为 Host（域名/IPv4/IPv6 入口得对应节点地址，ws Argo 链接不变；
-//     --server-ip 告知当前服务器 IP 以识别要替换的地址，空=不动态渲染），
+//     --dynamic-sub 开启（默认关），--server-ip 告知当前服务器 IP），
 //     行为与原 subscribe-server.py 一致（token 读 .subscribe-token，每请求现读，
 //     重置 token 立即生效）。同时听 dispatch 端口（18080）与订阅端口（18082，
 //     兼容固定隧道旧 ingress 直指订阅端口的配置）。
@@ -71,6 +71,7 @@ type config struct {
 	reset              bool
 	argoRestartCmd     string
 	serverIP           string
+	dynamicSub         bool
 	tunnelHealthSec    int
 	tunnelHealCooldown int
 }
@@ -91,7 +92,8 @@ func main() {
 	flag.BoolVar(&cfg.watch, "watch", false, "watch temp tunnel domain via metrics")
 	flag.BoolVar(&cfg.stats, "stats", false, "sample traffic stats")
 	flag.StringVar(&cfg.argoRestartCmd, "argo-restart-cmd", "", "temp tunnel restart command, comma-separated argv (empty=self-heal off)")
-	flag.StringVar(&cfg.serverIP, "server-ip", "", "current server IP in node links, for Host-based dynamic subscription rendering (empty=off)")
+	flag.StringVar(&cfg.serverIP, "server-ip", "", "current server IP in node links, for Host-based dynamic subscription rendering")
+	flag.BoolVar(&cfg.dynamicSub, "dynamic-sub", false, "render subscription by request Host (default off)")
 	flag.IntVar(&cfg.tunnelHealthSec, "tunnel-health-interval", 60, "temp tunnel domain DNS health check interval seconds")
 	flag.IntVar(&cfg.tunnelHealCooldown, "tunnel-heal-cooldown", 300, "minimum seconds between tunnel self-heal restarts")
 	flag.BoolVar(&cfg.once, "once", false, "sample stats once and exit")
@@ -274,6 +276,9 @@ func requestHost(r *http.Request) string {
 // Host 为空、等于当前服务器 IP、或 trycloudflare 临时域名时保持原样
 // （临时域名访问时节点仍走公网 IP，ws 链接本来就是临时域名）。
 func dynamicHost(r *http.Request) string {
+	if !cfg.dynamicSub {
+		return ""
+	}
 	serverIP := strings.Trim(strings.TrimSpace(cfg.serverIP), "[]")
 	if serverIP == "" {
 		return ""
