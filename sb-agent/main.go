@@ -53,7 +53,7 @@ import (
 	"time"
 )
 
-const version = "sb-agent v1.1.0"
+const version = "sb-agent v2.0.0"
 
 type config struct {
 	configDir          string
@@ -78,6 +78,28 @@ type config struct {
 
 var cfg config
 
+// daemonFlags：守护进程模式的标志前缀（服务定义以 --config-dir 开头）。
+// 其余无参/子命令/短选项走 CLI（菜单/安装/管理，阶段 5 迁入）。
+var daemonFlagPrefixes = []string{
+	"--config-dir", "--dispatch-port", "--subscribe-port", "--ws-origin",
+	"--ws-path", "--metrics-port", "--stats-port", "--subscribe=",
+	"--ws-proxy", "--watch", "--stats=", "--argo-restart-cmd",
+	"--server-ip=", "--dynamic-sub=", "--tunnel-health-interval",
+	"--tunnel-heal-cooldown", "--once", "--reset", "--version",
+}
+
+func isDaemonInvocation(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	for _, p := range daemonFlagPrefixes {
+		if strings.HasPrefix(args[0], p) {
+			return true
+		}
+	}
+	return false
+}
+
 func main() {
 	if len(os.Args) > 1 {
 		var err error
@@ -91,7 +113,10 @@ func main() {
 		case "embedded-template":
 			fmt.Fprint(os.Stdout, embeddedTemplate)
 		default:
-			goto daemon
+			if isDaemonInvocation(os.Args[1:]) {
+				goto daemon
+			}
+			os.Exit(runCLI(os.Args[1:]))
 		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, os.Args[1]+":", err)
@@ -99,6 +124,8 @@ func main() {
 		}
 		return
 	}
+	// 无参数：CLI 主菜单（sb 快捷指令指向本二进制）
+	os.Exit(runCLI(nil))
 daemon:
 	var showVersion bool
 	flag.StringVar(&cfg.configDir, "config-dir", "/etc/sing-box", "config directory")
