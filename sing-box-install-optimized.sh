@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
-# sing-box 安装脚本 v6.37 —— 基于 fscarmen/sing-box 的 sing-box.sh 修改，只保留七个协议
+# sing-box 安装脚本 v6.38 —— 基于 fscarmen/sing-box 的 sing-box.sh 修改，只保留七个协议
+# v6.38 第一性原理优化阶段1：二进制统一 download_binary（sing-box tar/deb/rpm、
+#   cloudflared、sb-agent 共用：curl --retry 3 --max-time、临时文件校验后原子落位、
+#   失败清理不落坏文件；GitHub 直连失败自动试镜像前缀，默认 https://gh-proxy.com/，
+#   SB_GH_MIRROR 可覆盖、设空/none/off 禁用）；ensure_layout 只留平铺→分类一代迁移
+#   （删 v6.20 中间态 conf/client.json、sub/64、sub/sub 等）；已删功能残留清理合并为
+#   cleanup_legacy 一张清单（旧订阅/统计/watcher/argo-subscribe 服务与脚本）。
 # v6.37 wizard/sb -d 固定隧道引导：Argo 三选一 Json（推荐）/Token/临时
 #   （兜底）+ 关闭，选固定引导输域名与凭据并校验格式；-l 仍临时隧道。
 # v6.36 动态订阅改默认关闭（照 fscarmen 可选开关）：--dynamic-sub true /
@@ -185,7 +191,7 @@ BIN_PATH="/usr/local/bin/sing-box"
 SERVICE_NAME="sing-box"
 LOG_FILE="/var/log/sing-box-install.log"
 FALLBACK_VERSION="1.14.11"                        # 版本探测全失败时的兜底版本
-SCRIPT_VERSION="v6.37"
+SCRIPT_VERSION="v6.38"
 FSCARMEN_BASE="v1.3.34 (2026.12.26)"  # 底本 fscarmen/sing-box sing-box.sh 版本
 SB_PATH="${SB_PATH:-/usr/bin/sb}"                  # sb 快捷指令位置（指向 $CONFIG_DIR/sb.sh）
 
@@ -487,6 +493,7 @@ Hy2 Realm 打洞默认关（无公网入口/NAT 机器用，--hy2-realm true 开
 守护进程 sb-agent（Go，订阅/分流/watcher/统计/隧道自愈单进程，服务压到 sing-box+cloudflared+sb-agent 三个；临时域名 NXDOMAIN 自动重启隧道换域名）：
   二进制放脚本同目录（sb-agent 或 sb-agent-linux-amd64/arm64）、--agent-bin <路径> 或 --agent-url <URL，{arch} 占位符>；
   无二进制时订阅/统计/Argo 分流报错退出（必需组件）。临时隧道 ws 与订阅共用同一域名
+二进制下载（sing-box/cloudflared/sb-agent）GitHub 直连失败自动试镜像前缀（默认 https://gh-proxy.com/，SB_GH_MIRROR 可覆盖、设空/none/off 禁用）
 协议字母：a=全选 b=xtls-reality c=hysteria2 d=tuic e=vless-ws-tls f=anytls-reality g=naive h=snell
 EOF
 }
@@ -642,17 +649,18 @@ load_last_args_file() {
     return 0
 }
 
-# v6.20 目录分类：conf/ sub/ cert/ log/ 子目录，隐藏状态与二进制留根。
-# ensure_layout：建子目录 + 旧平铺结构迁移（只移不存在目标的文件，不丢凭证）。
+# 目录分类：conf/ sub/ cert/ log/ 子目录，隐藏状态与二进制留根。
+# ensure_layout：建子目录 + 旧平铺结构迁移（只留平铺→分类一代，v6.20 中间态
+# conf/client.json、sub/64、sub/sub 等不再迁移；只移不存在目标的文件，不丢凭证）。
 ensure_layout() {
     [[ -d "$CONFIG_DIR" ]] || return 0
     mkdir -p "$CONFIG_DIR/conf" "$CONFIG_DIR/sub" "$CONFIG_DIR/cert" "$CONFIG_DIR/log"
     local pair src dst
     for pair in \
-        "config.json conf/config.json" "client.json sub/sing-box.json" "conf/client.json sub/sing-box.json" "sub/client.json sub/sing-box.json" \
-        "subscription-info.txt sub/subscription-info.txt" "conf/subscription-info.txt sub/subscription-info.txt" "client-info.txt sub/subscription-info.txt" "conf/client-info.txt sub/subscription-info.txt" "sub/client-info.txt sub/subscription-info.txt" "client-template.json conf/client-template.json" \
-        "last-args.conf conf/last-args.conf" \
-        "subscription.b64 sub/subscription.b64" "subscription.txt sub/subscription.txt" "sub/64 sub/subscription.b64" "sub/sub sub/subscription.txt" \
+        "config.json conf/config.json" "client.json sub/sing-box.json" \
+        "subscription-info.txt sub/subscription-info.txt" "client-info.txt sub/subscription-info.txt" \
+        "client-template.json conf/client-template.json" "last-args.conf conf/last-args.conf" \
+        "subscription.b64 sub/subscription.b64" "subscription.txt sub/subscription.txt" \
         "cert.pem cert/cert.pem" "cert_200.pem cert/cert_200.pem" "key.pem cert/key.pem" \
         "sing-box.log log/sing-box.log" "argo.log log/argo.log" "agent.log log/agent.log"; do
         src="$CONFIG_DIR/${pair%% *}"; dst="$CONFIG_DIR/${pair##* }"
@@ -918,6 +926,46 @@ is_musl() {
     ldd --version 2>&1 | grep -qi musl
 }
 
+# download_binary <URL> <目标路径> [校验命令...]：三处二进制下载统一入口
+# （sing-box tar/deb/rpm、cloudflared、sb-agent）。校验命令里的 {} 替换为下载的
+# 临时文件路径（如 '{}' --version、tar -tzf '{}'），不给则默认 test -s。
+# 先下到目标同目录临时文件，校验通过才原子 mv 落位；下载/校验失败清理临时文件、
+# 不动已有目标（不落坏二进制）。GitHub URL（github.com/raw.githubusercontent.com）
+# 直连失败自动试镜像前缀：默认 https://gh-proxy.com/，SB_GH_MIRROR 可覆盖前缀，
+# 设空/none/off 禁用。日志走 stderr，不污染 stdout 捕获。
+download_binary() {
+    local url="$1" dest="$2"; shift 2
+    [[ -n "$url" && -n "$dest" ]] || return 1
+    local -a verify=("$@")
+    [[ ${#verify[@]} -gt 0 ]] || verify=(test -s '{}')
+    local mirror="${SB_GH_MIRROR-https://gh-proxy.com/}"
+    local -a urls=("$url")
+    case "$mirror" in ""|none|off|-) mirror="" ;; esac
+    if [[ -n "$mirror" ]]; then
+        case "$url" in
+            https://github.com/*|https://raw.githubusercontent.com/*)
+                urls+=("${mirror%/}/$url") ;;
+        esac
+    fi
+    mkdir -p "$(dirname "$dest")" || return 1
+    local tmp="${dest}.tmp.$$" u i
+    for i in "${!urls[@]}"; do
+        u="${urls[$i]}"
+        [[ $i -gt 0 ]] && warn "直连下载失败，改试镜像：$u" >&2
+        rm -f "$tmp"
+        curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 -o "$tmp" "$u" || continue
+        chmod 755 "$tmp" 2>/dev/null || true
+        local -a vcmd=() a
+        for a in "${verify[@]}"; do vcmd+=("${a//\{\}/$tmp}"); done
+        if "${vcmd[@]}" >/dev/null 2>&1; then
+            mv -f "$tmp" "$dest" && return 0
+        fi
+        warn "下载校验失败：$u" >&2
+    done
+    rm -f "$tmp"
+    return 1
+}
+
 # 用 tar 包安装到 $BIN_PATH；musl 系统且上游有 -musl 包的架构改下 musl 版
 install_singbox_tar() {
     local version="$1" suffix=""
@@ -925,7 +973,7 @@ install_singbox_tar() {
         case "$ARCH" in amd64|arm64|armv7) suffix="-musl" ;; esac
     fi
     local base="sing-box-${version}-linux-${ARCH}${suffix}"
-    curl -fsSL --retry 3 -o "${base}.tar.gz" "https://github.com/$REPO/releases/download/v${version}/${base}.tar.gz" || return 1
+    download_binary "https://github.com/$REPO/releases/download/v${version}/${base}.tar.gz" "${base}.tar.gz" tar -tzf '{}' || return 1
     tar -xzf "${base}.tar.gz" || return 1
     install -m 755 "${base}/sing-box" "$BIN_PATH" || return 1
 }
@@ -957,7 +1005,7 @@ install_singbox() {
             local deb_arch="$ARCH"
             case "$ARCH" in armv7) deb_arch="armhf" ;; armv6) deb_arch="armel" ;; esac
             local deb="sing-box_${version}_linux_${deb_arch}.deb"
-            curl -fsSL --retry 3 -o "$deb" "https://github.com/$REPO/releases/download/v${version}/$deb" || rc=1
+            download_binary "https://github.com/$REPO/releases/download/v${version}/$deb" "$deb" || rc=1
             if [[ $rc -eq 0 ]]; then dpkg -i "$deb" || apt-get install -f -y -qq || rc=1; fi
             ;;
         rpm)
@@ -968,7 +1016,7 @@ install_singbox() {
                 armv7) rpm_arch="armv7hl" ;; armv6) rpm_arch="armv6hl" ;;
             esac
             local rpm="sing-box_${version}_linux_${rpm_arch}.rpm"
-            curl -fsSL --retry 3 -o "$rpm" "https://github.com/$REPO/releases/download/v${version}/$rpm" || rc=1
+            download_binary "https://github.com/$REPO/releases/download/v${version}/$rpm" "$rpm" || rc=1
             if [[ $rc -eq 0 ]]; then rpm -Uvh "$rpm" || dnf install -y "./$rpm" || rc=1; fi
             ;;
         tar|apk|arch)
@@ -2293,18 +2341,14 @@ resolve_agent_mode() {
         fi
     done
     if [[ -n "${AGENT_URL:-}" ]]; then
-        local url="${AGENT_URL//\{arch\}/$arch}" tmp=""
-        tmp=$(mktemp)
+        local url="${AGENT_URL//\{arch\}/$arch}"
         info "下载 sb-agent（$arch）..."
-        if curl -fsSL --retry 3 --max-time 120 -o "$tmp" "$url" && chmod 755 "$tmp" && "$tmp" --version >/dev/null 2>&1; then
-            mkdir -p "$CONFIG_DIR/conf" "$CONFIG_DIR/sub" "$CONFIG_DIR/cert" "$CONFIG_DIR/log"
-            cp "$tmp" "$CONFIG_DIR/sb-agent" && chmod 755 "$CONFIG_DIR/sb-agent"
-            rm -f "$tmp"
+        mkdir -p "$CONFIG_DIR/conf" "$CONFIG_DIR/sub" "$CONFIG_DIR/cert" "$CONFIG_DIR/log"
+        if download_binary "$url" "$CONFIG_DIR/sb-agent" '{}' --version; then
             AGENT_BIN="$CONFIG_DIR/sb-agent"; AGENT_MODE="true"
             info "sb-agent 已下载启用（$("$AGENT_BIN" --version 2>/dev/null)）"
             return 0
         fi
-        rm -f "$tmp"
         warn "sb-agent 下载/校验失败（$url）"
         return 0
     fi
@@ -2328,14 +2372,24 @@ agent_needed() {
     return 1
 }
 
-# cleanup_legacy_agent_services：agent 模式迁移清理旧多服务
-# （订阅/统计/watcher 服务停用删除；旧 Token 订阅临时隧道 argo-subscribe 一并清）
-cleanup_legacy_agent_services() {
-    remove_temp_watcher ws; remove_temp_watcher sub
-    remove_subscribe_service
-    remove_stats_service
-    stop_cloudflared_service argo-subscribe "旧订阅隧道"
-    rm -f "$CONFIG_DIR/stats-sampler.py"
+# cleanup_legacy：已删功能残留迁移清理（唯一清单，幂等）。
+# 旧 python 订阅/统计服务、bash watcher（ws/sub）、旧 Token 订阅临时隧道
+# argo-subscribe：停服务、删 OpenRC/systemd 定义、删脚本与 run/pid 残留。
+# 清单每项 "<OpenRC/manual 名> <systemd unit 名>"；现行 sing-box/agent/argo/
+# argo-ws 不在此列，永不误清。关订阅/关统计/关 Argo 与 agent 迁移共用此函数。
+cleanup_legacy() {
+    local pair name unit
+    for pair in \
+        "subscribe sing-box-subscribe" "stats sing-box-stats" \
+        "argo-ws-temp-watch argo-ws-temp-watch" "argo-sub-temp-watch argo-sub-temp-watch" \
+        "argo-subscribe argo-subscribe"; do
+        name="${pair%% *}"; unit="${pair##* }"
+        if is_alpine; then manual_stop "$name" "旧服务 $name" >/dev/null 2>&1 || true; openrc_remove "$name"; fi
+        remove_service_unit "$unit"
+        rm -f "$CONFIG_DIR/run-$name.sh" "$CONFIG_DIR/$name.pid"
+    done
+    rm -f "$CONFIG_DIR/subscribe-server.py" "$CONFIG_DIR/stats-sampler.py" \
+        "$CONFIG_DIR/argo-ws-temp-watch.sh" "$CONFIG_DIR/argo-sub-temp-watch.sh"
     return 0
 }
 
@@ -2483,9 +2537,8 @@ install_cloudflared() {
     esac
     info "下载 cloudflared（Argo 用）..."
     mkdir -p "$CONFIG_DIR/conf" "$CONFIG_DIR/sub" "$CONFIG_DIR/cert" "$CONFIG_DIR/log"
-    if curl -fsSL --retry 3 --max-time 120 -o "$CLOUDFLARED_BIN" "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$cf_arch"; then
-        chmod +x "$CLOUDFLARED_BIN"
-        "$CLOUDFLARED_BIN" --version >/dev/null 2>&1 && { info "cloudflared 已安装"; return 0; }
+    if download_binary "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$cf_arch" "$CLOUDFLARED_BIN" '{}' --version; then
+        info "cloudflared 已安装"; return 0
     fi
     warn "cloudflared 下载/校验失败，Argo 服务跳过"
     return 1
@@ -2494,28 +2547,20 @@ install_cloudflared() {
 setup_subscribe_service() {
     resolve_agent_mode
     if [[ "$SUBSCRIBE_ENABLED" != "true" ]]; then
-        remove_subscribe_service
+        cleanup_legacy
         return 0
     fi
     require_agent
     ensure_subscribe_token
-    # agent 单进程服务订阅路径，旧 python 订阅服务迁移清理；agent 本体由
+    # agent 单进程服务订阅路径，旧多服务残留迁移清理；agent 本体由
     # setup_agent_service 注册（setup_argo 调用）
-    remove_subscribe_service
-    return 0
-}
-
-# remove_subscribe_service：旧版 python 订阅服务迁移清理
-remove_subscribe_service() {
-    if is_alpine; then manual_stop subscribe "订阅服务" >/dev/null 2>&1 || true; openrc_remove subscribe; fi
-    remove_service_unit sing-box-subscribe
-    rm -f "$CONFIG_DIR/subscribe-server.py" "$CONFIG_DIR/run-subscribe.sh" "$CONFIG_DIR/subscribe.pid"
+    cleanup_legacy
     return 0
 }
 setup_stats_service() {
     resolve_agent_mode
     if [[ "${STATS:-true}" != "true" ]]; then
-        remove_stats_service
+        cleanup_legacy
     else
         require_agent
         ensure_stats_secret
@@ -2523,14 +2568,6 @@ setup_stats_service() {
     # agent 单进程采样（--stats 开关随 setup_agent_service 参数）；关统计时
     # 若订阅/watcher 也不需要，setup_agent_service 会一并移除 agent
     setup_agent_service
-    return 0
-}
-
-# remove_stats_service：旧版 python 采样服务迁移清理
-remove_stats_service() {
-    if is_alpine; then manual_stop stats "流量统计采样守护" >/dev/null 2>&1 || true; openrc_remove stats; fi
-    remove_service_unit sing-box-stats
-    rm -f "$CONFIG_DIR/run-stats.sh" "$CONFIG_DIR/stats.pid"
     return 0
 }
 
@@ -2619,15 +2656,6 @@ show_stats() {
 
 # ---- 临时隧道域名刷新（统一一套）：agent watcher 常驻刷新，脚本侧只在
 # generate 后 fetch 等域名、sb -n 前 refresh 现查，两者共用 query/apply ----
-# remove_temp_watcher <ws|sub>：旧版 bash watcher 服务迁移清理（v6.30 起不再生成）
-remove_temp_watcher() {
-    local kind="$1" svc="argo-$1-temp-watch"
-    if is_alpine; then manual_stop "$svc" "Argo 临时域名守护（$kind）" >/dev/null 2>&1 || true; openrc_remove "$svc"; fi
-    remove_service_unit "$svc"
-    rm -f "$CONFIG_DIR/argo-$kind-temp-watch.sh" "$CONFIG_DIR/run-$svc.sh" "$CONFIG_DIR/$svc.pid"
-    return 0
-}
-
 # query_temp_domain：经 cloudflared metrics /quicktunnel 现查 ws 临时域名
 # （临时隧道模式主隧道与 Token 模式 ws 临时隧道共用 metrics 端口），journalctl 兜底
 query_temp_domain() {
@@ -2711,17 +2739,15 @@ setup_argo() {
     resolve_agent_mode
     if [[ "$ARGO_TUNNEL_ENABLED" != "true" ]]; then
         # Argo 关：停并删全部隧道与旧多服务残留，不留残留对外暴露
-        remove_temp_watcher ws; remove_temp_watcher sub
+        cleanup_legacy
         stop_cloudflared_service argo "Argo"
         stop_cloudflared_service argo-ws "ws 临时隧道"
-        stop_cloudflared_service argo-subscribe "旧订阅隧道"
-        remove_subscribe_service
         return 0
     fi
     require_agent
     setup_subscribe_service
-    # agent 先起（分流源站就绪），旧多服务迁移清理，隧道随后
-    cleanup_legacy_agent_services
+    # agent 先起（分流源站就绪），旧多服务残留已由 setup_subscribe_service 的
+    # cleanup_legacy 清理，隧道随后
     setup_agent_service
     install_cloudflared || { warn "cloudflared 不可用，Argo 隧道未启动（修好网络后重跑 generate-config）"; return 0; }
     # temp/json 单隧道 argo（temp 指分流 18080，json ingress 指 18080）；
