@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box 安装脚本 v6.33 —— 基于 fscarmen/sing-box 的 sing-box.sh 修改，只保留七个协议
+# sing-box 安装脚本 v6.34 —— 基于 fscarmen/sing-box 的 sing-box.sh 修改，只保留七个协议
 # v6.33 Token 固定隧道改订阅固定、ws 临时：订阅走固定域名（Cloudflare 面板
 #   ingress 需把固定域名路由指向 127.0.0.1:18080 agent 分流口），ws 另起
 #   trycloudflare 临时隧道（argo-ws 服务），watcher 回填 ws 链接、健康自愈
@@ -176,7 +176,7 @@ BIN_PATH="/usr/local/bin/sing-box"
 SERVICE_NAME="sing-box"
 LOG_FILE="/var/log/sing-box-install.log"
 FALLBACK_VERSION="1.14.11"                        # 版本探测全失败时的兜底版本
-SCRIPT_VERSION="v6.33"
+SCRIPT_VERSION="v6.34"
 FSCARMEN_BASE="v1.3.34 (2026.12.26)"  # 底本 fscarmen/sing-box sing-box.sh 版本
 SB_PATH="${SB_PATH:-/usr/bin/sb}"                  # sb 快捷指令位置（指向 $CONFIG_DIR/sb.sh）
 
@@ -210,7 +210,7 @@ CLOUDFLARED_BIN="$CONFIG_DIR/cloudflared"
 ARGO_ORIGIN_PORT=18081                            # Argo 回源端口：VLESS-WS 本机纯 WS 监听端口
 AGENT_PORT=18080                                  # sb-agent 分流端口（临时隧道唯一源站，ws/订阅按路径分流）
 AGENT_BIN="${SB_AGENT_BIN:-}"                     # sb-agent 二进制路径（--agent-bin/SB_AGENT_BIN），空=自动探测
-AGENT_URL="${SB_AGENT_URL:-}"                     # sb-agent 下载 URL（--agent-url，支持 {arch} 占位符），空=不下载
+AGENT_URL="${SB_AGENT_URL:-https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sb-agent-linux-{arch}}"  # sb-agent 下载 URL（--agent-url 覆盖，支持 {arch} 占位符，- 禁用下载）
 AGENT_MODE="false"                                # 本次是否启用 sb-agent（resolve_agent_mode 填）
 AGENT_RESOLVED=0                                  # 是否已探测过 agent 二进制
 # CDN 优选候选（与 fscarmen/sing-box 现行列表一致，11 个，顺序不变）
