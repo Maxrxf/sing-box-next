@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-# sing-box 安装脚本 v6.34 —— 基于 fscarmen/sing-box 的 sing-box.sh 修改，只保留七个协议
+# sing-box 安装脚本 v6.35 —— 基于 fscarmen/sing-box 的 sing-box.sh 修改，只保留七个协议
+# v6.35 按 Host 动态订阅：sb-agent 渲染 /<token>/sub 时，请求 Host 非
+#   trycloudflare 临时域名则直连节点地址替换为 Host（域名/IPv4/IPv6 入口得
+#   对应节点地址，ws Argo 链接不变，snell base64 内地址同步替换，
+#   sing-box.json 只换 server 等于当前服务器 IP 的出站）；脚本注册 agent
+#   时传 --server-ip（当前服务器 IP，参数记忆同步持久化探测值）。
 # v6.33 Token 固定隧道改订阅固定、ws 临时：订阅走固定域名（Cloudflare 面板
 #   ingress 需把固定域名路由指向 127.0.0.1:18080 agent 分流口），ws 另起
 #   trycloudflare 临时隧道（argo-ws 服务），watcher 回填 ws 链接、健康自愈
@@ -176,7 +181,7 @@ BIN_PATH="/usr/local/bin/sing-box"
 SERVICE_NAME="sing-box"
 LOG_FILE="/var/log/sing-box-install.log"
 FALLBACK_VERSION="1.14.11"                        # 版本探测全失败时的兜底版本
-SCRIPT_VERSION="v6.34"
+SCRIPT_VERSION="v6.35"
 FSCARMEN_BASE="v1.3.34 (2026.12.26)"  # 底本 fscarmen/sing-box sing-box.sh 版本
 SB_PATH="${SB_PATH:-/usr/bin/sb}"                  # sb 快捷指令位置（指向 $CONFIG_DIR/sb.sh）
 
@@ -660,7 +665,7 @@ save_last_args() {
         [[ -n "${PORTS:-}" ]] && echo "PORTS=$PORTS"
         echo "PROTOCOLS=$(join_by ',' "${protocols_arr[@]}")"
         [[ -n "${SNI:-}" ]] && echo "SNI=$SNI"
-        [[ -n "${SERVER_IP:-}" ]] && echo "SERVER_IP=$SERVER_IP"
+        [[ -n "${SERVER_IP:-${server_ip:-}}" ]] && echo "SERVER_IP=${SERVER_IP:-$server_ip}"
         [[ -n "${HY2_OBFS:-}" ]] && echo "HY2_OBFS=$HY2_OBFS"
         [[ -n "${HY2_HOPPING:-}" ]] && echo "HY2_HOPPING=$HY2_HOPPING"
         [[ -n "${HY2_UP:-}" ]] && echo "HY2_UP=$HY2_UP"
@@ -1701,6 +1706,7 @@ write_generated_outputs() {
             echo "订阅链接（经 Argo 隧道，含全部凭据，勿外传）："
             echo "  订阅（单链接自动分格式：sing-box 客户端得 JSON，Throne 等得 base64）：https://$sub_domain/$SUBSCRIBE_TOKEN/sub"
             echo "  手动指定格式（兜底）：在上面链接后加 ?format=txt|sing-box（txt=明文，sing-box=完整 JSON 配置）"
+            echo "  动态订阅：用自己的域名/IPv4/IPv6 访问订阅链接（Host 非临时隧道域名），直连节点地址自动换成该 Host，ws 链接不变；经临时域名访问则节点走公网 IP"
             if [[ "$ARGO_TYPE" == "token" ]]; then
                 echo "  注：Token 模式订阅走固定域名，Cloudflare 面板 ingress 需把固定域名 $ARGO_DOMAIN 路由指向 http://127.0.0.1:$AGENT_PORT（sb-agent 分流口）；ws 走独立临时隧道，域名重启会变，守护自动刷新 ws 链接，客户端靠固定订阅链接更新即可"
             elif [[ "$ARGO_TYPE" == "temp" ]]; then
@@ -2353,7 +2359,7 @@ setup_agent_service() {
         watch="true"
         argo_restart_cmd=$(tunnel_restart_cmd argo-ws)
     fi
-    local agent_cmd="$AGENT_BIN --config-dir $CONFIG_DIR --dispatch-port $AGENT_PORT --subscribe-port $SUBSCRIBE_PORT --ws-origin 127.0.0.1:$ARGO_ORIGIN_PORT --metrics-port $ARGO_METRICS_PORT_WS --stats-port $STATS_PORT --subscribe=${SUBSCRIBE_ENABLED:-false} --ws-proxy=${ARGO_ENABLED:-false} --watch=$watch --stats=${STATS:-true} --argo-restart-cmd=$argo_restart_cmd"
+    local agent_cmd="$AGENT_BIN --config-dir $CONFIG_DIR --dispatch-port $AGENT_PORT --subscribe-port $SUBSCRIBE_PORT --ws-origin 127.0.0.1:$ARGO_ORIGIN_PORT --metrics-port $ARGO_METRICS_PORT_WS --stats-port $STATS_PORT --subscribe=${SUBSCRIBE_ENABLED:-false} --ws-proxy=${ARGO_ENABLED:-false} --watch=$watch --stats=${STATS:-true} --argo-restart-cmd=$argo_restart_cmd --server-ip=${server_ip:-${SERVER_IP:-}}"
     register_service agent "sb-agent 守护进程" "$agent_cmd"
     if is_alpine; then
         manual_restart agent "sb-agent 守护进程" || warn "sb-agent 启动失败，看日志：tail -n 20 $CONFIG_DIR/log/agent.log"
@@ -3007,6 +3013,7 @@ show_nodes() {
                 echo "订阅链接（经 Argo 隧道，含全部凭据，勿外传）："
                 echo "  订阅（单链接自动分格式：sing-box 客户端得 JSON，Throne 等得 base64）：https://$sub_domain/$SUBSCRIBE_TOKEN/sub"
                 echo "  手动指定格式（兜底）：在上面链接后加 ?format=txt|sing-box（txt=明文，sing-box=完整 JSON 配置）"
+                echo "  动态订阅：用自己的域名/IPv4/IPv6 访问订阅链接（Host 非临时隧道域名），直连节点地址自动换成该 Host，ws 链接不变；经临时域名访问则节点走公网 IP"
             else
                 echo "订阅链接：临时隧道域名还没拿到（守护会自动回填 client-info），稍后 sb -n 再看，或看隧道日志（Alpine: tail $CONFIG_DIR/log/argo.log）"
             fi
