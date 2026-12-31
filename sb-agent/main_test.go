@@ -278,3 +278,20 @@ func TestDynamicHostRender(t *testing.T) {
 		t.Fatalf("动态订阅关时应保持原样:\n%s", txt)
 	}
 }
+
+func TestProtoRowsTabKey(t *testing.T) {
+	rows := protoRows(map[string]*protoState{
+		"hysteria2\t77066\t100696": {},
+		"tuic":                     {Up: 16800, Down: 0},
+		"hysteria2":                {Up: 100, Down: 200},
+	})
+	if len(rows) != 2 {
+		t.Fatalf("rows = %v, want 2 merged", rows)
+	}
+	if rows[0].tag != "hysteria2" || rows[0].up != 77166 || rows[0].down != 100896 {
+		t.Errorf("hy2 row wrong: %+v", rows[0])
+	}
+	if got := connTag("hysteria2/hysteria2\t1\t2"); got != "hysteria2" {
+		t.Errorf("connTag = %q", got)
+	}
+}
