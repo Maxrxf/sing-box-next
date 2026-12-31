@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# sing-box 安装脚本 v6.35 —— 基于 fscarmen/sing-box 的 sing-box.sh 修改，只保留七个协议
+# sing-box 安装脚本 v6.36 —— 基于 fscarmen/sing-box 的 sing-box.sh 修改，只保留七个协议
+# v6.36 动态订阅改默认关闭（照 fscarmen 可选开关）：--dynamic-sub true /
+#   sb -d 第 13 项开启，last-args 持久化，agent --dynamic-sub 标志控制渲染。
 # v6.35 按 Host 动态订阅：sb-agent 渲染 /<token>/sub 时，请求 Host 非
 #   trycloudflare 临时域名则直连节点地址替换为 Host（域名/IPv4/IPv6 入口得
 #   对应节点地址，ws Argo 链接不变，snell base64 内地址同步替换，
@@ -181,13 +183,14 @@ BIN_PATH="/usr/local/bin/sing-box"
 SERVICE_NAME="sing-box"
 LOG_FILE="/var/log/sing-box-install.log"
 FALLBACK_VERSION="1.14.11"                        # 版本探测全失败时的兜底版本
-SCRIPT_VERSION="v6.35"
+SCRIPT_VERSION="v6.36"
 FSCARMEN_BASE="v1.3.34 (2026.12.26)"  # 底本 fscarmen/sing-box sing-box.sh 版本
 SB_PATH="${SB_PATH:-/usr/bin/sb}"                  # sb 快捷指令位置（指向 $CONFIG_DIR/sb.sh）
 
 # 以下为可调参数的默认值，来源优先级：命令行 > last-args 记忆 > 环境变量 > 这里
 SUBSCRIBE="${SUBSCRIBE:-true}"                    # 是否生成订阅文件 true | false
 SUBSCRIBE_ARGO="${SUBSCRIBE_ARGO:-true}"          # 订阅经 Argo 对外访问，默认随 Argo 开启而开
+DYNAMIC_SUB="${DYNAMIC_SUB:-false}"               # 按 Host 动态订阅 true|false，默认关（--dynamic-sub true / sb -d 开）
 SUBSCRIBE_TOKEN="${SUBSCRIBE_TOKEN:-}"            # 订阅路径独立随机令牌，空=生成时随机生成并落盘
 SUBSCRIBE_PORT=18082                              # 本地订阅服务端口（只听 127.0.0.1，经 Argo 暴露）
 ARGO_METRICS_PORT_WS=18083                        # ws 临时隧道 cloudflared metrics 端口（取域名用，只听本机）
@@ -475,7 +478,7 @@ sing-box 安装脚本 $SCRIPT_VERSION（7 协议，交互参考 fscarmen/sing-bo
 节点名默认自动生成「IP 国旗 emoji + 主机名」，手动指定加 --node-name <名字>
 完整客户端配置生成到 $CONFIG_DIR/sub/sing-box.json（外部模板+出站注入），换模板加 --client-template <URL|本地路径>
 Argo 隧道默认开启临时隧道（所有安装路径，ws 与订阅随之可用）；--argo false / --no-argo 关，sb -a 停，sb -d 可改固定隧道/关。已配固定隧道或明确关过的机器重跑沿用原设置
-订阅经 Argo 隧道对外访问（默认随 Argo 开，--subscribe-argo false 可关，sb -d 可重置 token）
+订阅经 Argo 隧道对外访问（默认随 Argo 开，--subscribe-argo false 可关，sb -d 可重置 token）；按 Host 动态订阅默认关，--dynamic-sub true 或 sb -d 第 13 项开启
 Alpine：强制 OpenRC（缺包自动 apk 安装、未启动强行拉起），服务注册 /etc/init.d/sing-box* 并开机自启；sb -s / sb -a 启停，日志在 $CONFIG_DIR/log/*.log
 Hy2 Realm 打洞默认关（无公网入口/NAT 机器用，--hy2-realm true 开，默认公共 realm.hy2.io，sb -d 第 12 项可开关；与端口跳跃互斥）
 流量统计默认开（本地 clash_api + 采样守护，跨重启累计，纯本地不上报；--stats false 可关，sb -t 查看）
@@ -511,7 +514,7 @@ parse_args() {
     if [[ "$CMD" == "stats" && "${1:-}" == "reset" ]]; then STATS_ACTION="reset"; shift; fi
     if [[ "$CMD" == "install" || "$CMD" == "generate-config" || "$CMD" == "fast" ]]; then
         case " $* " in
-            *" --fresh "*) PORTS=""; NODE_NAME=""; NODE_NAME_MANUAL=0; NODE_NAME_FORCE_AUTO=1; NODE_NAME_LEGACY_DEFAULT=0; CLIENT_TEMPLATE=""; AGENT_URL=""; SUBSCRIBE_TOKEN=""; SUBSCRIBE_ARGO="true"; STATS="true"; STATS_SECRET=""; HY2_REALM="false"; HY2_REALM_ID=""; ARGO="true"; ARGO_DOMAIN=""; ARGO_AUTH="" ;;
+            *" --fresh "*) PORTS=""; NODE_NAME=""; NODE_NAME_MANUAL=0; NODE_NAME_FORCE_AUTO=1; NODE_NAME_LEGACY_DEFAULT=0; CLIENT_TEMPLATE=""; AGENT_URL=""; SUBSCRIBE_TOKEN=""; SUBSCRIBE_ARGO="true"; DYNAMIC_SUB="false"; STATS="true"; STATS_SECRET=""; HY2_REALM="false"; HY2_REALM_ID=""; ARGO="true"; ARGO_DOMAIN=""; ARGO_AUTH="" ;;
             *) load_last_args ;;
         esac
     fi
@@ -564,6 +567,9 @@ parse_args() {
             --subscribe-argo)
                 case "$2" in true|false) SUBSCRIBE_ARGO="$2" ;; *) err "--subscribe-argo 只支持 true|false，当前：$2"; exit 1 ;; esac
                 shift 2;;
+            --dynamic-sub)
+                case "$2" in true|false) DYNAMIC_SUB="$2" ;; *) err "--dynamic-sub 只支持 true|false，当前：$2"; exit 1 ;; esac
+                shift 2;;
             --agent-bin) AGENT_BIN="$2"; shift 2;;
             --agent-url) if [[ "$2" == "-" ]]; then AGENT_URL=""; else AGENT_URL="$2"; fi; shift 2;;
             --client-template)
@@ -582,7 +588,7 @@ parse_args() {
             *) warn "未知参数：$1"; shift;;
         esac
     done
-    export PROTOCOLS SUBSCRIBE SUBSCRIBE_ARGO STATS HY2_HOPPING HY2_REALM HY2_REALM_URL HY2_REALM_TOKEN HY2_REALM_ID HY2_REALM_STUN PORT_MAP PORTS HY2_OBFS CDN CDN_PORT ARGO ARGO_DOMAIN VLESS_HOST_DOMAIN SERVER_IP_OVERRIDE CLIENT_TEMPLATE
+    export PROTOCOLS SUBSCRIBE SUBSCRIBE_ARGO DYNAMIC_SUB STATS HY2_HOPPING HY2_REALM HY2_REALM_URL HY2_REALM_TOKEN HY2_REALM_ID HY2_REALM_STUN PORT_MAP PORTS HY2_OBFS CDN CDN_PORT ARGO ARGO_DOMAIN VLESS_HOST_DOMAIN SERVER_IP_OVERRIDE CLIENT_TEMPLATE
 }
 
 # ================= 5. 参数记忆 =================
@@ -599,7 +605,7 @@ load_last_args_file() {
     file_layout=$(grep -E '^PORT_LAYOUT=' "$f" | tail -1 | cut -d= -f2- || true)
     file_port=$(grep -E '^PORT=' "$f" | tail -1 | cut -d= -f2- || true)
     file_dual=$(grep -E '^DUAL_443=' "$f" | tail -1 | cut -d= -f2- || true)
-    grep -E '^(PORT|PORTS|PROTOCOLS|SNI|SERVER_IP|HY2_HOPPING|HY2_OBFS|HY2_UP|HY2_DOWN|HY2_REALM|HY2_REALM_URL|HY2_REALM_TOKEN|HY2_REALM_ID|HY2_REALM_STUN|DUAL_443|PORT_MAP|PORT_LAYOUT|CDN|CDN_PORT|ARGO|ARGO_DOMAIN|ARGO_AUTH|VLESS_HOST_DOMAIN|NODE_NAME|CLIENT_TEMPLATE|AGENT_URL|SUBSCRIBE|SUBSCRIBE_ARGO|SUBSCRIBE_TOKEN|STATS|STATS_SECRET|UUID_CONFIRM|REALITY_PRIVATE|REALITY_PUBLIC)=' "$f" > "$tmp" || true
+    grep -E '^(PORT|PORTS|PROTOCOLS|SNI|SERVER_IP|HY2_HOPPING|HY2_OBFS|HY2_UP|HY2_DOWN|HY2_REALM|HY2_REALM_URL|HY2_REALM_TOKEN|HY2_REALM_ID|HY2_REALM_STUN|DUAL_443|PORT_MAP|PORT_LAYOUT|CDN|CDN_PORT|ARGO|ARGO_DOMAIN|ARGO_AUTH|VLESS_HOST_DOMAIN|NODE_NAME|CLIENT_TEMPLATE|AGENT_URL|SUBSCRIBE|SUBSCRIBE_ARGO|DYNAMIC_SUB|SUBSCRIBE_TOKEN|STATS|STATS_SECRET|UUID_CONFIRM|REALITY_PRIVATE|REALITY_PUBLIC)=' "$f" > "$tmp" || true
     # shellcheck disable=SC1090
     set -a; source "$tmp"; set +a; rm -f "$tmp"
     # 记忆里没写 ARGO = 未表态：置空，安装/生成/向导时默认开（临时隧道）；
@@ -680,6 +686,7 @@ save_last_args() {
         [[ -n "${CDN_PORT:-}" ]] && echo "CDN_PORT=$CDN_PORT"
         echo "SUBSCRIBE=${SUBSCRIBE:-true}"
         echo "SUBSCRIBE_ARGO=${SUBSCRIBE_ARGO:-true}"
+        echo "DYNAMIC_SUB=${DYNAMIC_SUB:-false}"
         echo "STATS=${STATS:-true}"
         [[ -n "${STATS_SECRET:-}" ]] && echo "STATS_SECRET=$STATS_SECRET"
         [[ -n "${SUBSCRIBE_TOKEN:-}" ]] && echo "SUBSCRIBE_TOKEN=$SUBSCRIBE_TOKEN"
@@ -1706,7 +1713,7 @@ write_generated_outputs() {
             echo "订阅链接（经 Argo 隧道，含全部凭据，勿外传）："
             echo "  订阅（单链接自动分格式：sing-box 客户端得 JSON，Throne 等得 base64）：https://$sub_domain/$SUBSCRIBE_TOKEN/sub"
             echo "  手动指定格式（兜底）：在上面链接后加 ?format=txt|sing-box（txt=明文，sing-box=完整 JSON 配置）"
-            echo "  动态订阅：用自己的域名/IPv4/IPv6 访问订阅链接（Host 非临时隧道域名），直连节点地址自动换成该 Host，ws 链接不变；经临时域名访问则节点走公网 IP"
+            echo "  动态订阅：$([ "${DYNAMIC_SUB:-false}" == "true" ] && echo "开（用域名/IPv4/IPv6 访问订阅，直连节点地址换成该 Host，ws 不变）" || echo "关（--dynamic-sub true 或 sb -d 第 13 项开启）")"
             if [[ "$ARGO_TYPE" == "token" ]]; then
                 echo "  注：Token 模式订阅走固定域名，Cloudflare 面板 ingress 需把固定域名 $ARGO_DOMAIN 路由指向 http://127.0.0.1:$AGENT_PORT（sb-agent 分流口）；ws 走独立临时隧道，域名重启会变，守护自动刷新 ws 链接，客户端靠固定订阅链接更新即可"
             elif [[ "$ARGO_TYPE" == "temp" ]]; then
@@ -2359,7 +2366,7 @@ setup_agent_service() {
         watch="true"
         argo_restart_cmd=$(tunnel_restart_cmd argo-ws)
     fi
-    local agent_cmd="$AGENT_BIN --config-dir $CONFIG_DIR --dispatch-port $AGENT_PORT --subscribe-port $SUBSCRIBE_PORT --ws-origin 127.0.0.1:$ARGO_ORIGIN_PORT --metrics-port $ARGO_METRICS_PORT_WS --stats-port $STATS_PORT --subscribe=${SUBSCRIBE_ENABLED:-false} --ws-proxy=${ARGO_ENABLED:-false} --watch=$watch --stats=${STATS:-true} --argo-restart-cmd=$argo_restart_cmd --server-ip=${server_ip:-${SERVER_IP:-}}"
+    local agent_cmd="$AGENT_BIN --config-dir $CONFIG_DIR --dispatch-port $AGENT_PORT --subscribe-port $SUBSCRIBE_PORT --ws-origin 127.0.0.1:$ARGO_ORIGIN_PORT --metrics-port $ARGO_METRICS_PORT_WS --stats-port $STATS_PORT --subscribe=${SUBSCRIBE_ENABLED:-false} --ws-proxy=${ARGO_ENABLED:-false} --watch=$watch --stats=${STATS:-true} --argo-restart-cmd=$argo_restart_cmd --server-ip=${server_ip:-${SERVER_IP:-}} --dynamic-sub=${DYNAMIC_SUB:-false}"
     register_service agent "sb-agent 守护进程" "$agent_cmd"
     if is_alpine; then
         manual_restart agent "sb-agent 守护进程" || warn "sb-agent 启动失败，看日志：tail -n 20 $CONFIG_DIR/log/agent.log"
@@ -3013,7 +3020,7 @@ show_nodes() {
                 echo "订阅链接（经 Argo 隧道，含全部凭据，勿外传）："
                 echo "  订阅（单链接自动分格式：sing-box 客户端得 JSON，Throne 等得 base64）：https://$sub_domain/$SUBSCRIBE_TOKEN/sub"
                 echo "  手动指定格式（兜底）：在上面链接后加 ?format=txt|sing-box（txt=明文，sing-box=完整 JSON 配置）"
-                echo "  动态订阅：用自己的域名/IPv4/IPv6 访问订阅链接（Host 非临时隧道域名），直连节点地址自动换成该 Host，ws 链接不变；经临时域名访问则节点走公网 IP"
+                echo "  动态订阅：$([ "${DYNAMIC_SUB:-false}" == "true" ] && echo "开（用域名/IPv4/IPv6 访问订阅，直连节点地址换成该 Host，ws 不变）" || echo "关（--dynamic-sub true 或 sb -d 第 13 项开启）")"
             else
                 echo "订阅链接：临时隧道域名还没拿到（守护会自动回填 client-info），稍后 sb -n 再看，或看隧道日志（Alpine: tail $CONFIG_DIR/log/argo.log）"
             fi
@@ -3061,6 +3068,7 @@ change_params() {
     echo " 10. 订阅 Argo 访问 当前: $([[ "${SUBSCRIBE_ARGO:-true}" == "true" ]] && echo 开 || echo 关)（随 Argo 隧道对外，可重置 token）"
     echo " 12. Hy2 Realm 打洞 当前: $([[ "${HY2_REALM:-false}" == "true" ]] && echo "开（$HY2_REALM_URL）" || echo 关)（无公网入口/NAT 机器用，与端口跳跃互斥）"
     echo " 11. 流量统计      当前: $([[ "${STATS:-true}" == "true" ]] && echo 开 || echo 关)（本地统计，sb -t 查看）"
+    echo " 13. 动态订阅      当前: $([[ "${DYNAMIC_SUB:-false}" == "true" ]] && echo 开 || echo 关)（按 Host 渲染直连节点地址，适合多 IP/域名）"
     echo " 0. 返回"
     ask_input "请选择要改的编号: " "0" || return 0
     case "$INPUT_VAL" in
@@ -3142,6 +3150,12 @@ change_params() {
                1) STATS="true" ;;
                2) STATS="false" ;;
                3) show_stats reset; return 0 ;;
+           esac ;;
+        13) echo " 1. 开启动态订阅 2. 关闭"
+           ask_input "选择 [1]: " "1" v_12 || return 0
+           case "$INPUT_VAL" in
+               1) DYNAMIC_SUB="true" ;;
+               2) DYNAMIC_SUB="false" ;;
            esac ;;
         10) echo " 1. 开启订阅 Argo 访问 2. 关闭 3. 重置订阅 token（旧链接立即失效）"
            ask_input "选择 [1]: " "1" v_123 || return 0
@@ -3277,7 +3291,7 @@ fast_install() {
     else
         ARGO="true"; ARGO_DOMAIN=""; ARGO_AUTH=""
     fi
-    SUBSCRIBE="true"; SUBSCRIBE_ARGO="true"; STATS="true"; HY2_REALM="false"
+    SUBSCRIBE="true"; SUBSCRIBE_ARGO="true"; DYNAMIC_SUB="false"; STATS="true"; HY2_REALM="false"
     NODE_NAME=""; NODE_NAME_MANUAL=0; NODE_NAME_FORCE_AUTO=1; NODE_NAME_LEGACY_DEFAULT=0
     do_install
 }
