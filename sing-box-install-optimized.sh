@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# sing-box 安装脚本 v6.36 —— 基于 fscarmen/sing-box 的 sing-box.sh 修改，只保留七个协议
+# sing-box 安装脚本 v6.37 —— 基于 fscarmen/sing-box 的 sing-box.sh 修改，只保留七个协议
+# v6.37 wizard/sb -d 固定隧道引导：Argo 三选一 Json（推荐）/Token/临时
+#   （兜底）+ 关闭，选固定引导输域名与凭据并校验格式；-l 仍临时隧道。
 # v6.36 动态订阅改默认关闭（照 fscarmen 可选开关）：--dynamic-sub true /
 #   sb -d 第 13 项开启，last-args 持久化，agent --dynamic-sub 标志控制渲染。
 # v6.35 按 Host 动态订阅：sb-agent 渲染 /<token>/sub 时，请求 Host 非
@@ -183,7 +185,7 @@ BIN_PATH="/usr/local/bin/sing-box"
 SERVICE_NAME="sing-box"
 LOG_FILE="/var/log/sing-box-install.log"
 FALLBACK_VERSION="1.14.11"                        # 版本探测全失败时的兜底版本
-SCRIPT_VERSION="v6.36"
+SCRIPT_VERSION="v6.37"
 FSCARMEN_BASE="v1.3.34 (2026.12.26)"  # 底本 fscarmen/sing-box sing-box.sh 版本
 SB_PATH="${SB_PATH:-/usr/bin/sb}"                  # sb 快捷指令位置（指向 $CONFIG_DIR/sb.sh）
 
@@ -2903,6 +2905,53 @@ v_ports_list() { ports_list_valid "$1" "${PORTS_CHECK_PROTOCOLS:-${PROTOCOLS:-$D
 v_123()     { [[ "$1" =~ ^[123]$ ]]; }
 v_1234()    { [[ "$1" =~ ^[1234]$ ]]; }
 v_01()      { [[ "$1" =~ ^[01]$ ]]; }
+v_12345()   { [[ "$1" =~ ^[12345]$ ]]; }
+v_argo_json()  { [[ "$1" == *'"TunnelSecret"'* && "$1" == *'"TunnelID"'* ]]; }
+v_argo_token() { [[ "$1" =~ ^[A-Za-z0-9+/=._-]{120,250}$ ]]; }
+
+# argo_guide_select [allow_cdn]：固定隧道引导三选一 + 关闭（wizard 与 sb -d 共用）。
+# 1 Json（推荐，ws+订阅共用固定域名）2 Token（订阅固定、ws 临时）
+# 3 临时隧道（兜底）4 关闭 Argo；allow_cdn=1 时多 5 CDN 优选（仅 wizard 选了 ws）。
+# 结果写入 ARGO/ARGO_DOMAIN/ARGO_AUTH（选 CDN 时置 ARGO_GUIDE_CDN=1 由调用方处理）；
+# 默认值按当前设置（无设置默认临时隧道，零配置可过）。
+argo_guide_select() {
+    local allow_cdn="${1:-0}" def=3
+    ARGO_GUIDE_CDN=0
+    if [[ "${ARGO:-}" == "false" && -z "${CDN:-}" ]]; then def=4
+    elif [[ -n "${CDN:-}" && "$allow_cdn" == "1" ]]; then def=5
+    elif [[ -n "${ARGO_AUTH:-}" ]]; then
+        if v_argo_json "$ARGO_AUTH"; then def=1; else def=2; fi
+    fi
+    echo "  1. 固定隧道 Json（推荐：ws+订阅共用固定域名，链接永不变）"
+    echo "     需域名托管 Cloudflare，并准备隧道凭据 Json（含 TunnelID/TunnelSecret，cloudflared tunnel create 生成）"
+    echo "  2. 固定隧道 Token（订阅走固定域名、ws 走临时隧道）"
+    echo "     需在 Cloudflare 面板把固定域名 ingress 路由指向 http://127.0.0.1:$AGENT_PORT（sb-agent 分流口）"
+    echo "  3. 临时隧道（兜底：零配置，trycloudflare 随机域名，重启会变，守护自动刷新链接）"
+    echo "  4. 关闭 Argo（ws 与订阅无隧道）"
+    [[ "$allow_cdn" == "1" ]] && echo "  5. CDN 优选（要自己的 CF 域名 + Origin Rule，不用 Argo）"
+    local validator=v_1234; [[ "$allow_cdn" == "1" ]] && validator=v_12345
+    ask_input "请选择 [$def]: " "$def" "$validator" || return 1
+    case "$INPUT_VAL" in
+        1) ARGO="true"
+           echo "  Json 模式：域名需已托管 Cloudflare，凭据 Json 在 cloudflared tunnel create 后生成（含 AccountTag/TunnelSecret/TunnelID）。"
+           ask_input "固定隧道域名 [${ARGO_DOMAIN:-}]: " "${ARGO_DOMAIN:-}" v_domain || return 1
+           ARGO_DOMAIN="$INPUT_VAL"
+           local def_auth=""; v_argo_json "${ARGO_AUTH:-}" && def_auth="$ARGO_AUTH"
+           ask_input "凭据 Json（一行粘贴，含 TunnelID/TunnelSecret${def_auth:+，回车保留现有}）: " "$def_auth" v_argo_json || return 1
+           ARGO_AUTH="$INPUT_VAL" ;;
+        2) ARGO="true"
+           echo "  Token 模式：订阅走固定域名，请先在 Cloudflare 面板把该域名 ingress 路由指向 http://127.0.0.1:$AGENT_PORT；ws 另起临时隧道。"
+           ask_input "固定隧道域名 [${ARGO_DOMAIN:-}]: " "${ARGO_DOMAIN:-}" v_domain || return 1
+           ARGO_DOMAIN="$INPUT_VAL"
+           local def_token=""; v_argo_token "${ARGO_AUTH:-}" && def_token="$ARGO_AUTH"
+           ask_input "隧道 Token（120-250 字符${def_token:+，回车保留现有}）: " "$def_token" v_argo_token || return 1
+           ARGO_AUTH="$INPUT_VAL" ;;
+        3) ARGO="true"; ARGO_DOMAIN=""; ARGO_AUTH="" ;;
+        4) ARGO="false" ;;
+        5) ARGO_GUIDE_CDN=1 ;;
+    esac
+    return 0
+}
 
 # letters_to_protocols <a|字母组合如 bcd|逗号分隔名字>：输出逗号分隔协议名，非法返回 1
 letters_to_protocols() {
@@ -3051,7 +3100,9 @@ change_params() {
     load_last_args
     [[ -z "${ARGO:-}" ]] && ARGO="true"   # 未表态默认开临时隧道，重新生成时落盘
     local argo_label="关"
-    [[ "${ARGO:-false}" == "true" && -n "${ARGO_AUTH:-}" ]] && argo_label="固定隧道 ${ARGO_DOMAIN:-}"
+    if [[ "${ARGO:-false}" == "true" && -n "${ARGO_AUTH:-}" ]]; then
+        if [[ "$ARGO_AUTH" == *'"TunnelSecret"'* ]]; then argo_label="固定隧道 Json ${ARGO_DOMAIN:-}"; else argo_label="固定隧道 Token ${ARGO_DOMAIN:-}（订阅固定、ws 临时）"; fi
+    fi
     [[ "${ARGO:-false}" == "true" && -z "${ARGO_AUTH:-}" ]] && argo_label="临时隧道（默认）"
     echo "=== 修改参数（当前生效值，改完重新生成，凭证不变）==="
     echo " 1. 端口            当前: $(ports_label)"
@@ -3103,17 +3154,7 @@ change_params() {
                ask_input "你的 Cloudflare 域名（必填）[${VLESS_HOST_DOMAIN:-}]: " "${VLESS_HOST_DOMAIN:-}" v_domain || return 0
                VLESS_HOST_DOMAIN="$INPUT_VAL"
            fi ;;
-        5) echo " 1. 临时隧道 2. 固定隧道 3. 关闭"
-           ask_input "选择: " "1" v_123 || return 0
-           case "$INPUT_VAL" in
-               1) ARGO="true"; ARGO_DOMAIN=""; ARGO_AUTH="" ;;
-               2) ARGO="true"
-                  ask_input "隧道域名 [${ARGO_DOMAIN:-}]: " "${ARGO_DOMAIN:-}" v_domain || return 0
-                  ARGO_DOMAIN="$INPUT_VAL"
-                  ask_input "Json 凭据或 Token（回车保留现有）: " "${ARGO_AUTH:-}" v_nonempty || return 0
-                  ARGO_AUTH="$INPUT_VAL" ;;
-               3) ARGO="false" ;;
-           esac ;;
+        5) argo_guide_select 0 || return 0 ;;
         6) ask_input "Hy2 混淆 gecko/salamander/none [${HY2_OBFS:-gecko}]: " "${HY2_OBFS:-gecko}" v_obfs || return 0
            HY2_OBFS="$INPUT_VAL" ;;
         7) ask_input "服务器 IP（- = 自动探测）[${SERVER_IP:-自动}]: " "${SERVER_IP:--}" v_nonempty || return 0
@@ -3332,48 +3373,29 @@ custom_install() {
            PORTS="${INPUT_VAL// /}"; CLI_PORTS_SET=1; SAVED_PROTOCOLS="$PROTOCOLS" ;;
     esac
 
-    if [[ "$has_ws" == "true" ]]; then
-        step=$((step + 1)); echo ""; echo "[步骤 $step] vless-ws-tls 回源方式（WS 只走 CDN/Argo，无直连）"
-        echo "  1. Argo 临时隧道（默认，零配置，域名重启会变，自动刷新订阅）"
-        echo "  2. Argo 固定隧道（要自己的域名 + Json/Token）"
-        echo "  3. CDN 优选（要自己的 CF 域名 + Origin Rule）"
-        echo "  4. 不开（vless-ws-tls 将被跳过，订阅也无外部链接）"
-        local def_ws=1
-        [[ -n "${CDN:-}" ]] && def_ws=3
-        [[ "${ARGO:-}" == "true" && -n "${ARGO_AUTH:-}" ]] && def_ws=2
-        [[ "${ARGO:-}" == "false" && -z "${CDN:-}" ]] && def_ws=4
-        while true; do
-            ask_input "请选择 [$def_ws]: " "$def_ws" v_1234 || return 0
-            case "$INPUT_VAL" in
-                1) ARGO="true"; ARGO_DOMAIN=""; ARGO_AUTH=""; CDN=""; break ;;
-                2) ARGO="true"; CDN=""
-                   ask_input "隧道域名: " "${ARGO_DOMAIN:-}" v_domain || return 0
-                   ARGO_DOMAIN="$INPUT_VAL"
-                   ask_input "Json 凭据或 Token: " "${ARGO_AUTH:-}" v_nonempty || return 0
-                   ARGO_AUTH="$INPUT_VAL"; break ;;
-                3) ARGO="false"
-                   ask_input "你的 Cloudflare 域名（必填，橙色云朵 + SSL Full）: " "${VLESS_HOST_DOMAIN:-}" v_domain || return 0
-                   VLESS_HOST_DOMAIN="$INPUT_VAL"
-                   list_cdn
-                   ask_input "优选序号 1-${#CDN_DOMAIN[@]} 或域名/IP[:端口] [${CDN:-1}]: " "${CDN:-1}" v_nonempty || return 0
-                   CDN="$INPUT_VAL"; break ;;
-                4) if [[ "$PROTOCOLS" == "vless-ws-tls" ]]; then
-                       echo "只选了 vless-ws-tls，不开回源没法装，请重新选。"
-                       continue
-                   fi
-                   ARGO="false"; CDN=""; break ;;
-            esac
-        done
-    else
-        # 没选 ws：Argo 默认开、只给订阅用；明确关过则沿用关闭
-        CDN=""
-        [[ -z "${ARGO:-}" ]] && ARGO="true"
-        if [[ "${ARGO:-}" == "true" ]]; then
-            echo "未选 vless-ws-tls，Argo（$([[ -n "${ARGO_AUTH:-}" ]] && echo "固定隧道 ${ARGO_DOMAIN:-}" || echo "临时隧道")）将只给订阅对外访问用，sb -d 可关。"
+    step=$((step + 1)); echo ""; echo "[步骤 $step] Argo 隧道（ws 回源 + 订阅对外访问；有域名建议固定隧道）"
+    while true; do
+        if [[ "$has_ws" == "true" ]]; then
+            argo_guide_select 1 || return 0
         else
-            echo "Argo 已关闭（沿用上次设置），订阅无外部链接，sb -d 可开启。"
+            echo "（未选 vless-ws-tls，Argo 只给订阅对外访问用）"
+            argo_guide_select 0 || return 0
         fi
-    fi
+        if [[ "${ARGO_GUIDE_CDN:-0}" == "1" ]]; then
+            ARGO="false"
+            ask_input "你的 Cloudflare 域名（必填，橙色云朵 + SSL Full）: " "${VLESS_HOST_DOMAIN:-}" v_domain || return 0
+            VLESS_HOST_DOMAIN="$INPUT_VAL"
+            list_cdn
+            ask_input "优选序号 1-${#CDN_DOMAIN[@]} 或域名/IP[:端口] [${CDN:-1}]: " "${CDN:-1}" v_nonempty || return 0
+            CDN="$INPUT_VAL"; break
+        fi
+        CDN=""
+        if [[ "${ARGO:-false}" != "true" && "$PROTOCOLS" == "vless-ws-tls" ]]; then
+            echo "只选了 vless-ws-tls，关闭 Argo 没法装，请重新选。"
+            continue
+        fi
+        break
+    done
 
     step=$((step + 1)); echo ""; echo "[步骤 $step] NAT/LXC 端口映射（普通 VPS 回车跳过）"
     local def_nat="n"; [[ -n "${PORT_MAP:-}" ]] && def_nat="y"
@@ -3449,7 +3471,9 @@ custom_install() {
         j=$((j + 1))
     done
     [[ "${ARGO:-false}" == "true" && -z "${ARGO_AUTH:-}" ]] && echo "Argo：临时隧道（默认开启）"
-    [[ "${ARGO:-false}" == "true" && -n "${ARGO_AUTH:-}" ]] && echo "Argo：固定隧道 ${ARGO_DOMAIN:-}"
+    if [[ "${ARGO:-false}" == "true" && -n "${ARGO_AUTH:-}" ]]; then
+        if [[ "$ARGO_AUTH" == *'"TunnelSecret"'* ]]; then echo "Argo：固定隧道 Json ${ARGO_DOMAIN:-}（ws+订阅共用固定域名）"; else echo "Argo：固定隧道 Token ${ARGO_DOMAIN:-}（订阅固定、ws 临时；面板 ingress 需指 127.0.0.1:$AGENT_PORT）"; fi
+    fi
     [[ "${ARGO:-false}" != "true" ]] && echo "Argo：关（ws 与订阅无隧道，sb -d 可开启）"
     [[ -n "${CDN:-}" ]] && echo "CDN 优选：$CDN（域名 $VLESS_HOST_DOMAIN，需 Origin Rule 回源到 WS 端口）"
     if [[ "${ARGO:-false}" == "true" && "${SUBSCRIBE_ARGO:-true}" == "true" ]]; then
