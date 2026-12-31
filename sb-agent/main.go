@@ -53,7 +53,7 @@ import (
 	"time"
 )
 
-const version = "sb-agent v2.0.0"
+const version = "sb-agent v2.0.1"
 
 type config struct {
 	configDir          string
@@ -67,8 +67,6 @@ type config struct {
 	wsProxy            bool
 	watch              bool
 	stats              bool
-	once               bool
-	reset              bool
 	argoRestartCmd     string
 	serverIP           string
 	dynamicSub         bool
@@ -78,63 +76,31 @@ type config struct {
 
 var cfg config
 
-// daemonFlags：守护进程模式的标志前缀（服务定义以 --config-dir 开头）。
-// 其余无参/子命令/短选项走 CLI（菜单/安装/管理，阶段 5 迁入）。
-var daemonFlagPrefixes = []string{
-	"--config-dir", "--dispatch-port", "--subscribe-port", "--ws-origin",
-	"--ws-path", "--metrics-port", "--stats-port", "--subscribe=",
-	"--ws-proxy", "--watch", "--stats=", "--argo-restart-cmd",
-	"--server-ip=", "--dynamic-sub=", "--tunnel-health-interval",
-	"--tunnel-heal-cooldown", "--once", "--reset", "--version",
-}
-
+// isDaemonInvocation：服务定义恒以 --config-dir 开头，探活恒 --version；
+// 其余无参/子命令/短选项走 CLI（菜单/安装/管理）。
 func isDaemonInvocation(args []string) bool {
-	if len(args) == 0 {
-		return false
-	}
-	for _, p := range daemonFlagPrefixes {
-		if strings.HasPrefix(args[0], p) {
-			return true
-		}
-	}
-	return false
+	return len(args) > 0 && (args[0] == "--config-dir" ||
+		strings.HasPrefix(args[0], "--config-dir=") || args[0] == "--version")
 }
 
 func main() {
+	if len(os.Args) > 1 && isDaemonInvocation(os.Args[1:]) {
+		goto daemon
+	}
 	if len(os.Args) > 1 {
-		var err error
-		switch os.Args[1] {
-		case "gen":
-			err = runGen(os.Args[2:])
-		case "svc":
-			err = runSvc(os.Args[2:])
-		case "validate-template":
-			err = runValidateTemplate(os.Args[2:])
-		case "embedded-template":
-			fmt.Fprint(os.Stdout, embeddedTemplate)
-		default:
-			if isDaemonInvocation(os.Args[1:]) {
-				goto daemon
-			}
-			os.Exit(runCLI(os.Args[1:]))
-		}
-		if err != nil {
-			fmt.Fprintln(os.Stderr, os.Args[1]+":", err)
-			os.Exit(1)
-		}
-		return
+		os.Exit(runCLI(os.Args[1:]))
 	}
 	// 无参数：CLI 主菜单（sb 快捷指令指向本二进制）
 	os.Exit(runCLI(nil))
 daemon:
-	var showVersion bool
+	var showVersion, once, reset bool
 	flag.StringVar(&cfg.configDir, "config-dir", "/etc/sing-box", "config directory")
-	flag.IntVar(&cfg.dispatchPort, "dispatch-port", 18080, "ws/subscribe dispatch port (tunnel origin)")
-	flag.IntVar(&cfg.subscribePort, "subscribe-port", 18082, "subscribe-only port (legacy ingress compat)")
-	flag.StringVar(&cfg.wsOrigin, "ws-origin", "127.0.0.1:18081", "vless-ws origin host:port")
+	flag.IntVar(&cfg.dispatchPort, "dispatch-port", agentPort, "ws/subscribe dispatch port (tunnel origin)")
+	flag.IntVar(&cfg.subscribePort, "subscribe-port", subscribePort, "subscribe-only port (legacy ingress compat)")
+	flag.StringVar(&cfg.wsOrigin, "ws-origin", fmt.Sprintf("127.0.0.1:%d", argoOriginPort), "vless-ws origin host:port")
 	flag.StringVar(&cfg.wsPath, "ws-path", "", "ws path override (default: read from config.json)")
-	flag.IntVar(&cfg.metricsPort, "metrics-port", 18083, "cloudflared metrics port")
-	flag.IntVar(&cfg.statsPort, "stats-port", 19090, "clash_api port")
+	flag.IntVar(&cfg.metricsPort, "metrics-port", metricsPortWS, "cloudflared metrics port")
+	flag.IntVar(&cfg.statsPort, "stats-port", statsPort, "clash_api port")
 	flag.BoolVar(&cfg.subscribe, "subscribe", true, "serve subscription paths")
 	flag.BoolVar(&cfg.wsProxy, "ws-proxy", true, "proxy ws path to ws origin")
 	flag.BoolVar(&cfg.watch, "watch", false, "watch temp tunnel domain via metrics")
@@ -144,8 +110,8 @@ daemon:
 	flag.BoolVar(&cfg.dynamicSub, "dynamic-sub", false, "render subscription by request Host (default off)")
 	flag.IntVar(&cfg.tunnelHealthSec, "tunnel-health-interval", 60, "temp tunnel domain DNS health check interval seconds")
 	flag.IntVar(&cfg.tunnelHealCooldown, "tunnel-heal-cooldown", 300, "minimum seconds between tunnel self-heal restarts")
-	flag.BoolVar(&cfg.once, "once", false, "sample stats once and exit")
-	flag.BoolVar(&cfg.reset, "reset", false, "reset stats baseline and exit")
+	flag.BoolVar(&once, "once", false, "sample stats once and exit")
+	flag.BoolVar(&reset, "reset", false, "reset stats baseline and exit")
 	flag.BoolVar(&showVersion, "version", false, "print version and exit")
 	flag.Parse()
 
@@ -153,20 +119,19 @@ daemon:
 		fmt.Println(version)
 		return
 	}
-	if cfg.reset {
+	if reset {
 		if err := statsReset(); err != nil {
 			log.Fatalf("stats reset: %v", err)
 		}
 		return
 	}
-	if cfg.once {
+	if once {
 		if err := statsSampleOnce(); err != nil {
 			log.Fatalf("stats sample: %v", err)
 		}
 		return
 	}
 
-	log.SetFlags(log.LstdFlags)
 	log.Printf("%s starting: config-dir=%s dispatch=127.0.0.1:%d subscribe-port=%d subscribe=%v ws-proxy=%v watch=%v stats=%v tunnel-heal=%v",
 		version, cfg.configDir, cfg.dispatchPort, cfg.subscribePort, cfg.subscribe, cfg.wsProxy, cfg.watch, cfg.stats,
 		cfg.argoRestartCmd != "")
@@ -219,16 +184,6 @@ var subscribeRoutes = map[string]struct {
 
 var singBoxUARe = regexp.MustCompile(`(?i)(sing-?box|^(sfa|sfi|sfm)([^a-z]|$))`)
 
-func isSingBoxUA(ua string) bool { return singBoxUARe.MatchString(ua) }
-
-func currentToken() string {
-	data, err := os.ReadFile(filepath.Join(cfg.configDir, ".subscribe-token"))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(data))
-}
-
 // serveSubscribe 处理 /<token>/<route>；命中返回 true（已写响应），未命中返回 false。
 func serveSubscribe(w http.ResponseWriter, r *http.Request) bool {
 	if !cfg.subscribe {
@@ -237,12 +192,8 @@ func serveSubscribe(w http.ResponseWriter, r *http.Request) bool {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return false
 	}
-	path := r.URL.Path
-	if strings.Contains(path, "..") {
-		return false
-	}
-	parts := strings.Split(strings.Trim(path, "/"), "/")
-	token := currentToken()
+	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	token := readStateFile(".subscribe-token")
 	// 入口固定 /<token>/sub；/<token>、/<token>/ 与其余子路径 404。
 	if token == "" || len(parts) != 2 || parts[0] != token || parts[1] != "sub" {
 		return false
@@ -259,16 +210,14 @@ func serveSubscribe(w http.ResponseWriter, r *http.Request) bool {
 		default:
 			return false
 		}
-	} else if isSingBoxUA(r.UserAgent()) {
+	} else if singBoxUARe.MatchString(r.UserAgent()) {
 		routeName = "sing-box"
 	}
-	route, ok := subscribeRoutes[routeName]
-	if !ok {
-		return false
-	}
+	route := subscribeRoutes[routeName]
+	host := dynamicHost(r)
 	// 按 Host 动态渲染：base64 需从明文链接现渲染再编码（文件里的 b64 是原 IP 版）
 	srcFile := route.file
-	if host := dynamicHost(r); host != "" && routeName == "" {
+	if host != "" && routeName == "" {
 		srcFile = subscribeRoutes["txt"].file
 	}
 	data, err := os.ReadFile(filepath.Join(cfg.configDir, srcFile))
@@ -277,7 +226,7 @@ func serveSubscribe(w http.ResponseWriter, r *http.Request) bool {
 		http.Error(w, "not found", http.StatusNotFound)
 		return true
 	}
-	if host := dynamicHost(r); host != "" {
+	if host != "" {
 		switch routeName {
 		case "":
 			data = []byte(base64.StdEncoding.EncodeToString(renderLinks(data, host)))
@@ -327,7 +276,7 @@ func dynamicHost(r *http.Request) string {
 	if !cfg.dynamicSub {
 		return ""
 	}
-	serverIP := strings.Trim(strings.TrimSpace(cfg.serverIP), "[]")
+	serverIP := normalizedServerIP()
 	if serverIP == "" {
 		return ""
 	}
@@ -339,6 +288,16 @@ func dynamicHost(r *http.Request) string {
 		return ""
 	}
 	return host
+}
+
+func normalizedServerIP() string {
+	return strings.Trim(strings.TrimSpace(cfg.serverIP), "[]")
+}
+
+// replaceServerAddr 把 @IP: / @[IP]: 换成 @host:（IPv6 host 加方括号）
+func replaceServerAddr(s, serverIP, host string) string {
+	s = strings.ReplaceAll(s, "@["+serverIP+"]:", "@"+urlHost(host)+":")
+	return strings.ReplaceAll(s, "@"+serverIP+":", "@"+urlHost(host)+":")
 }
 
 // urlHost：链接里写地址的形态，IPv6 加方括号。
@@ -353,16 +312,14 @@ func urlHost(host string) string {
 // 直连链接形态 scheme://凭据@IP:端口；ws Argo/CDN 链接是域名，不受影响。
 // snell 链接地址藏在 base64 里（method:psk@IP:端口），解码替换后重编码。
 func renderLinks(data []byte, host string) []byte {
-	serverIP := strings.Trim(strings.TrimSpace(cfg.serverIP), "[]")
+	serverIP := normalizedServerIP()
 	lines := strings.Split(string(data), "\n")
 	for i, line := range lines {
 		if strings.HasPrefix(line, "snell://") {
 			lines[i] = renderSnellLink(line, serverIP, host)
 			continue
 		}
-		line = strings.ReplaceAll(line, "@["+serverIP+"]:", "@"+urlHost(host)+":")
-		line = strings.ReplaceAll(line, "@"+serverIP+":", "@"+urlHost(host)+":")
-		lines[i] = line
+		lines[i] = replaceServerAddr(line, serverIP, host)
 	}
 	return []byte(strings.Join(lines, "\n"))
 }
@@ -379,9 +336,7 @@ func renderSnellLink(line, serverIP, host string) string {
 			return line
 		}
 	}
-	s := string(decoded)
-	s = strings.ReplaceAll(s, "@["+serverIP+"]:", "@"+urlHost(host)+":")
-	s = strings.ReplaceAll(s, "@"+serverIP+":", "@"+urlHost(host)+":")
+	s := replaceServerAddr(string(decoded), serverIP, host)
 	return "snell://" + base64.StdEncoding.EncodeToString([]byte(s)) + suffix
 }
 
@@ -389,7 +344,7 @@ func renderSnellLink(line, serverIP, host string) string {
 // （文本级替换保格式；ws Argo/CDN 出站 server 是域名、realm 无 server，不受影响；
 // JSON 里 IPv6 不加方括号）。
 func renderSingBoxJSON(data []byte, host string) []byte {
-	serverIP := strings.Trim(strings.TrimSpace(cfg.serverIP), "[]")
+	serverIP := normalizedServerIP()
 	re := regexp.MustCompile(`"server"(\s*:\s*)"\[?` + regexp.QuoteMeta(serverIP) + `\]?"`)
 	return re.ReplaceAll(data, []byte(`"server"$1"`+host+`"`))
 }
@@ -447,7 +402,7 @@ func currentWSPath() string {
 		return wsPathCached
 	}
 	for _, in := range conf.Inbounds {
-		if in.Transport != nil && in.Transport.Type == "ws" && in.ListenPort == 18081 && in.Transport.Path != "" {
+		if in.Transport != nil && in.Transport.Type == "ws" && in.ListenPort == argoOriginPort && in.Transport.Path != "" {
 			wsPathCached = in.Transport.Path
 			return wsPathCached
 		}
@@ -518,8 +473,12 @@ func readStateFile(name string) string {
 // .argo-domain，并重算 subscription.b64。临时隧道模式 ws/sub 同域名，订阅
 // 占位符一并刷；Token 模式订阅为固定域名、无订阅占位符，只刷 ws 链接，
 // 旧域名只可能是旧 ws 临时域名，不会碰固定订阅域名。等价原 bash watcher。
-func refreshTempDomain(domain string) {
-	old := readStateFile(".argo-domain")
+func refreshTempDomain(domain string) { refreshTempDomainFiles(cfg.configDir, domain) }
+
+// refreshTempDomainFiles 共享实现（守护 watcher 与 CLI applyTempDomain 共用）
+func refreshTempDomainFiles(configDir, domain string) {
+	oldB, _ := os.ReadFile(filepath.Join(configDir, ".argo-domain"))
+	old := strings.TrimSpace(string(oldB))
 	replacements := []string{
 		"TRY_CLOUDFLARE_WS", domain,
 		"TRY_CLOUDFLARE_SUB", domain,
@@ -529,7 +488,7 @@ func refreshTempDomain(domain string) {
 	}
 	replacer := strings.NewReplacer(replacements...)
 	for _, name := range []string{"sub/subscription.txt", "sub/subscription-info.txt", "sub/sing-box.json"} {
-		path := filepath.Join(cfg.configDir, name)
+		path := filepath.Join(configDir, name)
 		info, err := os.Stat(path)
 		if err != nil {
 			continue
@@ -542,17 +501,13 @@ func refreshTempDomain(domain string) {
 		if updated == string(data) {
 			continue
 		}
-		tmp := path + ".tmp"
-		if os.WriteFile(tmp, []byte(updated), info.Mode().Perm()) == nil {
-			_ = os.Chmod(tmp, info.Mode().Perm())
-			_ = os.Rename(tmp, path)
-		}
+		_ = writeFileAtomic(path, []byte(updated), info.Mode().Perm())
 	}
-	if data, err := os.ReadFile(filepath.Join(cfg.configDir, "sub/subscription.txt")); err == nil {
+	if data, err := os.ReadFile(filepath.Join(configDir, "sub/subscription.txt")); err == nil {
 		encoded := base64.StdEncoding.EncodeToString(data)
-		_ = os.WriteFile(filepath.Join(cfg.configDir, "sub/subscription.b64"), []byte(encoded), 0o644)
+		_ = writeFileAtomic(filepath.Join(configDir, "sub/subscription.b64"), []byte(encoded), 0o600)
 	}
-	_ = os.WriteFile(filepath.Join(cfg.configDir, ".argo-domain"), []byte(domain), 0o644)
+	_ = os.WriteFile(filepath.Join(configDir, ".argo-domain"), []byte(domain), 0o644)
 	log.Printf("Argo ws 临时隧道域名已刷新：%s", domain)
 }
 
@@ -625,12 +580,17 @@ func saveStatsState(st *statsState) error {
 	if err != nil {
 		return err
 	}
-	tmp := statsStatePath() + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	return writeFileAtomic(statsStatePath(), data, 0o600)
+}
+
+// writeFileAtomic tmp+chmod+rename（chmod 不能省：tmp 预存时 WriteFile 不改权限）
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, perm); err != nil {
 		return err
 	}
-	_ = os.Chmod(tmp, 0o600)
-	return os.Rename(tmp, statsStatePath())
+	_ = os.Chmod(tmp, perm)
+	return os.Rename(tmp, path)
 }
 
 type clashConnections struct {
@@ -646,13 +606,13 @@ type clashConnections struct {
 	} `json:"connections"`
 }
 
-func fetchConnections() (*clashConnections, error) {
+func fetchConnections(port int, secret string) (*clashConnections, error) {
 	req, err := http.NewRequest(http.MethodGet,
-		fmt.Sprintf("http://127.0.0.1:%d/connections", cfg.statsPort), nil)
+		fmt.Sprintf("http://127.0.0.1:%d/connections", port), nil)
 	if err != nil {
 		return nil, err
 	}
-	if secret := readStateFile(".stats-secret"); secret != "" {
+	if secret != "" {
 		req.Header.Set("Authorization", "Bearer "+secret)
 	}
 	client := &http.Client{Timeout: 3 * time.Second}
@@ -671,14 +631,33 @@ func fetchConnections() (*clashConnections, error) {
 	return &data, nil
 }
 
+// connTag 取 metadata.type 的入站 tag（最后一段）；剥掉空白后缀，
+// 防旧状态里 "tag\tup\tdown" 形态的键污染按协议统计。
 func connTag(typ string) string {
-	if i := strings.Index(typ, "/"); i >= 0 {
-		return typ[i+1:]
+	if i := strings.LastIndex(typ, "/"); i >= 0 {
+		typ = typ[i+1:]
 	}
-	if typ == "" {
-		return "unknown"
+	if fields := strings.Fields(typ); len(fields) > 0 {
+		return fields[0]
 	}
-	return typ
+	return "unknown"
+}
+
+// normalizeProtoKey 修复旧状态键 "tag\tup\tdown"（值为空时取键内数字）
+func normalizeProtoKey(key string, up, down int64) (string, int64, int64) {
+	fields := strings.Fields(key)
+	if len(fields) == 0 {
+		return "unknown", up, down
+	}
+	if len(fields) >= 3 && up == 0 && down == 0 {
+		var ku, kd int64
+		if _, err := fmt.Sscan(fields[1], &ku); err == nil {
+			if _, err := fmt.Sscan(fields[2], &kd); err == nil {
+				up, down = ku, kd
+			}
+		}
+	}
+	return fields[0], up, down
 }
 
 func sampleStats(st *statsState, data *clashConnections) {
@@ -694,8 +673,8 @@ func sampleStats(st *statsState, data *clashConnections) {
 		tag := connTag(conn.Metadata.Type)
 		var dUp, dDown int64
 		if prev, ok := st.Conns[conn.ID]; ok {
-			dUp = max64(0, conn.Upload-prev.Up)
-			dDown = max64(0, conn.Download-prev.Down)
+			dUp = max(0, conn.Upload-prev.Up)
+			dDown = max(0, conn.Download-prev.Down)
 		} else {
 			dUp, dDown = conn.Upload, conn.Download
 		}
@@ -711,15 +690,8 @@ func sampleStats(st *statsState, data *clashConnections) {
 	st.Conns = newConns
 }
 
-func max64(a, b int64) int64 {
-	if a > b {
-		return a
-	}
-	return b
-}
-
 func statsSampleOnce() error {
-	data, err := fetchConnections()
+	data, err := fetchConnections(cfg.statsPort, readStateFile(".stats-secret"))
 	if err != nil {
 		return err
 	}
@@ -730,7 +702,7 @@ func statsSampleOnce() error {
 
 func statsReset() error {
 	st := newStatsState()
-	if data, err := fetchConnections(); err == nil {
+	if data, err := fetchConnections(cfg.statsPort, readStateFile(".stats-secret")); err == nil {
 		st.OffsetUp = -data.UploadTotal
 		st.OffsetDown = -data.DownloadTotal
 		st.LastUp = data.UploadTotal
