@@ -79,6 +79,13 @@ type config struct {
 var cfg config
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "gen" {
+		if err := runGen(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "gen:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	var showVersion bool
 	flag.StringVar(&cfg.configDir, "config-dir", "/etc/sing-box", "config directory")
 	flag.IntVar(&cfg.dispatchPort, "dispatch-port", 18080, "ws/subscribe dispatch port (tunnel origin)")
