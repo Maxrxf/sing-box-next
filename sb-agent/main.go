@@ -4,6 +4,9 @@
 //  1. 订阅 HTTP 服务：入口 /<token>/sub 按 UA 自动分格式
 //     （sing-box 客户端得 JSON，Throne/浏览器/未知得 base64，
 //     ?format=txt|sing-box 手动覆盖兜底；/<token>、/<token>/ 与其余子路径 404），
+//     按 Host 动态渲染：请求 Host 非 trycloudflare 临时域名时，直连节点地址
+//     替换为 Host（域名/IPv4/IPv6 入口得对应节点地址，ws Argo 链接不变；
+//     --server-ip 告知当前服务器 IP 以识别要替换的地址，空=不动态渲染），
 //     行为与原 subscribe-server.py 一致（token 读 .subscribe-token，每请求现读，
 //     重置 token 立即生效）。同时听 dispatch 端口（18080）与订阅端口（18082，
 //     兼容固定隧道旧 ingress 直指订阅端口的配置）。
@@ -67,6 +70,7 @@ type config struct {
 	once               bool
 	reset              bool
 	argoRestartCmd     string
+	serverIP           string
 	tunnelHealthSec    int
 	tunnelHealCooldown int
 }
@@ -87,6 +91,7 @@ func main() {
 	flag.BoolVar(&cfg.watch, "watch", false, "watch temp tunnel domain via metrics")
 	flag.BoolVar(&cfg.stats, "stats", false, "sample traffic stats")
 	flag.StringVar(&cfg.argoRestartCmd, "argo-restart-cmd", "", "temp tunnel restart command, comma-separated argv (empty=self-heal off)")
+	flag.StringVar(&cfg.serverIP, "server-ip", "", "current server IP in node links, for Host-based dynamic subscription rendering (empty=off)")
 	flag.IntVar(&cfg.tunnelHealthSec, "tunnel-health-interval", 60, "temp tunnel domain DNS health check interval seconds")
 	flag.IntVar(&cfg.tunnelHealCooldown, "tunnel-heal-cooldown", 300, "minimum seconds between tunnel self-heal restarts")
 	flag.BoolVar(&cfg.once, "once", false, "sample stats once and exit")
@@ -211,11 +216,26 @@ func serveSubscribe(w http.ResponseWriter, r *http.Request) bool {
 	if !ok {
 		return false
 	}
-	data, err := os.ReadFile(filepath.Join(cfg.configDir, route.file))
+	// 按 Host 动态渲染：base64 需从明文链接现渲染再编码（文件里的 b64 是原 IP 版）
+	srcFile := route.file
+	if host := dynamicHost(r); host != "" && routeName == "" {
+		srcFile = subscribeRoutes["txt"].file
+	}
+	data, err := os.ReadFile(filepath.Join(cfg.configDir, srcFile))
 	if err != nil {
 		w.Header().Set("Cache-Control", "no-store")
 		http.Error(w, "not found", http.StatusNotFound)
 		return true
+	}
+	if host := dynamicHost(r); host != "" {
+		switch routeName {
+		case "":
+			data = []byte(base64.StdEncoding.EncodeToString(renderLinks(data, host)))
+		case "txt":
+			data = renderLinks(data, host)
+		case "sing-box":
+			data = renderSingBoxJSON(data, host)
+		}
 	}
 	w.Header().Set("Content-Type", route.ctype)
 	w.Header().Set("Content-Length", fmt.Sprint(len(data)))
@@ -225,6 +245,100 @@ func serveSubscribe(w http.ResponseWriter, r *http.Request) bool {
 		_, _ = w.Write(data)
 	}
 	return true
+}
+
+// ---------- 按 Host 动态订阅 ----------
+
+var hostnameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
+
+// requestHost 取请求 Host（去端口、去 IPv6 方括号、小写），非法返回空。
+func requestHost(r *http.Request) string {
+	h := strings.TrimSpace(r.Host)
+	if h == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	}
+	h = strings.ToLower(strings.Trim(h, "[]"))
+	if net.ParseIP(h) != nil {
+		return h
+	}
+	if len(h) <= 253 && hostnameRe.MatchString(h) {
+		return h
+	}
+	return ""
+}
+
+// dynamicHost：需要按 Host 渲染时返回目标地址，否则空。
+// Host 为空、等于当前服务器 IP、或 trycloudflare 临时域名时保持原样
+// （临时域名访问时节点仍走公网 IP，ws 链接本来就是临时域名）。
+func dynamicHost(r *http.Request) string {
+	serverIP := strings.Trim(strings.TrimSpace(cfg.serverIP), "[]")
+	if serverIP == "" {
+		return ""
+	}
+	host := requestHost(r)
+	if host == "" || host == strings.ToLower(serverIP) {
+		return ""
+	}
+	if host == "trycloudflare.com" || strings.HasSuffix(host, ".trycloudflare.com") {
+		return ""
+	}
+	return host
+}
+
+// urlHost：链接里写地址的形态，IPv6 加方括号。
+func urlHost(host string) string {
+	if strings.Contains(host, ":") {
+		return "[" + host + "]"
+	}
+	return host
+}
+
+// renderLinks 把明文链接里直连节点的服务器 IP 换成 host。
+// 直连链接形态 scheme://凭据@IP:端口；ws Argo/CDN 链接是域名，不受影响。
+// snell 链接地址藏在 base64 里（method:psk@IP:端口），解码替换后重编码。
+func renderLinks(data []byte, host string) []byte {
+	serverIP := strings.Trim(strings.TrimSpace(cfg.serverIP), "[]")
+	lines := strings.Split(string(data), "\n")
+	for i, line := range lines {
+		if strings.HasPrefix(line, "snell://") {
+			lines[i] = renderSnellLink(line, serverIP, host)
+			continue
+		}
+		line = strings.ReplaceAll(line, "@["+serverIP+"]:", "@"+urlHost(host)+":")
+		line = strings.ReplaceAll(line, "@"+serverIP+":", "@"+urlHost(host)+":")
+		lines[i] = line
+	}
+	return []byte(strings.Join(lines, "\n"))
+}
+
+func renderSnellLink(line, serverIP, host string) string {
+	rest := strings.TrimPrefix(line, "snell://")
+	payload, suffix := rest, ""
+	if idx := strings.IndexAny(rest, "?#"); idx >= 0 {
+		payload, suffix = rest[:idx], rest[idx:]
+	}
+	decoded, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil {
+		if decoded, err = base64.RawStdEncoding.DecodeString(payload); err != nil {
+			return line
+		}
+	}
+	s := string(decoded)
+	s = strings.ReplaceAll(s, "@["+serverIP+"]:", "@"+urlHost(host)+":")
+	s = strings.ReplaceAll(s, "@"+serverIP+":", "@"+urlHost(host)+":")
+	return "snell://" + base64.StdEncoding.EncodeToString([]byte(s)) + suffix
+}
+
+// renderSingBoxJSON 把 outbounds 里 server 等于当前服务器 IP 的字段换成 host
+// （文本级替换保格式；ws Argo/CDN 出站 server 是域名、realm 无 server，不受影响；
+// JSON 里 IPv6 不加方括号）。
+func renderSingBoxJSON(data []byte, host string) []byte {
+	serverIP := strings.Trim(strings.TrimSpace(cfg.serverIP), "[]")
+	re := regexp.MustCompile(`"server"(\s*:\s*)"\[?` + regexp.QuoteMeta(serverIP) + `\]?"`)
+	return re.ReplaceAll(data, []byte(`"server"$1"`+host+`"`))
 }
 
 func notFound(w http.ResponseWriter, r *http.Request) {
