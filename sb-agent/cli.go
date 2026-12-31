@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-const scriptVersion = "v7.0"
+const scriptVersion = "v7.1"
 const fscarmenBase = "v1.3.34 (2026.12.26)"
 const fallbackVersion = "1.14.11"
 const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
@@ -30,6 +30,9 @@ var protoNames = []string{"xtls-reality", "hysteria2", "tuic", "vless-ws-tls", "
 var protoLetters = []string{"b", "c", "d", "e", "f", "g", "h"}
 var protoTransports = []string{"tcp", "udp", "udp", "tcp", "tcp", "both", "tcp"}
 var protoCFPorts = []int{443, 443, 8443, 2096, 8443, 2083, 2053}
+
+const cf443Label = "CF443系默认（xtls/hy2 443、tuic/anytls 8443、ws 2096、naive 2083、snell 2053）"
+
 var cdnDomains = []string{"openai.com", "staticdelivery.nexusmods.com", "www.shopify.com", "cdn.204910.best", "xin.usfox.qzz.io", "saas.sin.fan", "nrt.xxxxxxxx.nyc.mn", "cf.877771.xyz", "nrtcfdns.zone.id", "cloudflare-ip.mofashi.ltd", "cfyx.aliyun.20237737.xyz"}
 
 func defaultProtocols() string { return strings.Join(protoNames, ",") }
@@ -60,7 +63,6 @@ type app struct {
 	in         *bufio.Reader
 	out        io.Writer
 	errOut     io.Writer
-	httpClient *http.Client
 	// 参数（命令行 > last-args > 环境 > 默认）
 	protocols      string
 	savedProtocols string
@@ -102,9 +104,7 @@ type app struct {
 	agentBinFlag   string
 	agentURL       string
 	forceConfig    bool
-	nonInteractive bool
 	cliPortsSet    bool
-	cliProtosSet   bool
 	loadMigrate    bool
 	// 运行时
 	osID, osLike, pkg, arch string
@@ -113,9 +113,11 @@ type app struct {
 	argoType, argoRuns      string
 	argoDomainEff           string
 	agentResolved           bool
+	legacyCleaned           bool
 	agentMode               bool
 	agentBin                string
 	countryCode             string
+	countryDetected         bool
 	// 生成上下文
 	protosArr   []string
 	portsArr    []string
@@ -160,7 +162,6 @@ func newApp() *app {
 		in:          bufio.NewReader(os.Stdin),
 		out:         os.Stdout,
 		errOut:      os.Stderr,
-		httpClient:  &http.Client{},
 		loadMigrate: true,
 	}
 	a.protocols = defaultProtocols()
@@ -217,7 +218,6 @@ func (a *app) errf(format string, args ...any) {
 	a.logLine(a.errOut, fmt.Sprintf("%s[ERROR] %s%s", red, fmt.Sprintf(format, args...), nc))
 }
 func (a *app) hint(s string)                     { fmt.Fprintf(a.out, "\033[33m\033[01m%s\033[0m\n", s) }
-func (a *app) warning(s string)                  { fmt.Fprintf(a.out, "\033[31m\033[01m%s\033[0m\n", s) }
 func (a *app) printf(format string, args ...any) { fmt.Fprintf(a.out, format, args...) }
 func (a *app) println(s string)                  { fmt.Fprintln(a.out, s) }
 
@@ -262,20 +262,25 @@ func vPort(s string) bool {
 	return err == nil && n >= 1 && n <= 65535
 }
 func vNonempty(s string) bool { return s != "" }
-func vYN(s string) bool       { return regexp.MustCompile(`^[YyNn]$`).MatchString(s) }
-func vDomain(s string) bool {
-	return regexp.MustCompile(`^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$`).MatchString(s)
+
+var (
+	domainRe    = regexp.MustCompile(`^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$`)
+	argoTokenRe = regexp.MustCompile(`^[A-Za-z0-9+/=._-]{120,250}$`)
+)
+
+func vYN(s string) bool     { return len(s) == 1 && strings.ContainsRune("YyNn", rune(s[0])) }
+func vDomain(s string) bool { return domainRe.MatchString(s) }
+func vObfs(s string) bool   { return s == "gecko" || s == "salamander" || s == "none" }
+func vChoice(max byte) func(string) bool {
+	return func(s string) bool { return len(s) == 1 && s[0] >= '0' && s[0] <= max }
 }
-func vObfs(s string) bool { return s == "gecko" || s == "salamander" || s == "none" }
-func v12(s string) bool   { return s == "1" || s == "2" }
-func v123(s string) bool  { return s >= "1" && s <= "3" && len(s) == 1 }
-func v01(s string) bool   { return s == "0" || s == "1" }
+func v12(s string) bool  { return vChoice('2')(s) && s != "0" }
+func v123(s string) bool { return vChoice('3')(s) && s != "0" }
+func v01(s string) bool  { return vChoice('1')(s) }
 func vArgoJSON(s string) bool {
 	return strings.Contains(s, `"TunnelSecret"`) && strings.Contains(s, `"TunnelID"`)
 }
-func vArgoToken(s string) bool {
-	return regexp.MustCompile(`^[A-Za-z0-9+/=._-]{120,250}$`).MatchString(s)
-}
+func vArgoToken(s string) bool { return argoTokenRe.MatchString(s) }
 
 // ---------- 协议元数据 ----------
 func protoIndex(name string) int {
@@ -288,6 +293,12 @@ func protoIndex(name string) int {
 }
 func isSupported(name string) bool { return protoIndex(name) >= 0 }
 
+var protoAliases = map[string]string{
+	"xtls": "xtls-reality", "vless-reality": "xtls-reality", "xtls+reality": "xtls-reality",
+	"hy2": "hysteria2", "vless-ws": "vless-ws-tls", "vless+ws+tls": "vless-ws-tls",
+	"anytls": "anytls-reality", "anytls+reality": "anytls-reality", "snell-v6": "snell",
+}
+
 func normalizeProtocol(s string) string {
 	if len(s) == 1 {
 		for i, l := range protoLetters {
@@ -296,21 +307,8 @@ func normalizeProtocol(s string) string {
 			}
 		}
 	}
-	switch s {
-	case "xtls", "vless-reality", "xtls-reality", "xtls+reality":
-		return "xtls-reality"
-	case "hy2", "hysteria2":
-		return "hysteria2"
-	case "tuic":
-		return "tuic"
-	case "vless-ws", "vless-ws-tls", "vless+ws+tls":
-		return "vless-ws-tls"
-	case "anytls", "anytls-reality", "anytls+reality":
-		return "anytls-reality"
-	case "naive":
-		return "naive"
-	case "snell", "snell-v6":
-		return "snell"
+	if canon, ok := protoAliases[s]; ok {
+		return canon
 	}
 	return s
 }
@@ -333,7 +331,7 @@ func lettersToProtocols(input string) (string, bool) {
 		out = append(out, name)
 		return true
 	}
-	if regexp.MustCompile(`^[bcdefgh]+$`).MatchString(input) {
+	if strings.Trim(input, "bcdefgh") == "" {
 		for _, ch := range input {
 			if !add(normalizeProtocol(string(ch))) {
 				return "", false
@@ -374,6 +372,9 @@ func (a *app) validateProtocols(list string) {
 		}
 	}
 }
+func hasProto(list, name string) bool {
+	return strings.Contains(","+list+",", ","+name+",")
+}
 func (a *app) protosInclude(name string) bool {
 	for _, p := range a.protosArr {
 		if p == name {
@@ -384,16 +385,20 @@ func (a *app) protosInclude(name string) bool {
 }
 
 // ---------- 端口推算 ----------
-func defaultPortsFor(list string) string {
+func portsFor(list string, table []int) string {
 	var out []string
 	for _, p := range strings.Split(list, ",") {
 		i := protoIndex(normalizeProtocol(p))
 		if i < 0 {
 			i = 0
 		}
-		out = append(out, strconv.Itoa(protoCFPorts[i]))
+		out = append(out, strconv.Itoa(table[i]))
 	}
 	return strings.Join(out, ",")
+}
+func defaultPortsFor(list string) string { return portsFor(list, protoCFPorts) }
+func oldCFPortsFor(list string) string {
+	return portsFor(list, []int{443, 443, 8443, 2096, 2053, 2083, 23456})
 }
 func legacyPortsFor(list, base string, dual string) string {
 	b, _ := strconv.Atoi(base)
@@ -408,18 +413,6 @@ func legacyPortsFor(list, base string, dual string) string {
 			port = b
 		}
 		out = append(out, strconv.Itoa(port))
-	}
-	return strings.Join(out, ",")
-}
-func oldCFPortsFor(list string) string {
-	old := []int{443, 443, 8443, 2096, 2053, 2083, 23456}
-	var out []string
-	for _, p := range strings.Split(list, ",") {
-		i := protoIndex(normalizeProtocol(p))
-		if i < 0 {
-			i = 0
-		}
-		out = append(out, strconv.Itoa(old[i]))
 	}
 	return strings.Join(out, ",")
 }
@@ -493,7 +486,7 @@ func portsListValid(list, protos string) bool {
 func trimJoined(arr []string) string {
 	s := strings.Join(arr, ",")
 	s = strings.TrimRight(s, ",")
-	if regexp.MustCompile(`^,+$`).MatchString(s) {
+	if strings.Trim(s, ",") == "" {
 		return ""
 	}
 	return s
@@ -572,6 +565,14 @@ func (a *app) portsLabel() string {
 }
 
 // ---------- CDN ----------
+var (
+	cdnIPv6Re     = regexp.MustCompile(`^\[([0-9a-fA-F:]+)\](:([0-9]+))?$`)
+	cdnHostPortRe = regexp.MustCompile(`^([^:]+):([0-9]+)$`)
+)
+
+func isAllDigits(s string) bool {
+	return s != "" && strings.Trim(s, "0123456789") == ""
+}
 func (a *app) parseCDN() {
 	a.cdnHost = ""
 	if a.cdnPort == "" {
@@ -581,7 +582,7 @@ func (a *app) parseCDN() {
 		return
 	}
 	raw := a.cdn
-	if regexp.MustCompile(`^[0-9]+$`).MatchString(raw) {
+	if isAllDigits(raw) {
 		n, _ := strconv.Atoi(raw)
 		if n >= 1 && n <= len(cdnDomains) {
 			a.cdnHost = cdnDomains[n-1]
@@ -589,12 +590,12 @@ func (a *app) parseCDN() {
 			a.errf("CDN 序号超出范围：%s（1-%d）", raw, len(cdnDomains))
 			os.Exit(1)
 		}
-	} else if m := regexp.MustCompile(`^\[([0-9a-fA-F:]+)\](:([0-9]+))?$`).FindStringSubmatch(raw); m != nil {
+	} else if m := cdnIPv6Re.FindStringSubmatch(raw); m != nil {
 		a.cdnHost = m[1]
 		if m[3] != "" {
 			a.cdnPort = m[3]
 		}
-	} else if m := regexp.MustCompile(`^([^:]+):([0-9]+)$`).FindStringSubmatch(raw); m != nil {
+	} else if m := cdnHostPortRe.FindStringSubmatch(raw); m != nil {
 		a.cdnHost, a.cdnPort = m[1], m[2]
 	} else {
 		a.cdnHost = raw
@@ -627,8 +628,7 @@ func flagEmoji(cc string) string {
 	return b.String()
 }
 func (a *app) httpGet(url string, timeout time.Duration) string {
-	ctx := &http.Client{Timeout: timeout}
-	resp, err := ctx.Get(url)
+	resp, err := (&http.Client{Timeout: timeout}).Get(url)
 	if err != nil {
 		return ""
 	}
@@ -639,7 +639,18 @@ func (a *app) httpGet(url string, timeout time.Duration) string {
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	return string(data)
 }
+
+var (
+	countryCodeRe  = regexp.MustCompile(`^[A-Z]{2}$`)
+	countryJSONRe  = regexp.MustCompile(`"countryCode"\s*:\s*"([A-Z]{2})"`)
+	lastArgsLineRe = regexp.MustCompile(`^([A-Z_0-9]+)=(.*)$`)
+)
+
 func (a *app) detectCountry() {
+	if a.countryDetected {
+		return
+	}
+	a.countryDetected = true
 	a.countryCode = ""
 	out := ""
 	if body := a.httpGet("https://www.cloudflare.com/cdn-cgi/trace", 3*time.Second); body != "" {
@@ -649,10 +660,10 @@ func (a *app) detectCountry() {
 			}
 		}
 	}
-	ccRe := regexp.MustCompile(`^[A-Z]{2}$`)
+	ccRe := countryCodeRe
 	if !ccRe.MatchString(out) {
 		body := a.httpGet("http://ip-api.com/json/?fields=countryCode", 3*time.Second)
-		if m := regexp.MustCompile(`"countryCode"\s*:\s*"([A-Z]{2})"`).FindStringSubmatch(body); m != nil {
+		if m := countryJSONRe.FindStringSubmatch(body); m != nil {
 			out = m[1]
 		}
 	}
@@ -725,11 +736,20 @@ func (a *app) resolveNodeName() {
 }
 
 // ---------- 参数记忆 / 状态反推 ----------
-var lastArgsKeys = map[string]bool{}
-
-func init() {
-	for _, k := range []string{"PORT", "PORTS", "PROTOCOLS", "SNI", "SERVER_IP", "HY2_HOPPING", "HY2_OBFS", "HY2_UP", "HY2_DOWN", "HY2_REALM", "HY2_REALM_URL", "HY2_REALM_TOKEN", "HY2_REALM_ID", "HY2_REALM_STUN", "DUAL_443", "PORT_MAP", "PORT_LAYOUT", "CDN", "CDN_PORT", "ARGO", "ARGO_DOMAIN", "ARGO_AUTH", "VLESS_HOST_DOMAIN", "NODE_NAME", "CLIENT_TEMPLATE", "AGENT_URL", "SUBSCRIBE", "SUBSCRIBE_ARGO", "DYNAMIC_SUB", "SUBSCRIBE_TOKEN", "STATS", "STATS_SECRET", "UUID_CONFIRM", "REALITY_PRIVATE", "REALITY_PUBLIC"} {
-		lastArgsKeys[k] = true
+// lastArgFields：last-args 键 -> 字段指针单表，读取判定与赋值共用（旧键
+// PORT/DUAL_443/PORT_LAYOUT 只进 vals 供端口迁移，不赋值）。
+func (a *app) lastArgFields() map[string]*string {
+	return map[string]*string{
+		"PORTS": &a.ports, "PROTOCOLS": &a.protocols, "SNI": &a.sni, "SERVER_IP": &a.serverIP,
+		"HY2_HOPPING": &a.hy2Hopping, "HY2_OBFS": &a.hy2Obfs, "HY2_UP": &a.hy2Up, "HY2_DOWN": &a.hy2Down,
+		"HY2_REALM": &a.hy2Realm, "HY2_REALM_URL": &a.hy2RealmURL, "HY2_REALM_TOKEN": &a.hy2RealmToken,
+		"HY2_REALM_ID": &a.hy2RealmID, "HY2_REALM_STUN": &a.hy2RealmSTUN, "PORT_MAP": &a.portMap,
+		"CDN": &a.cdn, "CDN_PORT": &a.cdnPort, "ARGO": &a.argo, "ARGO_DOMAIN": &a.argoDomain,
+		"ARGO_AUTH": &a.argoAuth, "VLESS_HOST_DOMAIN": &a.vlessDomain, "NODE_NAME": &a.nodeName,
+		"CLIENT_TEMPLATE": &a.clientTemplate, "AGENT_URL": &a.agentURL, "SUBSCRIBE": &a.subscribe,
+		"SUBSCRIBE_ARGO": &a.subscribeArgo, "DYNAMIC_SUB": &a.dynamicSub,
+		"SUBSCRIBE_TOKEN": &a.subscribeToken, "STATS": &a.stats, "STATS_SECRET": &a.statsSecret,
+		"UUID_CONFIRM": &a.uuidOverride, "REALITY_PRIVATE": &a.realityPriv, "REALITY_PUBLIC": &a.realityPub,
 	}
 }
 
@@ -764,85 +784,20 @@ func parseShellValue(v string) string {
 	return v
 }
 
-func (a *app) applyLastArg(k, v string) {
-	switch k {
-	case "PORTS":
-		a.ports = v
-	case "PROTOCOLS":
-		a.protocols = v
-	case "SNI":
-		a.sni = v
-	case "SERVER_IP":
-		a.serverIP = v
-	case "HY2_HOPPING":
-		a.hy2Hopping = v
-	case "HY2_OBFS":
-		a.hy2Obfs = v
-	case "HY2_UP":
-		a.hy2Up = v
-	case "HY2_DOWN":
-		a.hy2Down = v
-	case "HY2_REALM":
-		a.hy2Realm = v
-	case "HY2_REALM_URL":
-		a.hy2RealmURL = v
-	case "HY2_REALM_TOKEN":
-		a.hy2RealmToken = v
-	case "HY2_REALM_ID":
-		a.hy2RealmID = v
-	case "HY2_REALM_STUN":
-		a.hy2RealmSTUN = v
-	case "PORT_MAP":
-		a.portMap = v
-	case "CDN":
-		a.cdn = v
-	case "CDN_PORT":
-		a.cdnPort = v
-	case "ARGO":
-		a.argo = v
-	case "ARGO_DOMAIN":
-		a.argoDomain = v
-	case "ARGO_AUTH":
-		a.argoAuth = v
-	case "VLESS_HOST_DOMAIN":
-		a.vlessDomain = v
-	case "NODE_NAME":
-		a.nodeName = v
-	case "CLIENT_TEMPLATE":
-		a.clientTemplate = v
-	case "AGENT_URL":
-		a.agentURL = v
-	case "SUBSCRIBE":
-		a.subscribe = v
-	case "SUBSCRIBE_ARGO":
-		a.subscribeArgo = v
-	case "DYNAMIC_SUB":
-		a.dynamicSub = v
-	case "SUBSCRIBE_TOKEN":
-		a.subscribeToken = v
-	case "STATS":
-		a.stats = v
-	case "STATS_SECRET":
-		a.statsSecret = v
-	case "UUID_CONFIRM":
-		a.uuidOverride = v
-	case "REALITY_PRIVATE":
-		a.realityPriv = v
-	case "REALITY_PUBLIC":
-		a.realityPub = v
-	}
-}
-
 func (a *app) loadLastArgsFile(path string) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return
 	}
+	fields := a.lastArgFields()
 	vals := map[string]string{}
 	hasArgo := false
 	for _, line := range strings.Split(string(data), "\n") {
-		m := regexp.MustCompile(`^([A-Z_0-9]+)=(.*)$`).FindStringSubmatch(line)
-		if m == nil || !lastArgsKeys[m[1]] {
+		m := lastArgsLineRe.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		if _, ok := fields[m[1]]; !ok && m[1] != "PORT" && m[1] != "DUAL_443" && m[1] != "PORT_LAYOUT" {
 			continue
 		}
 		vals[m[1]] = parseShellValue(m[2])
@@ -851,7 +806,9 @@ func (a *app) loadLastArgsFile(path string) {
 		}
 	}
 	for k, v := range vals {
-		a.applyLastArg(k, v)
+		if p, ok := fields[k]; ok {
+			*p = v
+		}
 	}
 	if !hasArgo {
 		a.argo = ""
@@ -886,13 +843,16 @@ func (a *app) loadLastArgsFile(path string) {
 	}
 }
 
+func (a *app) ensureDirs() {
+	for _, d := range []string{"conf", "sub", "cert", "log"} {
+		os.MkdirAll(filepath.Join(a.configDir, d), 0o755)
+	}
+}
 func (a *app) ensureLayout() {
 	if _, err := os.Stat(a.configDir); err != nil {
 		return
 	}
-	for _, d := range []string{"conf", "sub", "cert", "log"} {
-		os.MkdirAll(filepath.Join(a.configDir, d), 0o755)
-	}
+	a.ensureDirs()
 	pairs := [][2]string{
 		{"config.json", "conf/config.json"}, {"client.json", "sub/sing-box.json"},
 		{"subscription-info.txt", "sub/subscription-info.txt"}, {"client-info.txt", "sub/subscription-info.txt"},
@@ -1007,7 +967,7 @@ func (a *app) deriveStateFromConfig() {
 	if dProtos == "" {
 		return
 	}
-	wsKept := strings.Contains(","+a.savedProtocols+",", ",vless-ws-tls,") && !strings.Contains(","+dProtos+",", ",vless-ws-tls,")
+	wsKept := hasProto(a.savedProtocols, "vless-ws-tls") && !hasProto(dProtos, "vless-ws-tls")
 	if !wsKept {
 		a.protocols = dProtos
 		a.savedProtocols = dProtos
@@ -1086,46 +1046,39 @@ func (a *app) saveLastArgs() {
 	if sip == "" {
 		sip = a.genServerIP
 	}
-	if sip != "" {
-		fmt.Fprintf(&b, "SERVER_IP=%s\n", sip)
+	// quote=单引号转义（值可能含空格/特殊字符）；always=空也写（带默认值）
+	rows := []struct {
+		key, val string
+		quote    bool
+		always   bool
+	}{
+		{"SERVER_IP", sip, false, false},
+		{"HY2_HOPPING", a.hy2Hopping, false, false},
+		{"PORT_MAP", a.portMap, false, false},
+		{"CDN", a.cdn, false, false},
+		{"CDN_PORT", a.cdnPort, false, false},
+		{"SUBSCRIBE", strOr(a.subscribe, "true"), false, true},
+		{"SUBSCRIBE_ARGO", strOr(a.subscribeArgo, "true"), false, true},
+		{"DYNAMIC_SUB", strOr(a.dynamicSub, "false"), false, true},
+		{"ARGO", strOr(a.argo, "false"), false, true},
+		{"ARGO_DOMAIN", a.argoDomain, false, false},
+		{"ARGO_AUTH", a.argoAuth, true, false},
+		{"VLESS_HOST_DOMAIN", a.vlessDomain, false, false},
+		{"NODE_NAME", a.nodeName, true, false},
+		{"AGENT_URL", a.agentURL, true, false},
+		{"CLIENT_TEMPLATE", a.clientTemplate, true, false},
 	}
-	if a.hy2Hopping != "" {
-		fmt.Fprintf(&b, "HY2_HOPPING=%s\n", a.hy2Hopping)
+	for _, r := range rows {
+		if r.val == "" && !r.always {
+			continue
+		}
+		v := r.val
+		if r.quote {
+			v = shellQuote(v)
+		}
+		fmt.Fprintf(&b, "%s=%s\n", r.key, v)
 	}
-	if a.portMap != "" {
-		fmt.Fprintf(&b, "PORT_MAP=%s\n", a.portMap)
-	}
-	if a.cdn != "" {
-		fmt.Fprintf(&b, "CDN=%s\n", a.cdn)
-	}
-	if a.cdnPort != "" {
-		fmt.Fprintf(&b, "CDN_PORT=%s\n", a.cdnPort)
-	}
-	fmt.Fprintf(&b, "SUBSCRIBE=%s\n", strOr(a.subscribe, "true"))
-	fmt.Fprintf(&b, "SUBSCRIBE_ARGO=%s\n", strOr(a.subscribeArgo, "true"))
-	fmt.Fprintf(&b, "DYNAMIC_SUB=%s\n", strOr(a.dynamicSub, "false"))
-	fmt.Fprintf(&b, "ARGO=%s\n", strOr(a.argo, "false"))
-	if a.argoDomain != "" {
-		fmt.Fprintf(&b, "ARGO_DOMAIN=%s\n", a.argoDomain)
-	}
-	if a.argoAuth != "" {
-		fmt.Fprintf(&b, "ARGO_AUTH=%s\n", shellQuote(a.argoAuth))
-	}
-	if a.vlessDomain != "" {
-		fmt.Fprintf(&b, "VLESS_HOST_DOMAIN=%s\n", a.vlessDomain)
-	}
-	if a.nodeName != "" {
-		fmt.Fprintf(&b, "NODE_NAME=%s\n", shellQuote(a.nodeName))
-	}
-	if a.agentURL != "" {
-		fmt.Fprintf(&b, "AGENT_URL=%s\n", shellQuote(a.agentURL))
-	}
-	if a.clientTemplate != "" {
-		fmt.Fprintf(&b, "CLIENT_TEMPLATE=%s\n", shellQuote(a.clientTemplate))
-	}
-	p := filepath.Join(a.configDir, "conf/last-args.conf")
-	os.WriteFile(p, []byte(b.String()), 0o600)
-	os.Chmod(p, 0o600)
+	os.WriteFile(filepath.Join(a.configDir, "conf/last-args.conf"), []byte(b.String()), 0o600)
 }
 func strOr(s, def string) string {
 	if s == "" {
