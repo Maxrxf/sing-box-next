@@ -1,0 +1,157 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func testApp(t *testing.T) *app {
+	t.Helper()
+	a := newApp()
+	a.configDir = t.TempDir()
+	a.logFile = filepath.Join(a.configDir, "install.log")
+	a.out = &strings.Builder{}
+	a.errOut = &strings.Builder{}
+	return a
+}
+
+func TestParseArgsInstall(t *testing.T) {
+	a := testApp(t)
+	cmd, _ := a.parseArgs([]string{"install", "--protocols", "b,c,d", "--ports", "443,,8443",
+		"--port-map", "59876,59876,", "--argo", "false", "--dynamic-sub", "true",
+		"--hy2-realm", "https://realm.example.com", "--node-name", "myhost"})
+	if cmd != "install" {
+		t.Fatalf("cmd=%s", cmd)
+	}
+	if a.protocols != "b,c,d" || a.ports != "443,,8443" || a.portMap != "59876,59876," {
+		t.Fatalf("protos/ports/map: %s %s %s", a.protocols, a.ports, a.portMap)
+	}
+	if a.argo != "false" || a.dynamicSub != "true" || a.hy2Realm != "true" ||
+		a.hy2RealmURL != "https://realm.example.com" || a.nodeName != "myhost" || !a.nodeManual {
+		t.Fatalf("flags: %+v", a)
+	}
+}
+
+func TestParseArgsShortcuts(t *testing.T) {
+	for in, want := range map[string]string{
+		"-l": "fast", "-n": "nodes", "-d": "change", "-r": "protocols",
+		"-s": "toggle-singbox", "-a": "toggle-argo", "-t": "stats",
+		"-v": "update", "-u": "uninstall",
+	} {
+		a := testApp(t)
+		cmd, _ := a.parseArgs([]string{in})
+		if cmd != want {
+			t.Fatalf("%s -> %s, want %s", in, cmd, want)
+		}
+	}
+	a := testApp(t)
+	_, action := a.parseArgs([]string{"-t", "reset"})
+	if action != "reset" {
+		t.Fatalf("stats action=%s", action)
+	}
+}
+
+func TestDeriveStateFromConfig(t *testing.T) {
+	a := testApp(t)
+	os.MkdirAll(filepath.Join(a.configDir, "conf"), 0o755)
+	os.MkdirAll(filepath.Join(a.configDir, "sub"), 0o755)
+	cfg := `{"inbounds":[
+		{"type":"vless","tag":"xtls-reality","listen_port":443,
+		 "users":[{"uuid":"11111111-2222-3333-4444-555555555555"}],
+		 "tls":{"server_name":"www.example.com","reality":{"private_key":"PRIVKEY"}}},
+		{"type":"hysteria2","tag":"hysteria2","listen_port":443,
+		 "users":[{"password":"11111111-2222-3333-4444-555555555555"}],
+		 "obfs":{"type":"salamander"},"up_mbps":100,"down_mbps":200,
+		 "tls":{"server_name":"www.example.com"}},
+		{"type":"vless","tag":"vless-ws-tls","listen_port":18081,
+		 "users":[{"uuid":"11111111-2222-3333-4444-555555555555"}]}
+	],"experimental":{"clash_api":{"external_controller":"127.0.0.1:19090"}}}`
+	os.WriteFile(a.configFile(), []byte(cfg), 0o600)
+	os.WriteFile(filepath.Join(a.configDir, ".subscribe-token"), []byte("tok123"), 0o600)
+	os.WriteFile(filepath.Join(a.configDir, ".stats-secret"), []byte("sec123"), 0o600)
+	client := `{"outbounds":[{"type":"vless","tls":{"reality":{"public_key":"PUBKEY"}}}]}`
+	os.WriteFile(filepath.Join(a.configDir, "sub/sing-box.json"), []byte(client), 0o600)
+
+	a.deriveStateFromConfig()
+	if a.protocols != "xtls-reality,hysteria2,vless-ws-tls" {
+		t.Fatalf("protocols=%s", a.protocols)
+	}
+	if a.ports != "443,443," { // ws 回环口记空位，与 bash derive 一致（prepare 时归一化）
+		t.Fatalf("ports=%q", a.ports)
+	}
+	if a.uuidOverride != "11111111-2222-3333-4444-555555555555" || a.sni != "www.example.com" ||
+		a.realityPriv != "PRIVKEY" || a.realityPub != "PUBKEY" {
+		t.Fatalf("uuid/sni/keys: %s %s %s %s", a.uuidOverride, a.sni, a.realityPriv, a.realityPub)
+	}
+	if a.hy2Obfs != "salamander" || a.hy2Up != "100" || a.hy2Down != "200" || a.hy2Realm != "false" {
+		t.Fatalf("hy2: %s %s %s %s", a.hy2Obfs, a.hy2Up, a.hy2Down, a.hy2Realm)
+	}
+	if a.stats != "true" || a.subscribeToken != "tok123" || a.statsSecret != "sec123" {
+		t.Fatalf("stats/token/secret: %s %s %s", a.stats, a.subscribeToken, a.statsSecret)
+	}
+}
+
+func TestLastArgsRoundTrip(t *testing.T) {
+	a := testApp(t)
+	a.serverIP = "203.0.113.7"
+	a.portMap = "59876,59876,,59877"
+	a.argo, a.argoDomain = "true", "tunnel.example.com"
+	a.argoAuth = `{"TunnelID":"x","TunnelSecret":"y'z"}`
+	a.nodeName = "my host"
+	a.dynamicSub = "true"
+	a.saveLastArgs()
+
+	b := testApp(t)
+	b.configDir = a.configDir
+	b.loadLastArgsFile(filepath.Join(a.configDir, "conf/last-args.conf"))
+	if b.serverIP != "203.0.113.7" || b.portMap != "59876,59876,,59877" ||
+		b.argoDomain != "tunnel.example.com" || b.argoAuth != a.argoAuth ||
+		b.nodeName != "my host" || b.dynamicSub != "true" {
+		t.Fatalf("roundtrip: %+v", b)
+	}
+}
+
+func TestPortsAndLetters(t *testing.T) {
+	if !portsListValid("443,443,8443", "xtls-reality,hysteria2,tuic") {
+		t.Fatal("valid ports rejected")
+	}
+	if portsListValid("443,443", "xtls-reality,anytls-reality") {
+		t.Fatal("tcp duplicate accepted")
+	}
+	if portsListValid("18082", "xtls-reality") {
+		t.Fatal("reserved port accepted")
+	}
+	if got, ok := lettersToProtocols("bcd"); !ok || got != "xtls-reality,hysteria2,tuic" {
+		t.Fatalf("letters bcd: %s %v", got, ok)
+	}
+	if _, ok := lettersToProtocols("bb"); ok {
+		t.Fatal("duplicate letters accepted")
+	}
+	if protocolsToLetters(defaultProtocols()) != "a" {
+		t.Fatal("all letters != a")
+	}
+}
+
+func TestDaemonInvocation(t *testing.T) {
+	if !isDaemonInvocation([]string{"--config-dir", "/etc/sing-box", "--watch=true"}) {
+		t.Fatal("daemon args not detected")
+	}
+	if isDaemonInvocation([]string{"install", "--argo", "false"}) || isDaemonInvocation(nil) ||
+		isDaemonInvocation([]string{"-n"}) {
+		t.Fatal("CLI args misdetected as daemon")
+	}
+}
+
+func TestVersionCompare(t *testing.T) {
+	if versionCompare("1.14.11", "1.15.0-alpha.1") >= 0 {
+		t.Fatal("stable < prerelease-next wrong")
+	}
+	if versionCompare("1.15.0", "1.15.0-alpha.1") <= 0 {
+		t.Fatal("release should > prerelease")
+	}
+	if maxVersion([]string{"1.14.9", "1.14.11", "1.14.10"}) != "1.14.11" {
+		t.Fatal("maxVersion wrong")
+	}
+}
