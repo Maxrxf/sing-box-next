@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
-# sing-box 安装脚本 v6.38 —— 基于 fscarmen/sing-box 的 sing-box.sh 修改，只保留七个协议
+# sing-box 安装脚本 v6.39 —— 基于 fscarmen/sing-box 的 sing-box.sh 修改，只保留七个协议
+# v6.39 第一性原理优化阶段2：配置即状态——协议/端口/UUID/SNI/Reality 私钥/
+#   Hy2 obfs/带宽/Realm/统计开关从 conf/config.json 反推，不再双写 last-args；
+#   last-args 只剩不可反推项（port-map/节点名/CDN/Argo/订阅开关/模板/agent-url/
+#   hopping/server-ip），旧文件兼容读取一次、生成后自动瘦身。
 # v6.38 第一性原理优化阶段1：二进制统一 download_binary（sing-box tar/deb/rpm、
 #   cloudflared、sb-agent 共用：curl --retry 3 --max-time、临时文件校验后原子落位、
 #   失败清理不落坏文件；GitHub 直连失败自动试镜像前缀，默认 https://gh-proxy.com/，
@@ -191,7 +195,7 @@ BIN_PATH="/usr/local/bin/sing-box"
 SERVICE_NAME="sing-box"
 LOG_FILE="/var/log/sing-box-install.log"
 FALLBACK_VERSION="1.14.11"                        # 版本探测全失败时的兜底版本
-SCRIPT_VERSION="v6.38"
+SCRIPT_VERSION="v6.39"
 FSCARMEN_BASE="v1.3.34 (2026.12.26)"  # 底本 fscarmen/sing-box sing-box.sh 版本
 SB_PATH="${SB_PATH:-/usr/bin/sb}"                  # sb 快捷指令位置（指向 $CONFIG_DIR/sb.sh）
 
@@ -673,33 +677,81 @@ ensure_layout() {
     done
 }
 
+# 配置即状态（v6.39）：可从 conf/config.json 反推的字段不再存 last-args。
+# 反推：PROTOCOLS/PORTS（inbound tag+listen_port，ws 18081 回环口记空位）、
+# UUID（首个 users 凭证）、SNI（reality/hy2/tuic server_name）、REALITY_PRIVATE、
+# HY2_OBFS/UP/DOWN/REALM 全家、STATS（experimental.clash_api 存在即开）。
+# config 缺失/解析失败时静默跳过，旧 last-args 字段仍可兜底（兼容一次迁移）。
+derive_state_from_config() {
+    local cfg="$CONFIG_DIR/conf/config.json"
+    [[ -f "$cfg" ]] && command -v jq >/dev/null 2>&1 || return 0
+    local out
+    out=$(jq -r '
+      (.inbounds // []) as $in
+      | [ ($in | map(.tag) | join(",")),
+          ($in | map(if .tag=="vless-ws-tls" and .listen_port==18081 then "" else (.listen_port|tostring) end) | join(",")),
+          ([$in[].users[]? | (.uuid // .password // .username // empty)] | first // ""),
+          ([$in[] | select(.tag=="xtls-reality" or .tag=="hysteria2" or .tag=="tuic") | .tls.server_name // empty] | first // ""),
+          ([$in[] | .tls.reality.private_key // empty] | first // ""),
+          ([$in[] | select(.tag=="hysteria2") | .obfs.type // "none"] | first // ""),
+          ([$in[] | select(.tag=="hysteria2") | .up_mbps // empty] | first // ""),
+          ([$in[] | select(.tag=="hysteria2") | .down_mbps // empty] | first // ""),
+          ([$in[] | select(.tag=="hysteria2") | .realm.server_url // empty] | first // ""),
+          ([$in[] | select(.tag=="hysteria2") | .realm.token // empty] | first // ""),
+          ([$in[] | select(.tag=="hysteria2") | .realm.realm_id // empty] | first // ""),
+          ([$in[] | select(.tag=="hysteria2") | .realm.stun_servers // [] | join(",")] | first // ""),
+          (if .experimental.clash_api then "true" else "false" end)
+        ] | join("\u001f")' "$cfg" 2>/dev/null) || return 0
+    [[ -n "$out" ]] || return 0
+    local d_protocols d_ports d_uuid d_sni d_priv d_obfs d_up d_down d_rurl d_rtok d_rid d_rstun d_stats
+    IFS=$'\x1f' read -r d_protocols d_ports d_uuid d_sni d_priv d_obfs d_up d_down d_rurl d_rtok d_rid d_rstun d_stats <<< "$out"
+    [[ -n "$d_protocols" ]] || return 0
+    # ws 未开 CDN/Argo 时生成被跳过、config 无此入站：旧状态里有 ws 则保留协议/端口
+    if [[ ",${SAVED_PROTOCOLS:-}," == *",vless-ws-tls,"* && ",$d_protocols," != *",vless-ws-tls,"* ]]; then
+        :
+    else
+        PROTOCOLS="$d_protocols"; SAVED_PROTOCOLS="$d_protocols"
+    fi
+    # 端口与默认布局一致则归一化为空（默认），否则显式列表沿用
+    if [[ "$PROTOCOLS" == "$d_protocols" ]]; then
+        if [[ "$d_ports" == "$(default_ports_for "$d_protocols")" ]]; then PORTS=""; else PORTS="$d_ports"; fi
+    fi
+    [[ -n "$d_uuid" ]] && UUID_OVERRIDE="$d_uuid"
+    [[ -n "$d_sni" ]] && SNI="$d_sni"
+    [[ -n "$d_priv" ]] && REALITY_PRIVATE="$d_priv"
+    if [[ " $d_protocols " == *"hysteria2"* ]]; then
+        [[ -n "$d_obfs" ]] && HY2_OBFS="$d_obfs"
+        HY2_UP="$d_up"; HY2_DOWN="$d_down"
+        if [[ -n "$d_rurl" ]]; then
+            HY2_REALM="true"; HY2_REALM_URL="$d_rurl"; HY2_REALM_TOKEN="$d_rtok"
+            HY2_REALM_ID="$d_rid"; HY2_REALM_STUN="$d_rstun"
+        else
+            HY2_REALM="false"
+        fi
+    fi
+    STATS="$d_stats"
+    # Reality 公钥不在服务端 config 里，从客户端 sing-box.json 出站反推
+    local client="$CONFIG_DIR/sub/sing-box.json" d_pub=""
+    if [[ -f "$client" ]]; then
+        d_pub=$(jq -r '[.outbounds[]? | .tls.reality.public_key // empty] | first // ""' "$client" 2>/dev/null || true)
+        [[ -n "$d_pub" ]] && REALITY_PUBLIC="$d_pub"
+    fi
+    return 0
+}
+
 save_last_args() {
     local uuid="$1" priv="$2" pub="$3"
     mkdir -p "$CONFIG_DIR/conf"
     {
-        echo "# sing-box 参数记忆（自动生成，含凭据，勿外传）"
-        [[ -n "${PORTS:-}" ]] && echo "PORTS=$PORTS"
-        echo "PROTOCOLS=$(join_by ',' "${protocols_arr[@]}")"
-        [[ -n "${SNI:-}" ]] && echo "SNI=$SNI"
+        echo "# sing-box 最小状态（自动生成；协议/端口/凭证等从 conf/config.json 反推，此文件只存不可反推项，含 Argo 凭据勿外传）"
         [[ -n "${SERVER_IP:-${server_ip:-}}" ]] && echo "SERVER_IP=${SERVER_IP:-$server_ip}"
-        [[ -n "${HY2_OBFS:-}" ]] && echo "HY2_OBFS=$HY2_OBFS"
         [[ -n "${HY2_HOPPING:-}" ]] && echo "HY2_HOPPING=$HY2_HOPPING"
-        [[ -n "${HY2_UP:-}" ]] && echo "HY2_UP=$HY2_UP"
-        [[ -n "${HY2_DOWN:-}" ]] && echo "HY2_DOWN=$HY2_DOWN"
-        echo "HY2_REALM=${HY2_REALM:-false}"
-        [[ -n "${HY2_REALM_URL:-}" ]] && echo "HY2_REALM_URL=$HY2_REALM_URL"
-        [[ -n "${HY2_REALM_TOKEN:-}" ]] && echo "HY2_REALM_TOKEN=$HY2_REALM_TOKEN"
-        [[ -n "${HY2_REALM_ID:-}" ]] && echo "HY2_REALM_ID=$HY2_REALM_ID"
-        [[ -n "${HY2_REALM_STUN:-}" ]] && echo "HY2_REALM_STUN=$HY2_REALM_STUN"
         [[ -n "${PORT_MAP:-}" ]] && echo "PORT_MAP=$PORT_MAP"
         [[ -n "${CDN:-}" ]] && echo "CDN=$CDN"
         [[ -n "${CDN_PORT:-}" ]] && echo "CDN_PORT=$CDN_PORT"
         echo "SUBSCRIBE=${SUBSCRIBE:-true}"
         echo "SUBSCRIBE_ARGO=${SUBSCRIBE_ARGO:-true}"
         echo "DYNAMIC_SUB=${DYNAMIC_SUB:-false}"
-        echo "STATS=${STATS:-true}"
-        [[ -n "${STATS_SECRET:-}" ]] && echo "STATS_SECRET=$STATS_SECRET"
-        [[ -n "${SUBSCRIBE_TOKEN:-}" ]] && echo "SUBSCRIBE_TOKEN=$SUBSCRIBE_TOKEN"
         echo "ARGO=${ARGO:-false}"
         [[ -n "${ARGO_DOMAIN:-}" ]] && echo "ARGO_DOMAIN=$ARGO_DOMAIN"
         [[ -n "${ARGO_AUTH:-}" ]] && echo "ARGO_AUTH='$ARGO_AUTH'"
@@ -717,18 +769,17 @@ save_last_args() {
             local client_template_quoted=${CLIENT_TEMPLATE//\'/\'\\\'\'}
             echo "CLIENT_TEMPLATE='$client_template_quoted'"
         fi
-        echo "UUID_CONFIRM=$uuid"
-        [[ -n "$priv" ]] && echo "REALITY_PRIVATE=$priv"
-        [[ -n "$pub" && "$pub" != "FROM_PRIVATE_KEY" && "$pub" != "NEED_GENERATE" ]] && echo "REALITY_PUBLIC=$pub"
     } > "$CONFIG_DIR/conf/last-args.conf"
     chmod 600 "$CONFIG_DIR/conf/last-args.conf"
 }
 
 load_last_args() {
     local f="$CONFIG_DIR/conf/last-args.conf"
-    [[ -f "$f" ]] || return 0
-    load_last_args_file "$f"
-    info "已沿用上次参数 $f（--fresh 可忽略）"
+    if [[ -f "$f" ]]; then
+        load_last_args_file "$f"
+        info "已沿用上次参数 $f（--fresh 可忽略）"
+    fi
+    derive_state_from_config
 }
 
 # ================= 6. 系统检测与优化 =================
@@ -2643,7 +2694,7 @@ show_stats() {
     echo "按协议累计（采样聚合，连接在采样间隔内关闭会少计最后几秒）："
     printf "  %-16s %14s %14s %8s\n" "协议" "上传" "下载" "连接"
     local tag up down active
-    while IFS=$'\t' read -r tag up down; do
+    while IFS=$'\x1f' read -r tag up down; do
         [[ -n "$tag" ]] || continue
         active=0
         if [[ -n "$live" ]]; then
@@ -3122,7 +3173,7 @@ regenerate_and_restart() {
 
 change_params() {
     require_installed || return 1
-    [[ -f "$CONFIG_DIR/conf/last-args.conf" ]] || { echo "找不到参数记忆 $CONFIG_DIR/conf/last-args.conf，无法改参数；请重跑 install。"; return 1; }
+    [[ -f "$CONFIG_DIR/conf/last-args.conf" || -f "$CONFIG_DIR/conf/config.json" ]] || { echo "找不到现有安装（$CONFIG_DIR/conf/config.json），无法改参数；请重跑 install。"; return 1; }
     load_last_args
     [[ -z "${ARGO:-}" ]] && ARGO="true"   # 未表态默认开临时隧道，重新生成时落盘
     local argo_label="关"
@@ -3238,7 +3289,7 @@ change_params() {
 
 change_protocols() {
     require_installed || return 1
-    [[ -f "$CONFIG_DIR/conf/last-args.conf" ]] || { echo "找不到参数记忆 $CONFIG_DIR/conf/last-args.conf，无法增删协议；请重跑 install。"; return 1; }
+    [[ -f "$CONFIG_DIR/conf/last-args.conf" || -f "$CONFIG_DIR/conf/config.json" ]] || { echo "找不到现有安装（$CONFIG_DIR/conf/config.json），无法增删协议；请重跑 install。"; return 1; }
     load_last_args
     echo "=== 增加 / 删除协议 ==="
     echo "当前协议：${PROTOCOLS:-$DEFAULT_PROTOCOLS}（字母 $(protocols_to_letters "${PROTOCOLS:-$DEFAULT_PROTOCOLS}")）"
