@@ -6,7 +6,6 @@ package main
 import (
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -63,30 +62,25 @@ func (a *app) prepareCerts() {
 
 func (a *app) prepareClientTemplate() bool {
 	out := filepath.Join(a.genTmp, "client-template.json")
-	fetched := filepath.Join(a.genTmp, "client-template.fetch")
 	cache := filepath.Join(a.configDir, "conf/client-template.json")
 	cacheSrc := filepath.Join(a.configDir, ".client-template-source")
-	for _, d := range []string{"conf", "sub", "cert", "log"} {
-		os.MkdirAll(filepath.Join(a.configDir, d), 0o755)
-	}
+	a.ensureDirs()
 	if a.clientTemplate != "" {
+		var data []byte
 		if strings.HasPrefix(a.clientTemplate, "http://") || strings.HasPrefix(a.clientTemplate, "https://") {
-			if !a.httpDownloadRetry(a.clientTemplate, fetched) {
+			data = a.httpDownloadRetry(a.clientTemplate)
+			if data == nil {
 				a.errf("自定义客户端模板拉取失败：%s", a.clientTemplate)
 				return false
 			}
 		} else {
-			data, err := os.ReadFile(a.clientTemplate)
+			var err error
+			data, err = os.ReadFile(a.clientTemplate)
 			if err != nil {
 				a.errf("自定义客户端模板文件不存在：%s", a.clientTemplate)
 				return false
 			}
-			if os.WriteFile(fetched, data, 0o644) != nil {
-				a.errf("读取自定义客户端模板失败：%s", a.clientTemplate)
-				return false
-			}
 		}
-		data, _ := os.ReadFile(fetched)
 		if !validateTemplateData(data) {
 			a.errf("自定义客户端模板非法：需为 JSON 对象，outbounds 含 \"<OUTBOUND_REPLACE>\" 且分组含 \"<NODE_REPLACE>\" 占位符（%s）", a.clientTemplate)
 			return false
@@ -95,16 +89,12 @@ func (a *app) prepareClientTemplate() bool {
 		a.templateSource = "自定义模板 " + a.clientTemplate
 		return true
 	}
-	if a.httpDownloadRetry(defaultTemplateURL, fetched) {
-		if data, _ := os.ReadFile(fetched); validateTemplateData(data) {
-			os.WriteFile(out, data, 0o644)
-			os.WriteFile(cache, data, 0o644)
-			os.Chmod(cache, 0o644)
-			os.WriteFile(cacheSrc, []byte(defaultTemplateURL), 0o644)
-			os.Chmod(cacheSrc, 0o644)
-			a.templateSource = "默认模板 Maxrxf/client_template（已缓存到 client-template.json）"
-			return true
-		}
+	if data := a.httpDownloadRetry(defaultTemplateURL); validateTemplateData(data) {
+		os.WriteFile(out, data, 0o644)
+		os.WriteFile(cache, data, 0o644)
+		os.WriteFile(cacheSrc, []byte(defaultTemplateURL), 0o644)
+		a.templateSource = "默认模板 Maxrxf/client_template（已缓存到 client-template.json）"
+		return true
 	}
 	if _, err := os.Stat(cache); err == nil {
 		src, _ := os.ReadFile(cacheSrc)
@@ -126,35 +116,52 @@ func (a *app) prepareClientTemplate() bool {
 	return true
 }
 
-func (a *app) httpDownloadRetry(url, dest string) bool {
+// httpDownloadRetry 拉取 URL（3 次重试，空 body 视为失败），失败返回 nil
+func (a *app) httpDownloadRetry(url string) []byte {
 	for i := 0; i < 3; i++ {
 		if i > 0 {
 			time.Sleep(time.Second)
 		}
-		body := a.httpGet(url, 15*time.Second)
-		if body != "" {
-			return os.WriteFile(dest, []byte(body), 0o644) == nil
+		if body := a.httpGet(url, 15*time.Second); body != "" {
+			return []byte(body)
 		}
 	}
-	return false
+	return nil
+}
+
+// sortedBackups 配置备份按修改时间新->旧（Stat 失败排最后，不 panic）
+func (a *app) sortedBackups() []string {
+	baks, _ := filepath.Glob(a.configFile() + ".bak.*")
+	sort.Slice(baks, func(i, j int) bool {
+		si, ei := os.Stat(baks[i])
+		sj, ej := os.Stat(baks[j])
+		if ei != nil || ej != nil {
+			return ei == nil
+		}
+		return si.ModTime().After(sj.ModTime())
+	})
+	return baks
+}
+
+func copyFile600(src, dst string) {
+	if data, err := os.ReadFile(src); err == nil {
+		os.WriteFile(dst, data, 0o600)
+	}
 }
 
 func (a *app) rollbackServerConfig() {
-	baks, _ := filepath.Glob(a.configFile() + ".bak.*")
-	if len(baks) > 0 {
-		sort.Slice(baks, func(i, j int) bool {
-			si, _ := os.Stat(baks[i])
-			sj, _ := os.Stat(baks[j])
-			return si.ModTime().After(sj.ModTime())
-		})
-		latest := baks[0]
-		if data, err := os.ReadFile(latest); err == nil {
-			os.WriteFile(a.configFile(), data, 0o600)
-			a.warnf("已回滚服务端配置到备份 %s，旧服务保持运行，未重启", latest)
-			return
-		}
+	if baks := a.sortedBackups(); len(baks) > 0 {
+		copyFile600(baks[0], a.configFile())
+		a.warnf("已回滚服务端配置到备份 %s，旧服务保持运行，未重启", baks[0])
+		return
 	}
 	a.warnf("无配置备份可回滚：新配置保留在 %s，旧服务进程未重启（仍按旧配置运行）；修复后重跑 generate-config", a.configFile())
+}
+
+// checkConfig 跑 sing-box check，返回输出与是否通过
+func (a *app) checkConfig(file string) ([]byte, bool) {
+	out, err := exec.Command(a.binPath, "check", "-c", file).CombinedOutput()
+	return out, err == nil
 }
 
 func (a *app) validateServerConfig() {
@@ -165,8 +172,7 @@ func (a *app) validateServerConfig() {
 		os.RemoveAll(a.genTmp)
 		os.Exit(1)
 	}
-	out, err := exec.Command(a.binPath, "check", "-c", a.configFile()).CombinedOutput()
-	if err != nil {
+	if out, ok := a.checkConfig(a.configFile()); !ok {
 		a.errf("新服务端配置校验失败（%s），sing-box check 输出：", a.configFile())
 		if len(out) > 0 {
 			fmt.Fprint(a.errOut, string(out))
@@ -186,8 +192,7 @@ func (a *app) validateClientConfig() {
 	if _, err := os.Stat(clientFile); err != nil {
 		return
 	}
-	out, err := exec.Command(a.binPath, "check", "-c", clientFile).CombinedOutput()
-	if err != nil {
+	if out, ok := a.checkConfig(clientFile); !ok {
 		a.warnf("客户端配置校验未通过（%s），服务端不受影响；sing-box check 输出：", clientFile)
 		if len(out) > 0 {
 			fmt.Fprint(a.errOut, string(out))
@@ -206,7 +211,6 @@ func (a *app) installClientConfig() bool {
 	if os.WriteFile(tmpOut, data, 0o600) != nil {
 		return false
 	}
-	os.Chmod(tmpOut, 0o600)
 	if os.Rename(tmpOut, filepath.Join(a.configDir, "sub/sing-box.json")) != nil {
 		os.Remove(tmpOut)
 		return false
@@ -215,19 +219,12 @@ func (a *app) installClientConfig() bool {
 	return true
 }
 func (a *app) writeGeneratedOutputs() {
-	data, _ := os.ReadFile(filepath.Join(a.genTmp, "config.json"))
-	os.WriteFile(a.configFile(), data, 0o600)
+	copyFile600(filepath.Join(a.genTmp, "config.json"), a.configFile())
 	a.validateServerConfig()
 	a.saveLastArgs()
 	if a.subscribe != "false" {
-		for _, f := range []string{"links.txt", "subscription.b64"} {
-			d, _ := os.ReadFile(filepath.Join(a.genTmp, f))
-			dst := "sub/subscription.txt"
-			if f == "subscription.b64" {
-				dst = "sub/subscription.b64"
-			}
-			os.WriteFile(filepath.Join(a.configDir, dst), d, 0o600)
-		}
+		copyFile600(filepath.Join(a.genTmp, "links.txt"), filepath.Join(a.configDir, "sub/subscription.txt"))
+		copyFile600(filepath.Join(a.genTmp, "subscription.b64"), filepath.Join(a.configDir, "sub/subscription.b64"))
 	}
 	if !a.installClientConfig() {
 		os.RemoveAll(a.genTmp)
@@ -243,27 +240,12 @@ func (a *app) writeGeneratedOutputs() {
 	a.logf("已生成 %d 个协议的配置，详情见 %s/sub/subscription-info.txt", len(a.protosArr), a.configDir)
 }
 func (a *app) truncateLogsOnce() {
-	for _, name := range []string{"sing-box.log", "argo.log", "agent.log"} {
-		p := filepath.Join(a.configDir, "log", name)
-		st, err := os.Stat(p)
-		if err != nil || st.Size() <= 5242880 {
-			continue
-		}
-		data, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		tail := data[len(data)-1048576:]
-		if i := strings.IndexByte(string(tail), '\n'); i >= 0 {
-			tail = tail[i+1:]
-		}
-		if f, err := os.OpenFile(p, os.O_WRONLY|os.O_TRUNC, 0o644); err == nil {
-			f.Write(tail)
-			f.Close()
-			a.infof("日志截断：%s %d -> %d 字节", p, st.Size(), len(tail))
-		}
+	for _, name := range logRotateFiles {
+		rotateLogFile(filepath.Join(a.configDir, name))
 	}
 }
+
+var realmIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 
 func (a *app) generateConfig() {
 	os.Remove(filepath.Join(a.configDir, ".argo-temp-domain"))
@@ -275,7 +257,6 @@ func (a *app) generateConfig() {
 	a.genSNI = strOr(a.sni, "www.microsoft.com")
 	a.genVlessDom = strOr(a.vlessDomain, a.genSNI)
 	a.sni = a.genSNI
-	a.cdnHost = ""
 	a.parseCDN()
 	if a.cdnHost != "" && a.vlessDomain == "" {
 		a.warnf("已开 CDN 优选（%s:%s），但没给 VLESS_HOST_DOMAIN：CDN 链接需要一个已在 Cloudflare 开橙色云朵的域名做 SNI/Host，否则连不上；直连链接不受影响", a.cdnHost, a.cdnPort)
@@ -311,7 +292,7 @@ func (a *app) generateConfig() {
 		if a.hy2RealmID == "" {
 			a.hy2RealmID = a.genUUID
 		}
-		if !regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`).MatchString(a.hy2RealmID) {
+		if !realmIDRe.MatchString(a.hy2RealmID) {
 			a.errf("HY2_REALM_ID 格式不对（1-64 字符，字母数字开头，可含 - _）：%s", a.hy2RealmID)
 			os.Exit(1)
 		}
@@ -339,14 +320,10 @@ func (a *app) generateConfig() {
 	if data, err := os.ReadFile(a.configFile()); err == nil {
 		bak := a.configFile() + ".bak." + time.Now().Format("20060102150405")
 		os.WriteFile(bak, data, 0o600)
-		baks, _ := filepath.Glob(a.configFile() + ".bak.*")
-		sort.Slice(baks, func(i, j int) bool {
-			si, _ := os.Stat(baks[i])
-			sj, _ := os.Stat(baks[j])
-			return si.ModTime().After(sj.ModTime())
-		})
-		for _, old := range baks[1:] {
-			os.Remove(old)
+		if baks := a.sortedBackups(); len(baks) > 1 {
+			for _, old := range baks[1:] {
+				os.Remove(old)
+			}
 		}
 		a.warnf("旧配置已备份（只保留最近 1 个）")
 	}
@@ -429,36 +406,18 @@ func (a *app) generateConfig() {
 	p.Info = &genInfo{
 		ConfigDir: a.configDir, PortsLabel: a.portsLabel(), TemplateSource: a.templateSource,
 		ArgoTunnelEnabled: a.argoTunnel, ArgoDomain: a.argoDomain,
-		StatsEnabled: a.stats == "true", StatsPort: statsPort,
 		SubscribeFiles: a.subscribe != "false", PortMap: a.portMap,
 		SubscribeEnabled: a.subscribeEnabled, SubscribeToken: a.subscribeToken,
 		DynamicSub: a.dynamicSub == "true", ArgoFlag: a.argo == "true",
-		SubscribeArgo: a.subscribeArgo == "true", AgentPort: agentPort,
-		AlpineNote: alpineNote,
+		SubscribeArgo: a.subscribeArgo == "true",
+		AlpineNote:    alpineNote,
 	}
-	// params.json 落盘仅为排障兼容（gen 核心进程内直调）
-	if data, err := json.Marshal(p); err == nil {
-		os.WriteFile(filepath.Join(a.genTmp, "params.json"), data, 0o600)
-	}
-	g := &genOut{p: p, dir: a.genTmp}
-	genErr := func() error {
-		for i, pr := range p.Protocols {
-			if !pr.Enabled {
-				continue
-			}
-			if err := g.genOne(i, pr); err != nil {
-				return err
-			}
-		}
-		return g.writeGenExtras()
-	}()
+	genErr := generate(p, a.genTmp)
 	if genErr != nil {
-		a.errf("sb-agent gen 生成失败（agent 版本过旧？更新 sb-agent 后重跑 generate-config）")
+		a.errf("配置生成失败：%v", genErr)
 		os.RemoveAll(a.genTmp)
 		os.Exit(1)
 	}
-	if data, err := os.ReadFile(filepath.Join(a.genTmp, "info.txt")); err == nil {
-		os.WriteFile(filepath.Join(a.configDir, "sub/subscription-info.txt"), data, 0o600)
-	}
+	copyFile600(filepath.Join(a.genTmp, "info.txt"), filepath.Join(a.configDir, "sub/subscription-info.txt"))
 	a.writeGeneratedOutputs()
 }
