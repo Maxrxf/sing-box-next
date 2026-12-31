@@ -1,8 +1,7 @@
 package main
 
-// gen 阶段 4 扩展：模板注入（client-template 占位符替换）、subscription-info
-// 全文组装、服务端 config.json 组装、subscription.b64。bash 只落盘。
-// 模板拉取/缓存/来源判定仍在 bash（下载暂留），备好的模板路径经 params 传入。
+// 模板注入（client-template 占位符替换）、subscription-info 全文组装、
+// 服务端 config.json 组装、subscription.b64。
 
 import (
 	"encoding/base64"
@@ -12,24 +11,21 @@ import (
 	"strings"
 )
 
-// genInfo：subscription-info 全文组装所需的 bash 侧状态
+// genInfo：subscription-info 全文组装所需状态
 type genInfo struct {
-	ConfigDir         string `json:"config_dir"`
-	PortsLabel        string `json:"ports_label"`
-	TemplateSource    string `json:"template_source"`
-	ArgoTunnelEnabled bool   `json:"argo_tunnel_enabled"`
-	ArgoDomain        string `json:"argo_domain"`
-	StatsEnabled      bool   `json:"stats_enabled"`
-	StatsPort         int    `json:"stats_port"`
-	SubscribeFiles    bool   `json:"subscribe_files"`
-	PortMap           string `json:"port_map"`
-	SubscribeEnabled  bool   `json:"subscribe_enabled"`
-	SubscribeToken    string `json:"subscribe_token"`
-	DynamicSub        bool   `json:"dynamic_sub"`
-	ArgoFlag          bool   `json:"argo_flag"`
-	SubscribeArgo     bool   `json:"subscribe_argo"`
-	AgentPort         int    `json:"agent_port"`
-	AlpineNote        string `json:"alpine_note"`
+	ConfigDir         string
+	PortsLabel        string
+	TemplateSource    string
+	ArgoTunnelEnabled bool
+	ArgoDomain        string
+	SubscribeFiles    bool
+	PortMap           string
+	SubscribeEnabled  bool
+	SubscribeToken    string
+	DynamicSub        bool
+	ArgoFlag          bool
+	SubscribeArgo     bool
+	AlpineNote        string
 }
 
 // validateTemplateData：合法 JSON 对象且含两个占位符才算可用模板（等价旧 jq 校验）
@@ -68,20 +64,6 @@ func validateTemplateData(data []byte) bool {
 		}
 	}
 	return hasOutbound && hasNode
-}
-
-func runValidateTemplate(args []string) error {
-	if len(args) != 1 {
-		return fmt.Errorf("validate-template 需要一个文件参数")
-	}
-	data, err := os.ReadFile(args[0])
-	if err != nil {
-		return err
-	}
-	if !validateTemplateData(data) {
-		return fmt.Errorf("模板非法：需为 JSON 对象，outbounds 含 <OUTBOUND_REPLACE> 且分组含 <NODE_REPLACE>")
-	}
-	return nil
 }
 
 // 内嵌等价模板兜底（dns/tun+mixed/分组/分流骨架，自有编写）
@@ -148,21 +130,7 @@ func (g *genOut) mergeClientConfig() error {
 		if !pr.Enabled {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(g.dir, "outbound-"+pr.Name+".json"))
-		if err != nil {
-			continue // ws 无 CDN/Argo 时无出站片段，与旧版一致跳过
-		}
-		v, err := parseOrdered(data)
-		if err != nil {
-			return fmt.Errorf("出站片段 %s 解析失败: %w", pr.Name, err)
-		}
-		var frags []any
-		if arr, ok := v.([]any); ok {
-			frags = arr
-		} else {
-			frags = []any{v}
-		}
-		for _, f := range frags {
+		for _, f := range g.outbounds[pr.Name] { // ws 无 CDN/Argo 时无出站，跳过
 			nodes = append(nodes, f)
 			if o, ok := f.(jObj); ok {
 				if tag, ok := o.get("tag"); ok {
@@ -235,21 +203,7 @@ func (g *genOut) mergeClientConfig() error {
 
 // assembleServerConfig：inbound 片段合并为服务端 config.json（等价旧 jq -s 组装）
 func (g *genOut) assembleServerConfig() error {
-	var inbounds []any
-	for i, pr := range g.p.Protocols {
-		if !pr.Enabled {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(g.dir, fmt.Sprintf("inbound-%d.json", i)))
-		if err != nil {
-			return err
-		}
-		v, err := parseOrdered(data)
-		if err != nil {
-			return err
-		}
-		inbounds = append(inbounds, v)
-	}
+	inbounds := g.inbounds
 	root := jObj{
 		{"log", jObj{{"level", "info"}, {"timestamp", true}}},
 		{"inbounds", inbounds},
@@ -268,16 +222,17 @@ func (g *genOut) assembleServerConfig() error {
 
 // assembleInfo：subscription-info 全文（协议段 + 伪装一览 + 订阅链接 + 链接列表），
 // 与旧 bash write_generated_outputs 拼接逐字等价
-func (g *genOut) assembleInfo() string {
+func (g *genOut) assembleInfo(linksText string) string {
 	p, in := g.p, g.p.Info
 	var b strings.Builder
 	b.WriteString(g.info.String())
 	fmt.Fprintf(&b, "节点名：%s\n", p.NodeName)
-	b.WriteString("  xtls-reality / anytls-reality：无本地伪装页，靠 Reality 握手转发到 SNI 站伪装\n")
-	b.WriteString("  hysteria2：无伪装页，靠混淆沉默抗探测\n")
-	b.WriteString("  vless-ws-tls：无伪装页，只走 CDN/Argo 藏源站 IP\n")
-	b.WriteString("  naive：本身就是 HTTPS 形态，未认证请求不会暴露代理身份\n")
-	b.WriteString("  tuic / snell：无，没有 HTTP 层，无法在自己端口上提供网页\n")
+	b.WriteString(`  xtls-reality / anytls-reality：无本地伪装页，靠 Reality 握手转发到 SNI 站伪装
+  hysteria2：无伪装页，靠混淆沉默抗探测
+  vless-ws-tls：无伪装页，只走 CDN/Argo 藏源站 IP
+  naive：本身就是 HTTPS 形态，未认证请求不会暴露代理身份
+  tuic / snell：无，没有 HTTP 层，无法在自己端口上提供网页
+`)
 	fmt.Fprintf(&b, "端口：%s\n", in.PortsLabel)
 	tplSrc := in.TemplateSource
 	if tplSrc == "" {
@@ -299,8 +254,8 @@ func (g *genOut) assembleInfo() string {
 	} else {
 		b.WriteString("Argo 隧道：关\n")
 	}
-	if in.StatsEnabled {
-		fmt.Fprintf(&b, "流量统计：开（sb -t 查看，sb -t reset 重置；本地 API 127.0.0.1:%d，纯本地不上报）\n", in.StatsPort)
+	if p.StatsEnabled {
+		fmt.Fprintf(&b, "流量统计：开（sb -t 查看，sb -t reset 重置；本地 API 127.0.0.1:%d，纯本地不上报）\n", p.StatsPort)
 	} else {
 		b.WriteString("流量统计：关（--stats true 或 sb -d 可开启）\n")
 	}
@@ -326,7 +281,7 @@ func (g *genOut) assembleInfo() string {
 			b.WriteString("  动态订阅：关（--dynamic-sub true 或 sb -d 第 13 项开启）\n")
 		}
 		if p.ArgoType == "token" {
-			fmt.Fprintf(&b, "  注：Token 模式订阅走固定域名，Cloudflare 面板 ingress 需把固定域名 %s 路由指向 http://127.0.0.1:%d（sb-agent 分流口）；ws 走独立临时隧道，域名重启会变，守护自动刷新 ws 链接，客户端靠固定订阅链接更新即可\n", in.ArgoDomain, in.AgentPort)
+			fmt.Fprintf(&b, "  注：Token 模式订阅走固定域名，Cloudflare 面板 ingress 需把固定域名 %s 路由指向 http://127.0.0.1:%d（sb-agent 分流口）；ws 走独立临时隧道，域名重启会变，守护自动刷新 ws 链接，客户端靠固定订阅链接更新即可\n", in.ArgoDomain, agentPort)
 		} else if p.ArgoType == "temp" {
 			b.WriteString("  注：订阅与 ws 共用同一临时隧道域名（sb-agent 分流），域名重启会变，守护自动刷新上面的链接\n")
 		}
@@ -343,11 +298,11 @@ func (g *genOut) assembleInfo() string {
 		}
 	}
 	b.WriteString("链接：\n")
-	b.WriteString(strings.Join(g.links, "\n") + "\n")
+	b.WriteString(linksText)
 	return b.String()
 }
 
-// writeGenExtras：links/info/config/b64/client 产物（runGen 尾部调用）
+// writeGenExtras：links/info/config/b64/client 产物
 func (g *genOut) writeGenExtras() error {
 	linksText := strings.Join(g.links, "\n") + "\n"
 	if err := os.WriteFile(filepath.Join(g.dir, "links.txt"), []byte(linksText), 0o600); err != nil {
@@ -362,17 +317,15 @@ func (g *genOut) writeGenExtras() error {
 	}
 	info := g.info.String()
 	if g.p.Info != nil {
-		info = g.assembleInfo()
+		info = g.assembleInfo(linksText)
 	}
 	if err := os.WriteFile(filepath.Join(g.dir, "info.txt"), []byte(info), 0o600); err != nil {
 		return err
 	}
 	if g.p.TemplateFile != "" {
-		// 模板注入失败不拖垮服务端生成：写 client-error.txt 标记，bash 按旧语义处理
+		// 模板注入失败不拖垮服务端生成：不产 sing-box.json，调用方按缺失处理
 		// （自定义模板报错退出、默认模板 warn 保留旧 sing-box.json）
-		if err := g.mergeClientConfig(); err != nil {
-			return os.WriteFile(filepath.Join(g.dir, "client-error.txt"), []byte(err.Error()+"\n"), 0o600)
-		}
+		_ = g.mergeClientConfig()
 	}
 	return nil
 }
