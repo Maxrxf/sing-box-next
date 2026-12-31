@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -180,4 +181,36 @@ func marshalOrdered(v any) []byte {
 	writeOrdered(&b, v, 0)
 	b.WriteByte('\n')
 	return []byte(b.String())
+}
+
+// toOrdered 把内存构造的 map/切片转有序 JSON（map 键排序，与旧
+// json.Marshal 落盘再 parseOrdered 的键序一致，产物逐字节不变）。
+func toOrdered(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(t))
+		for k := range t {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		obj := make(jObj, 0, len(t))
+		for _, k := range keys {
+			obj = append(obj, jPair{k, toOrdered(t[k])})
+		}
+		return obj
+	case []any:
+		arr := make([]any, len(t))
+		for i, e := range t {
+			arr[i] = toOrdered(e)
+		}
+		return arr
+	case []string:
+		arr := make([]any, len(t))
+		for i, e := range t {
+			arr[i] = e
+		}
+		return arr
+	default:
+		return v
+	}
 }
