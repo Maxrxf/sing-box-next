@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-# sing-box 安装脚本 v6.41 —— 基于 fscarmen/sing-box 的 sing-box.sh 修改，只保留七个协议
+# sing-box 安装脚本 v6.42 —— 基于 fscarmen/sing-box 的 sing-box.sh 修改，只保留七个协议
+# v6.42 第一性原理优化阶段4：agent 继续吸收——模板注入（占位符替换）、
+#   subscription-info 全文组装、服务端 config.json 组装、subscription.b64、
+#   OpenRC/systemd 服务定义生成全迁 sb-agent gen/svc 产物，bash 只落盘+注册；
+#   模板校验/内嵌模板改 agent validate-template/embedded-template 子命令。
+#   菜单/向导/下载/防火墙暂留 bash。服务注册恒需 sb-agent（生成已恒需）。
 # v6.39 第一性原理优化阶段2：配置即状态——协议/端口/UUID/SNI/Reality 私钥/
 #   Hy2 obfs/带宽/Realm/统计开关从 conf/config.json 反推，不再双写 last-args；
 #   last-args 只剩不可反推项（port-map/节点名/CDN/Argo/订阅开关/模板/agent-url/
@@ -195,7 +200,7 @@ BIN_PATH="/usr/local/bin/sing-box"
 SERVICE_NAME="sing-box"
 LOG_FILE="/var/log/sing-box-install.log"
 FALLBACK_VERSION="1.14.11"                        # 版本探测全失败时的兜底版本
-SCRIPT_VERSION="v6.41"
+SCRIPT_VERSION="v6.42"
 FSCARMEN_BASE="v1.3.34 (2026.12.26)"  # 底本 fscarmen/sing-box sing-box.sh 版本
 SB_PATH="${SB_PATH:-/usr/bin/sb}"                  # sb 快捷指令位置（指向 $CONFIG_DIR/sb.sh）
 
@@ -1404,71 +1409,14 @@ ports_label() {
 # 合并用 jq 结构化注入不用 sed 拼 JSON；默认模板拉取后缓存，失败用缓存，
 # 再失败用下面内嵌的等价模板（自有编写，不复制上游原文——上游仓库未声明许可证）。
 
-# validate_client_template <文件>：合法 JSON 对象且含两个占位符才算可用模板
+# validate_client_template <文件>：合法 JSON 对象且含两个占位符才算可用模板（agent 校验）
 validate_client_template() {
-    jq -e 'type == "object"
-        and (.outbounds | type == "array")
-        and ([.outbounds[] | select(. == "<OUTBOUND_REPLACE>")] | length >= 1)
-        and ([.outbounds[] | select(type == "object") | (.outbounds // [])[] | select(. == "<NODE_REPLACE>")] | length >= 1)' \
-        "$1" >/dev/null 2>&1
+    "$AGENT_BIN" validate-template "$1" >/dev/null 2>&1
 }
 
-# write_embedded_client_template <输出文件>：内嵌等价模板兜底（dns/tun+mixed/分组/分流骨架）
+# write_embedded_client_template <输出文件>：内嵌等价模板兜底（agent 内置，dns/tun+mixed/分组/分流骨架）
 write_embedded_client_template() {
-    cat > "$1" <<'EOF'
-{
-  "log": {"level": "warn", "timestamp": true},
-  "experimental": {
-    "cache_file": {"enabled": true, "store_fakeip": true, "store_dns": true},
-    "clash_api": {"external_controller": "127.0.0.1:9090", "external_ui": "ui", "default_mode": "rule"}
-  },
-  "dns": {
-    "servers": [
-      {"type": "tls", "tag": "google", "detour": "auto", "server": "8.8.8.8"},
-      {"type": "https", "tag": "local", "server": "223.5.5.5"},
-      {"type": "fakeip", "tag": "fakeip", "inet4_range": "198.18.0.0/15"}
-    ],
-    "rules": [
-      {"clash_mode": "Direct", "action": "route", "server": "local"},
-      {"clash_mode": "Global", "action": "route", "server": "google"},
-      {"query_type": ["AAAA"], "action": "reject"},
-      {"rule_set": "geosite-cn", "action": "route", "server": "local"},
-      {"query_type": ["A"], "action": "route", "server": "fakeip"}
-    ],
-    "strategy": "prefer_ipv4"
-  },
-  "inbounds": [
-    {"type": "tun", "tag": "tun-in", "address": ["172.19.0.1/30"], "auto_route": true, "strict_route": true,
-     "platform": {"http_proxy": {"enabled": true, "server": "127.0.0.1", "server_port": 7890}}},
-    {"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 7890}
-  ],
-  "outbounds": [
-    "<OUTBOUND_REPLACE>",
-    {"type": "urltest", "tag": "auto", "outbounds": ["<NODE_REPLACE>"],
-     "url": "http://www.gstatic.com/generate_204", "interval": "5m0s", "tolerance": 50},
-    {"type": "selector", "tag": "proxy", "outbounds": ["auto", "direct", "<NODE_REPLACE>"]},
-    {"type": "direct", "tag": "direct"},
-    {"type": "block", "tag": "block"}
-  ],
-  "route": {
-    "rules": [
-      {"action": "sniff"},
-      {"clash_mode": "Direct", "outbound": "direct"},
-      {"clash_mode": "Global", "outbound": "proxy"},
-      {"protocol": "dns", "action": "hijack-dns"},
-      {"rule_set": ["geosite-cn", "geoip-cn"], "outbound": "direct"},
-      {"ip_is_private": true, "outbound": "direct"}
-    ],
-    "rule_set": [
-      {"type": "remote", "tag": "geosite-cn", "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs", "update_interval": "24h0m0s"},
-      {"type": "remote", "tag": "geoip-cn", "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-cn.srs", "update_interval": "24h0m0s"}
-    ],
-    "final": "auto",
-    "auto_detect_interface": true,
-    "default_domain_resolver": "local"
-  }
-}
-EOF
+    "$AGENT_BIN" embedded-template > "$1"
 }
 
 # prepare_client_template：把本次要用的模板备到 $gen_tmp/client-template.json。
@@ -1525,31 +1473,12 @@ prepare_client_template() {
     return 0
 }
 
-# generate_client_config：把各协议出站片段按选中顺序注入模板占位符，写 sing-box.json（600）。
-# 合并用 jq 结构化完成；失败保留上一份 sing-box.json，不写半成品。
-generate_client_config() {
-    local -a frags=()
-    local proto
-    for proto in "${protocols_arr[@]}"; do
-        [[ -f "$gen_tmp/outbound-$proto.json" ]] && frags+=("$gen_tmp/outbound-$proto.json")
-    done
-    if [[ ${#frags[@]} -eq 0 ]]; then
-        warn "没有可注入的客户端出站，跳过 sing-box.json 生成"
-        return 1
-    fi
-    local nodes_file="$gen_tmp/client-nodes.json" merged="$gen_tmp/client-merged.json"
-    jq -s 'map(if type == "array" then .[] else . end)' "${frags[@]}" > "$nodes_file" || return 1
-    jq --slurpfile nodes "$nodes_file" '
-        ($nodes[0]) as $n | ($n | map(.tag)) as $tags
-        | .outbounds |= map(
-            if . == "<OUTBOUND_REPLACE>" then $n[]
-            elif type == "object" and ((.outbounds // null) | type == "array")
-            then .outbounds |= map(if . == "<NODE_REPLACE>" then $tags[] else . end)
-            else . end)' \
-        "$gen_tmp/client-template.json" > "$merged" || return 1
-    jq -e '.outbounds | type == "array" and length > 0' "$merged" >/dev/null || return 1
+# install_client_config：模板注入在 sb-agent gen 完成（产物 gen_tmp/sing-box.json），
+# bash 只落盘（600，原子 mv）；gen 失败留 client-error.txt 标记，返回 1 保留旧文件。
+install_client_config() {
+    [[ -f "$gen_tmp/sing-box.json" ]] || return 1
     local tmp_out="$CONFIG_DIR/.client.json.tmp.$$"
-    cp "$merged" "$tmp_out" || return 1
+    cp "$gen_tmp/sing-box.json" "$tmp_out" || return 1
     chmod 600 "$tmp_out"
     mv "$tmp_out" "$CONFIG_DIR/sub/sing-box.json" || { rm -f "$tmp_out"; return 1; }
     log "已生成完整客户端配置 $CONFIG_DIR/sub/sing-box.json（模板来源：$CLIENT_TEMPLATE_SOURCE）"
@@ -1601,75 +1530,17 @@ validate_client_config() {
     log "客户端配置校验通过（sing-box check）"
 }
 
-# 合并各协议 inbound、校验服务端配置、写订阅与 client-info、保存参数记忆
+# 落盘 agent gen 产物（config.json/subscription.b64/sing-box.json）、校验服务端配置、保存参数记忆。
+# subscription-info 全文已由 gen 组装并在 generate_config 落盘。
 write_generated_outputs() {
-    if [[ "${STATS:-true}" == "true" ]]; then
-        # 本地流量统计：clash_api 只听回环 + 独立 secret；采样守护读 /connections 聚合。
-        # 注意只动服务端 config，sing-box.json 模板自带的 experimental 不受影响。
-        jq -s --arg ctrl "127.0.0.1:$STATS_PORT" --arg secret "$STATS_SECRET" \
-            '{log:{level:"info",timestamp:true},inbounds:.,outbounds:[{type:"direct",tag:"direct"}],experimental:{clash_api:{external_controller:$ctrl,secret:$secret}}}' \
-            "$gen_tmp"/inbound-*.json > "$CONFIG_FILE"
-    else
-        jq -s '{log:{level:"info",timestamp:true},inbounds:.,outbounds:[{type:"direct",tag:"direct"}]}' "$gen_tmp"/inbound-*.json > "$CONFIG_FILE"
-    fi
+    cp "$gen_tmp/config.json" "$CONFIG_FILE"
     validate_server_config
-
-    # 伪装方式一览，写进 client-info，免得以后忘了哪个协议靠什么伪装
-    {
-        echo "节点名：$node_name"
-        echo "  xtls-reality / anytls-reality：无本地伪装页，靠 Reality 握手转发到 SNI 站伪装"
-        echo "  hysteria2：无伪装页，靠混淆沉默抗探测"
-        echo "  vless-ws-tls：无伪装页，只走 CDN/Argo 藏源站 IP"
-        echo "  naive：本身就是 HTTPS 形态，未认证请求不会暴露代理身份"
-        echo "  tuic / snell：无，没有 HTTP 层，无法在自己端口上提供网页"
-        echo "端口：$(ports_label)"
-        echo "完整客户端配置：$CONFIG_DIR/sub/sing-box.json（外部模板 + 出站注入，模板来源：${CLIENT_TEMPLATE_SOURCE:-默认}；含凭据，权限 600，勿外传）"
-        if [[ "$ARGO_TUNNEL_ENABLED" == "true" && "$ARGO_TYPE" == "token" ]]; then
-            echo "Argo 隧道：开（类型：token，订阅固定域名：$ARGO_DOMAIN，ws 临时域名：${ARGO_DOMAIN_EFF:-TRY_CLOUDFLARE_WS}）"
-        else
-            echo "Argo 隧道：$([ "$ARGO_TUNNEL_ENABLED" == "true" ] && echo "开（类型：$ARGO_TYPE，域名：${ARGO_DOMAIN_EFF:-临时隧道}）" || echo "关")"
-        fi
-        echo "流量统计：$([ "${STATS:-true}" == "true" ] && echo "开（sb -t 查看，sb -t reset 重置；本地 API 127.0.0.1:$STATS_PORT，纯本地不上报）" || echo "关（--stats true 或 sb -d 可开启）")"
-        echo ""
-    } >> "$CONFIG_DIR/sub/subscription-info.txt"
-
     save_last_args "$uuid" "$priv" "$pub"
     if [[ "$SUBSCRIBE" != "false" ]]; then
         cp "$gen_tmp/links.txt" "$CONFIG_DIR/sub/subscription.txt"
-        base64 -w0 "$gen_tmp/links.txt" > "$CONFIG_DIR/sub/subscription.b64" 2>/dev/null || base64 "$gen_tmp/links.txt" > "$CONFIG_DIR/sub/subscription.b64"
-        { echo "订阅文件：$CONFIG_DIR/sub/subscription.txt（明文，每行一个链接）"; echo "订阅 base64：$CONFIG_DIR/sub/subscription.b64（可直接贴给 V2rayN / Clash / Shadowrocket 导入）"; } >> "$CONFIG_DIR/sub/subscription-info.txt"
+        cp "$gen_tmp/subscription.b64" "$CONFIG_DIR/sub/subscription.b64"
     fi
-    if [[ -n "${PORT_MAP:-}" ]]; then
-        { echo "端口映射（内网监听 -> 外网链接）：映射列表 $PORT_MAP（与协议顺序对齐，空位=同号；共用内网端口的协议共用外网端口，ws 走 Argo 不占位）"; echo ""; } >> "$CONFIG_DIR/sub/subscription-info.txt"
-    fi
-    # 订阅对外链接（经 Argo）：临时模式域名启动后由守护回填 TRY_CLOUDFLARE_SUB；
-    # Json/Token 固定隧道订阅走固定域名（Token 需面板 ingress 指 18080）
-    {
-        if [[ "$SUBSCRIBE_ENABLED" == "true" ]]; then
-            local sub_domain="TRY_CLOUDFLARE_SUB"
-            [[ "$ARGO_TYPE" == "json" || "$ARGO_TYPE" == "token" ]] && sub_domain="$ARGO_DOMAIN"
-            echo "订阅链接（经 Argo 隧道，含全部凭据，勿外传）："
-            echo "  订阅（单链接自动分格式：sing-box 客户端得 JSON，Throne 等得 base64）：https://$sub_domain/$SUBSCRIBE_TOKEN/sub"
-            echo "  手动指定格式（兜底）：在上面链接后加 ?format=txt|sing-box（txt=明文，sing-box=完整 JSON 配置）"
-            echo "  动态订阅：$([ "${DYNAMIC_SUB:-false}" == "true" ] && echo "开（用域名/IPv4/IPv6 访问订阅，直连节点地址换成该 Host，ws 不变）" || echo "关（--dynamic-sub true 或 sb -d 第 13 项开启）")"
-            if [[ "$ARGO_TYPE" == "token" ]]; then
-                echo "  注：Token 模式订阅走固定域名，Cloudflare 面板 ingress 需把固定域名 $ARGO_DOMAIN 路由指向 http://127.0.0.1:$AGENT_PORT（sb-agent 分流口）；ws 走独立临时隧道，域名重启会变，守护自动刷新 ws 链接，客户端靠固定订阅链接更新即可"
-            elif [[ "$ARGO_TYPE" == "temp" ]]; then
-                echo "  注：订阅与 ws 共用同一临时隧道域名（sb-agent 分流），域名重启会变，守护自动刷新上面的链接"
-            fi
-        elif [[ "${ARGO:-false}" == "true" && "${SUBSCRIBE_ARGO:-true}" != "true" ]]; then
-            echo "订阅链接：已关闭（--subscribe-argo false / sb -d 可开启）；本地订阅文件仍在 $CONFIG_DIR 下"
-        else
-            echo "订阅链接：无（Argo 未开启，订阅无外部访问；本地订阅文件在 $CONFIG_DIR 下，开启 Argo 后自动带上）"
-        fi
-        echo ""
-    } >> "$CONFIG_DIR/sub/subscription-info.txt"
-    if is_alpine; then
-        { echo ""; alpine_autostart_note; } >> "$CONFIG_DIR/sub/subscription-info.txt"
-    fi
-    { echo "链接："; cat "$gen_tmp/links.txt"; } >> "$CONFIG_DIR/sub/subscription-info.txt"
-
-    if ! generate_client_config; then
+    if ! install_client_config; then
         rm -rf "$gen_tmp"
         if [[ -n "${CLIENT_TEMPLATE:-}" ]]; then
             err "客户端配置生成失败（自定义模板 $CLIENT_TEMPLATE）：服务端配置已生成并通过验证，旧 sing-box.json（如有）保留未动；修好模板后重跑 generate-config 即可"
@@ -1701,6 +1572,9 @@ truncate_logs_once() {
         rm -f "$tmp" "$tmp.aligned"
     done
 }
+
+# bool_json <值>：true 原样，其余 false（组 params.json 用）
+bool_json() { [[ "$1" == "true" ]] && echo true || echo false; }
 
 generate_config() {
     rm -f "$CONFIG_DIR/.argo-temp-domain" "$CONFIG_DIR/.argo-subscribe-temp-domain"  # v6.19 迁移：状态文件统一为 .argo-domain
@@ -1778,8 +1652,6 @@ generate_config() {
     prepare_certs
 
     clear_hy2_hopping_redirect
-    : > "$CONFIG_DIR/sub/subscription-info.txt"
-    : > "$gen_tmp/links.txt"
     resolve_node_name
     ports_arr=()
     if [[ -n "${PORTS:-}" ]]; then IFS=',' read -ra ports_arr <<< "$PORTS"; fi
@@ -1798,7 +1670,8 @@ generate_config() {
         warn "vless-ws-tls 未开 CDN/Argo，已跳过（直连请用 xtls-reality/anytls-reality）"
     fi
 
-    # 生成核心在 sb-agent gen（Go）：bash 组参数 JSON，agent 产 inbound/outbound/links/info
+    # 生成核心在 sb-agent gen（Go）：bash 组参数 JSON，agent 产 inbound/outbound/links/
+    # info 全文/config.json/sing-box.json/subscription.b64，bash 只落盘
     local protos_json="[]" i=0 proto port link_port shortid enabled
     for proto in "${protocols_arr[@]}"; do
         port=$(resolve_listen_port "$proto" "$i")
@@ -1827,6 +1700,22 @@ generate_config() {
         --argjson argo_enabled "$([[ "${ARGO_ENABLED:-false}" == "true" ]] && echo true || echo false)" \
         --arg argo_type "${ARGO_TYPE:-}" --arg argo_domain_eff "${ARGO_DOMAIN_EFF:-}" \
         --arg cdn_host "${CDN_HOST:-}" --argjson cdn_port "${CDN_PORT:-443}" --arg vless_domain "$vless_domain" \
+        --arg template_file "$gen_tmp/client-template.json" \
+        --argjson stats_enabled "$(bool_json "${STATS:-true}")" --arg stats_secret "${STATS_SECRET:-}" \
+        --argjson stats_port "$STATS_PORT" \
+        --arg config_dir "$CONFIG_DIR" --arg ports_label "$(ports_label)" \
+        --arg template_source "${CLIENT_TEMPLATE_SOURCE:-}" \
+        --argjson argo_tunnel_enabled "$(bool_json "${ARGO_TUNNEL_ENABLED:-false}")" \
+        --arg argo_domain "${ARGO_DOMAIN:-}" \
+        --argjson subscribe_files "$([[ "${SUBSCRIBE:-true}" != "false" ]] && echo true || echo false)" \
+        --arg port_map "${PORT_MAP:-}" \
+        --argjson subscribe_enabled "$(bool_json "${SUBSCRIBE_ENABLED:-false}")" \
+        --arg subscribe_token "${SUBSCRIBE_TOKEN:-}" \
+        --argjson dynamic_sub "$(bool_json "${DYNAMIC_SUB:-false}")" \
+        --argjson argo_flag "$(bool_json "${ARGO:-false}")" \
+        --argjson subscribe_argo "$(bool_json "${SUBSCRIBE_ARGO:-true}")" \
+        --argjson agent_port "$AGENT_PORT" \
+        --arg alpine_note "$(is_alpine && alpine_autostart_note || true)" \
         '{protocols:$protocols,uuid:$uuid,sni:$sni,server_ip:$server_ip,node_name:$node_name,
           node_name_enc:$node_name_enc,priv:$priv,pub:$pub,cert:$cert,key:$key,cert200:$cert200,
           cert200_content:$cert200_content,pin_b64:$pin_b64,pin_hex:$pin_hex,hy2_obfs:$hy2_obfs,
@@ -1834,12 +1723,19 @@ generate_config() {
           hy2_realm:$hy2_realm,hy2_realm_url:$hy2_realm_url,hy2_realm_token:$hy2_realm_token,
           hy2_realm_id:$hy2_realm_id,hy2_realm_stun:$hy2_realm_stun,argo_enabled:$argo_enabled,
           argo_type:$argo_type,argo_domain_eff:$argo_domain_eff,cdn_host:$cdn_host,cdn_port:$cdn_port,
-          vless_domain:$vless_domain}' > "$gen_tmp/params.json"
+          vless_domain:$vless_domain,template_file:$template_file,
+          stats_enabled:$stats_enabled,stats_secret:$stats_secret,stats_port:$stats_port,
+          info:{config_dir:$config_dir,ports_label:$ports_label,template_source:$template_source,
+            argo_tunnel_enabled:$argo_tunnel_enabled,argo_domain:$argo_domain,
+            stats_enabled:$stats_enabled,stats_port:$stats_port,subscribe_files:$subscribe_files,
+            port_map:$port_map,subscribe_enabled:$subscribe_enabled,subscribe_token:$subscribe_token,
+            dynamic_sub:$dynamic_sub,argo_flag:$argo_flag,subscribe_argo:$subscribe_argo,
+            agent_port:$agent_port,alpine_note:$alpine_note}}' > "$gen_tmp/params.json"
     if ! "$AGENT_BIN" gen --params "$gen_tmp/params.json" --out "$gen_tmp"; then
         err "sb-agent gen 生成失败（agent 版本过旧？更新 sb-agent 后重跑 generate-config）"
         rm -rf "$gen_tmp"; exit 1
     fi
-    cat "$gen_tmp/info.txt" >> "$CONFIG_DIR/sub/subscription-info.txt"
+    cp "$gen_tmp/info.txt" "$CONFIG_DIR/sub/subscription-info.txt"  # 全文已由 gen 组装
 
     write_generated_outputs
 }
@@ -1999,35 +1895,12 @@ manual_pid() {
 }
 
 # write_openrc_service <name> <label> <命令字符串>
-# 现有命令都是简单 argv（无环境变量/重定向/管道），拆首词为 command、余下为 command_args；
-# 首词无路径时解析为绝对路径，避免 OpenRC 环境 PATH 差异。args 里的 " $ ` \ 转义防注入。
+# 定义文本由 sb-agent svc 生成（命令拆分/路径解析/转义在 agent），bash 只落盘+注册自启。
 write_openrc_service() {
-    local name="$1" label="$2" cmd="$3" svc bin args
+    local name="$1" label="$2" cmd="$3" svc
     svc=$(openrc_svc "$name")
-    bin="${cmd%% *}"
-    if [[ "$cmd" == *" "* ]]; then args="${cmd#* }"; else args=""; fi
-    if [[ "$bin" != */* ]]; then
-        local resolved; resolved=$(command -v "$bin" 2>/dev/null || true)
-        [[ -n "$resolved" ]] && bin="$resolved"
-    fi
-    args="${args//\\/\\\\}"; args="${args//\"/\\\"}"; args="${args//\$/\\$}"; args="${args//\`/\\\`}"
-    cat > "/etc/init.d/$svc" <<EOF
-#!/sbin/openrc-run
-# sing-box-openrc：$label，由安装脚本生成，别手动改（重跑 generate-config 会覆盖）。
-name="$svc"
-description="$label"
-command="$bin"
-command_args="$args"
-command_background="yes"
-pidfile="/run/$svc.pid"
-directory="$CONFIG_DIR"
-output_log="$CONFIG_DIR/log/$name.log"
-error_log="$CONFIG_DIR/log/$name.log"
-
-depend() {
-    need net
-}
-EOF
+    "$AGENT_BIN" svc --init openrc --key "$name" --label "$label" --cmd "$cmd" \
+        --config-dir "$CONFIG_DIR" > "/etc/init.d/$svc"
     chmod +x "/etc/init.d/$svc"
     rc-update add "$svc" default >/dev/null 2>&1 || true
     # 迁移：删旧手动 run 脚本；旧手动进程在 manual_start 时按 pid 停掉再 rc 启动，防双跑
@@ -2042,7 +1915,7 @@ openrc_remove() {
     rm -f "/etc/init.d/$svc" "/run/$svc.pid" "$CONFIG_DIR/run-$1.sh" "$CONFIG_DIR/$1.pid"
 }
 
-# ---- 服务定义模板（OpenRC/systemd 去重）：register_service 按 key 生成定义 ----
+# ---- 服务定义：文本生成在 sb-agent svc，register_service 只落盘+注册 ----
 # systemd_unit_name <key>：key -> systemd unit 名（OpenRC 名走 openrc_svc）
 systemd_unit_name() {
     case "$1" in
@@ -2051,66 +1924,20 @@ systemd_unit_name() {
     esac
 }
 
-# write_systemd_unit <unit> <描述> <ExecStart> <After> [额外行]
-write_systemd_unit() {
-    local unit="$1" desc="$2" exec_cmd="$3" after="$4" extra="${5:-}"
-    {
-        echo "[Unit]"
-        printf 'Description=%s\n' "$desc"
-        echo "After=$after"
-        echo ""
-        echo "[Service]"
-        echo "Type=simple"
-        echo "WorkingDirectory=$CONFIG_DIR"
-        echo "ExecStart=$exec_cmd"
-        echo "Restart=on-failure"
-        [[ -n "$extra" ]] && printf '%s\n' "$extra"
-        echo ""
-        echo "[Install]"
-        echo "WantedBy=multi-user.target"
-    } > "/etc/systemd/system/$unit.service"
-}
-
-# register_service <key> <label> <命令>：Alpine 写 OpenRC init，systemd 写 unit 并 enable。
-# key 取值 sing-box/agent/argo/argo-ws，描述与加固参数按 key 模板化。
+# register_service <key> <label> <命令>：服务定义文本由 sb-agent svc 生成
+# （OpenRC/systemd 模板与加固参数在 agent），bash 只落盘+注册。
+# key 取值 sing-box/agent/argo/argo-ws。注册恒需 sb-agent（生成已恒需）。
 register_service() {
     local key="$1" label="$2" cmd="$3"
+    require_agent
     if is_alpine; then
         ensure_openrc
         write_openrc_service "$key" "$label" "$cmd"
         return 0
     fi
-    local unit desc after extra
-    unit=$(systemd_unit_name "$key")
-    case "$key" in
-        sing-box)
-            desc=$'sing-box service\nDocumentation=https://sing-box.sagernet.org/'; after="network.target nss-lookup.target"
-            extra="User=root
-ExecReload=/bin/kill -HUP \$MAINPID
-RestartSec=3
-LimitNOFILE=1000000
-NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=true
-PrivateTmp=true" ;;
-        agent)
-            desc="sing-box agent daemon (subscribe/dispatch/watcher/stats, localhost only)"
-            after="network.target sing-box.service"
-            extra="RestartSec=3s
-NoNewPrivileges=yes
-ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
-ReadWritePaths=$CONFIG_DIR
-CapabilityBoundingSet=
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX" ;;
-        *)
-            desc="Cloudflare Tunnel ($key)"; after="network.target"
-            extra="NoNewPrivileges=yes
-TimeoutStartSec=0
-RestartSec=5s" ;;
-    esac
-    write_systemd_unit "$unit" "$desc" "$cmd" "$after" "$extra"
+    local unit; unit=$(systemd_unit_name "$key")
+    "$AGENT_BIN" svc --init systemd --key "$key" --label "$label" --cmd "$cmd" \
+        --config-dir "$CONFIG_DIR" > "/etc/systemd/system/$unit.service"
     systemctl daemon-reload 2>/dev/null || true
     systemctl enable "$unit" >/dev/null 2>&1 || true
     return 0
