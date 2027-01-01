@@ -58,7 +58,7 @@ var settingDefs = []settingDef{
 	{flag: "--hy2-down", lastArg: "HY2_DOWN", env: "HY2_DOWN", field: func(a *app) *string { return &a.hy2Down }, kind: kindStr, validator: validBWVal},
 	{flag: "--port-map", lastArg: "PORT_MAP", env: "PORT_MAP", field: func(a *app) *string { return &a.portMap }, kind: kindStr, validator: validPlainVal},
 	{flag: "--cdn", lastArg: "CDN", env: "CDN", field: func(a *app) *string { return &a.cdn }, kind: kindStr, validator: validPlainVal},
-	{flag: "--cdn-port", lastArg: "CDN_PORT", env: "CDN_PORT", field: func(a *app) *string { return &a.cdnPort }, kind: kindStr, def: "443", validator: validPlainVal},
+	{flag: "--cdn-port", lastArg: "CDN_PORT", env: "CDN_PORT", field: func(a *app) *string { return &a.cdnPort }, kind: kindStr, def: "443", validator: vPort},
 	{flag: "--subscribe", lastArg: "SUBSCRIBE", env: "SUBSCRIBE", triField: func(a *app) *triState { return &a.subscribe }, kind: kindStr, def: "true", validator: validBoolVal, always: "true"},
 	{flag: "--subscribe-argo", lastArg: "SUBSCRIBE_ARGO", env: "SUBSCRIBE_ARGO", triField: func(a *app) *triState { return &a.subscribeArgo }, kind: kindBool, def: "true", validator: validBoolVal, always: "true"},
 	{flag: "--dynamic-sub", lastArg: "DYNAMIC_SUB", env: "DYNAMIC_SUB", triField: func(a *app) *triState { return &a.dynamicSub }, kind: kindBool, def: "false", validator: validBoolVal, always: "false"},
