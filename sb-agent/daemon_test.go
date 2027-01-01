@@ -189,31 +189,27 @@ func TestRunRestartCmd(t *testing.T) {
 }
 
 func TestCertSyncFailureKeepsPending(t *testing.T) {
-	oldCfg, oldPending := cfg, certPending
-	defer func() { cfg, certPending = oldCfg, oldPending }()
-	cfg.configDir = t.TempDir()
-	os.MkdirAll(filepath.Join(cfg.configDir, "sub"), 0o755)
-	os.WriteFile(filepath.Join(cfg.configDir, "sub/subscription.txt"), []byte("OLDPEM\n"), 0o600)
-	os.MkdirAll(filepath.Join(cfg.configDir, "sub/subscription.b64"), 0o755) // 写 b64 必失败
-	certPending = &struct {
-		oldPEM, newPEM []byte
-		synced         bool
-	}{oldPEM: []byte("OLDPEM"), newPEM: []byte("NEWPEM")}
+	d := newDaemon()
+	d.configDir = t.TempDir()
+	os.MkdirAll(filepath.Join(d.configDir, "sub"), 0o755)
+	os.WriteFile(filepath.Join(d.configDir, "sub/subscription.txt"), []byte("OLDPEM\n"), 0o600)
+	os.MkdirAll(filepath.Join(d.configDir, "sub/subscription.b64"), 0o755) // 写 b64 必失败
+	d.certPending = &certPendingState{oldPEM: []byte("OLDPEM"), newPEM: []byte("NEWPEM")}
 
 	// pending 路径：renewCert200Checked 持锁先同步 pending，
 	// 同步失败即返回错误、不走到重启，pending 保留待重试。
-	if _, err := renewCert200Checked(); err == nil {
+	if _, err := d.renewCert200Checked(); err == nil {
 		t.Fatal("cert sync should report failure")
 	}
-	if certPending == nil || certPending.synced {
+	if d.certPending == nil || d.certPending.synced {
 		t.Error("pending should be retained unsynced for retry")
 	}
 }
 
 func TestLogRotateIncludesArgoWS(t *testing.T) {
 	found := false
-	for _, name := range logRotateFiles {
-		if name == "log/argo-ws.log" {
+	for _, logFile := range logRotateFiles {
+		if logFile(paths{configDir: "/x"}) == "/x/log/argo-ws.log" {
 			found = true
 		}
 	}
@@ -242,12 +238,11 @@ func TestRenewCert200Checked(t *testing.T) {
 	oldPEM, _ := os.ReadFile(filepath.Join(dir, "cert/cert_200.pem"))
 	os.WriteFile(filepath.Join(dir, "sub/subscription.txt"),
 		[]byte("naive+https://u:p@1.2.3.4:2083?tls_certificate="+jqURI(string(oldPEM))+"#n\n"), 0o600)
-	oldCfg, oldPending := cfg, certPending
-	cfg.configDir = dir
-	defer func() { cfg, certPending = oldCfg, oldPending }()
+	d := newDaemon()
+	d.configDir = dir
 	// 重启 sing-box 在测试环境多半失败并保留 pending，renewed
 	// 仍应为 true（错误不吞、由调度器重试）；此处只断言重签触发。
-	if renewed, _ := renewCert200Checked(); !renewed {
+	if renewed, _ := d.renewCert200Checked(); !renewed {
 		t.Fatal("renew should trigger for 1-day cert")
 	}
 	c := parseCertFile(filepath.Join(dir, "cert/cert_200.pem"))
@@ -258,7 +253,7 @@ func TestRenewCert200Checked(t *testing.T) {
 	if strings.Contains(string(txt), jqURI(string(oldPEM))) {
 		t.Error("subscription still contains old cert")
 	}
-	if renewed, _ := renewCert200Checked(); renewed {
+	if renewed, _ := d.renewCert200Checked(); renewed {
 		t.Error("fresh cert should not renew again")
 	}
 }
@@ -270,7 +265,7 @@ func TestRefreshTempDomainPreferred(t *testing.T) {
 	link := "vless://uuid@openai.com:443?security=tls&sni=old-temp.trycloudflare.com&type=ws&host=old-temp.trycloudflare.com#n-ws\n"
 	os.WriteFile(filepath.Join(dir, "sub/subscription.txt"), []byte(link), 0o600)
 	os.WriteFile(filepath.Join(dir, ".argo-domain"), []byte("old-temp.trycloudflare.com"), 0o644)
-	refreshTempDomainFiles(dir, "new-temp.trycloudflare.com")
+	refreshTempDomainFiles(paths{configDir: dir}, "new-temp.trycloudflare.com")
 	data, _ := os.ReadFile(filepath.Join(dir, "sub/subscription.txt"))
 	if !strings.Contains(string(data), "@openai.com:443") ||
 		!strings.Contains(string(data), "sni=new-temp.trycloudflare.com") ||
@@ -336,7 +331,7 @@ func TestRefreshTempDomainFailureRetry(t *testing.T) {
 	// b64 是目录：写 b64 必失败
 	os.MkdirAll(filepath.Join(dir, "sub/subscription.b64"), 0o755)
 
-	if err := refreshTempDomainFiles(dir, "new-one.trycloudflare.com"); err == nil {
+	if err := refreshTempDomainFiles(paths{configDir: dir}, "new-one.trycloudflare.com"); err == nil {
 		t.Fatal("refresh should report b64 write failure")
 	}
 	if got := readStateFileFrom(dir, ".argo-domain"); got != "old-one.trycloudflare.com" {
@@ -344,13 +339,13 @@ func TestRefreshTempDomainFailureRetry(t *testing.T) {
 	}
 	// 修好后重试成功
 	os.Remove(filepath.Join(dir, "sub/subscription.b64"))
-	if err := refreshTempDomainFiles(dir, "new-one.trycloudflare.com"); err != nil {
+	if err := refreshTempDomainFiles(paths{configDir: dir}, "new-one.trycloudflare.com"); err != nil {
 		t.Fatalf("retry refresh: %v", err)
 	}
 	if got := readStateFileFrom(dir, ".argo-domain"); got != "new-one.trycloudflare.com" {
 		t.Errorf(".argo-domain after retry = %q", got)
 	}
-	if err := refreshTempDomainFiles(dir, "a.b.trycloudflare.com"); err == nil {
+	if err := refreshTempDomainFiles(paths{configDir: dir}, "a.b.trycloudflare.com"); err == nil {
 		t.Error("invalid domain should be rejected")
 	}
 }
@@ -367,7 +362,7 @@ func TestRefreshTempDomainSweepsStale(t *testing.T) {
 	// 不能只换占位符后报成功（watcher 不会再重试）
 	os.WriteFile(filepath.Join(dir, "sub/subscription.txt"),
 		[]byte("vless://u@old-one.trycloudflare.com:443#ws\nhttps://old-one.trycloudflare.com/tok/sub\n"), 0o600)
-	if err := refreshTempDomainFiles(dir, "new-one.trycloudflare.com"); err != nil {
+	if err := refreshTempDomainFiles(paths{configDir: dir}, "new-one.trycloudflare.com"); err != nil {
 		t.Fatal(err)
 	}
 	txt, _ := os.ReadFile(filepath.Join(dir, "sub/subscription.txt"))
@@ -387,13 +382,12 @@ func TestRefreshTempDomainSweepsStale(t *testing.T) {
 
 // 按 Host 动态订阅：域名/IPv6/IPv4 替换直连地址，trycloudflare 保持原样，ws 不变
 func TestDynamicHostRender(t *testing.T) {
-	old := cfg
-	defer func() { cfg = old }()
-	cfg.serverIP = "140.150.227.151"
-	cfg.dynamicSub = true
-	cfg.subscribe = true
+	d := newDaemon()
+	d.serverIP = "140.150.227.151"
+	d.dynamicSub = true
+	d.subscribe = true
 	dir := t.TempDir()
-	cfg.configDir = dir
+	d.configDir = dir
 	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -424,7 +418,7 @@ func TestDynamicHostRender(t *testing.T) {
 			req.Header.Set("User-Agent", ua)
 		}
 		rec := httptest.NewRecorder()
-		if !serveSubscribe(rec, req) {
+		if !d.serveSubscribe(rec, req) {
 			t.Fatalf("host=%s path=%s 未命中订阅", host, path)
 		}
 		return rec.Body.String()
@@ -484,45 +478,39 @@ func TestDynamicHostRender(t *testing.T) {
 		}
 	}
 	// 默认关：dynamicSub=false 时域名 Host 也不渲染
-	cfg.dynamicSub = false
+	d.dynamicSub = false
 	if txt = get("example.com", "/tok123/sub?format=txt", ""); txt != links {
 		t.Fatalf("动态订阅关时应保持原样:\n%s", txt)
 	}
 }
 
 func TestWSPathCacheClearedWithoutInbound(t *testing.T) {
-	oldCfg := cfg
-	defer func() { cfg = oldCfg }()
-	cfg.configDir = t.TempDir()
-	os.MkdirAll(filepath.Join(cfg.configDir, "conf"), 0o755)
-	confPath := filepath.Join(cfg.configDir, "conf/config.json")
-
-	wsPathMu.Lock()
-	wsPathCached, wsPathAt = "", time.Time{}
-	wsPathMu.Unlock()
+	d := newDaemon()
+	d.configDir = t.TempDir()
+	os.MkdirAll(filepath.Join(d.configDir, "conf"), 0o755)
+	confPath := filepath.Join(d.configDir, "conf/config.json")
 
 	os.WriteFile(confPath, []byte(`{"inbounds":[{"listen_port":18081,"transport":{"type":"ws","path":"/abc"}}]}`), 0o600)
-	if got := currentWSPath(); got != "/abc" {
+	if got := d.currentWSPath(); got != "/abc" {
 		t.Fatalf("ws path = %q", got)
 	}
 	// 协议被删后配置无 ws 入站：缓存清除
 	os.WriteFile(confPath, []byte(`{"inbounds":[{"listen_port":443}]}`), 0o600)
-	wsPathMu.Lock()
-	wsPathAt = time.Time{}
-	wsPathMu.Unlock()
-	if got := currentWSPath(); got != "" {
+	d.wsPathMu.Lock()
+	d.wsPathAt = time.Time{}
+	d.wsPathMu.Unlock()
+	if got := d.currentWSPath(); got != "" {
 		t.Errorf("ws path after removal = %q, want empty", got)
 	}
 }
 
 func TestDynamicHostExcludesFixedDomain(t *testing.T) {
-	oldCfg := cfg
-	defer func() { cfg = oldCfg }()
-	cfg.configDir = t.TempDir()
-	cfg.dynamicSub = true
-	cfg.serverIP = "203.0.113.1"
-	os.MkdirAll(filepath.Join(cfg.configDir, "conf"), 0o755)
-	os.WriteFile(filepath.Join(cfg.configDir, "conf/last-args.conf"),
+	d := newDaemon()
+	d.configDir = t.TempDir()
+	d.dynamicSub = true
+	d.serverIP = "203.0.113.1"
+	os.MkdirAll(filepath.Join(d.configDir, "conf"), 0o755)
+	os.WriteFile(filepath.Join(d.configDir, "conf/last-args.conf"),
 		[]byte("ARGO=true\nARGO_DOMAIN=sub.example.com\n"), 0o600)
 
 	for host, want := range map[string]string{
@@ -534,7 +522,7 @@ func TestDynamicHostExcludesFixedDomain(t *testing.T) {
 	} {
 		req := httptest.NewRequest(http.MethodGet, "http://placeholder/tok/sub", nil)
 		req.Host = host
-		if got := dynamicHost(req); got != want {
+		if got := d.dynamicHost(req); got != want {
 			t.Errorf("dynamicHost(%q) = %q, want %q", host, got, want)
 		}
 	}
@@ -545,12 +533,11 @@ func TestDispatchRateLimit(t *testing.T) {
 	if !lim.allow() || !lim.allow() || lim.allow() {
 		t.Error("token bucket burst=2 should allow exactly 2")
 	}
-	oldLim, oldCfg := dispatchLimiter, cfg
-	defer func() { dispatchLimiter, cfg = oldLim, oldCfg }()
-	dispatchLimiter = newRateLimiter(0, 0)
-	cfg.wsProxy = false
+	d := newDaemon()
+	d.limiter = newRateLimiter(0, 0)
+	d.wsProxy = false
 	rec := httptest.NewRecorder()
-	dispatchHandler(rec, httptest.NewRequest(http.MethodGet, "http://placeholder/x", nil))
+	d.dispatchHandler(rec, httptest.NewRequest(http.MethodGet, "http://placeholder/x", nil))
 	if rec.Code != http.StatusTooManyRequests {
 		t.Errorf("dispatch over limit code = %d, want 429", rec.Code)
 	}
@@ -567,41 +554,32 @@ func (d *deadlineRecorder) SetWriteDeadline(t time.Time) error {
 }
 
 func TestDispatchWriteDeadlineAndWSCap(t *testing.T) {
-	oldCfg, oldLim, oldTimeout := cfg, dispatchLimiter, dispatchWriteTimeout
-	oldPath, oldAt := wsPathCached, wsPathAt
-	defer func() {
-		cfg, dispatchLimiter, dispatchWriteTimeout = oldCfg, oldLim, oldTimeout
-		wsPathCached, wsPathAt = oldPath, oldAt
-	}()
-	dispatchLimiter = newRateLimiter(60, 30)
+	oldTimeout := dispatchWriteTimeout
+	defer func() { dispatchWriteTimeout = oldTimeout }()
+	d := newDaemon()
 	dispatchWriteTimeout = 5 * time.Second
 
 	// 非 ws 路径设写 deadline（慢读不长期占 dispatchSem）
-	cfg.wsProxy = false
-	cfg.subscribe = false
+	d.wsProxy = false
+	d.subscribe = false
 	rec := &deadlineRecorder{ResponseWriter: httptest.NewRecorder()}
 	before := time.Now()
-	dispatchHandler(rec, httptest.NewRequest(http.MethodGet, "http://placeholder/x", nil))
+	d.dispatchHandler(rec, httptest.NewRequest(http.MethodGet, "http://placeholder/x", nil))
 	if rec.deadline.Before(before.Add(4*time.Second)) ||
 		rec.deadline.After(time.Now().Add(6*time.Second)) {
 		t.Errorf("write deadline = %v, want ~now+5s", rec.deadline)
 	}
 
 	// ws 并发上限：槽占满时新 ws 连接 503，不进代理
-	cfg.wsProxy = true
-	wsPathMu.Lock()
-	wsPathCached, wsPathAt = "/abc123-vless", time.Now()
-	wsPathMu.Unlock()
-	for len(wsSem) < cap(wsSem) {
-		wsSem <- struct{}{}
+	d.wsProxy = true
+	d.wsPathMu.Lock()
+	d.wsPathCached, d.wsPathAt = "/abc123-vless", time.Now()
+	d.wsPathMu.Unlock()
+	for len(d.wsSem) < cap(d.wsSem) {
+		d.wsSem <- struct{}{}
 	}
-	defer func() {
-		for len(wsSem) > 0 {
-			<-wsSem
-		}
-	}()
 	rec2 := httptest.NewRecorder()
-	dispatchHandler(rec2, httptest.NewRequest(http.MethodGet, "http://placeholder/abc123-vless", nil))
+	d.dispatchHandler(rec2, httptest.NewRequest(http.MethodGet, "http://placeholder/abc123-vless", nil))
 	if rec2.Code != http.StatusServiceUnavailable {
 		t.Errorf("ws over cap code = %d, want 503", rec2.Code)
 	}
@@ -699,28 +677,27 @@ func TestVerifyStatsPortOwnerImpostor(t *testing.T) {
 }
 
 func TestStatsStateCorruptBackupAndNulls(t *testing.T) {
-	oldCfg := cfg
-	defer func() { cfg = oldCfg }()
-	cfg.configDir = t.TempDir()
+	d := newDaemon()
+	d.configDir = t.TempDir()
 
 	// 损坏：备份原文件、不静默清零
-	os.WriteFile(statsStatePath(), []byte("{not json"), 0o600)
-	st, dirty := loadStatsStateEx()
+	os.WriteFile(d.statsStateFile(), []byte("{not json"), 0o600)
+	st, dirty := d.loadStatsStateEx()
 	if st == nil || !dirty {
 		t.Fatalf("corrupt load: st=%v dirty=%v", st, dirty)
 	}
-	backup, err := os.ReadFile(statsStatePath() + ".corrupt")
+	backup, err := os.ReadFile(d.statsStateFile() + ".corrupt")
 	if err != nil || string(backup) != "{not json" {
 		t.Errorf("corrupt backup = %q err=%v", backup, err)
 	}
-	if _, err := os.Stat(statsStatePath()); !os.IsNotExist(err) {
+	if _, err := os.Stat(d.statsStateFile()); !os.IsNotExist(err) {
 		t.Errorf("corrupt original should be moved away, stat err=%v", err)
 	}
 
 	// null 值防御：采样不 panic，负数钳制
-	os.WriteFile(statsStatePath(),
+	os.WriteFile(d.statsStateFile(),
 		[]byte(`{"since":"2027-01-01 00:00:00","last_up":-5,"proto":{"hysteria2":null},"conns":{"c1":null}}`), 0o600)
-	st, dirty = loadStatsStateEx()
+	st, dirty = d.loadStatsStateEx()
 	if !dirty || st.Proto["hysteria2"] == nil || st.Conns["c1"] == nil || st.LastUp != 0 {
 		t.Fatalf("null sanitize: %+v dirty=%v", st, dirty)
 	}
@@ -743,35 +720,34 @@ func TestStatsStateCorruptBackupAndNulls(t *testing.T) {
 
 func TestStatsSampleNoChangeSkipSave(t *testing.T) {
 	stubOwnerCheck(t)
-	oldCfg := cfg
-	defer func() { cfg = oldCfg }()
-	cfg.configDir = t.TempDir()
-	os.WriteFile(filepath.Join(cfg.configDir, ".stats-secret"), []byte("s3cret\n"), 0o600)
+	d := newDaemon()
+	d.configDir = t.TempDir()
+	os.WriteFile(filepath.Join(d.configDir, ".stats-secret"), []byte("s3cret\n"), 0o600)
 
 	totals := `{"uploadTotal":100,"downloadTotal":200,"connections":[]}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, totals)
 	}))
 	defer srv.Close()
-	cfg.statsPort = serverPort(t, srv)
+	d.statsPort = serverPort(t, srv)
 
-	if err := statsSampleOnce(); err != nil {
+	if err := d.statsSampleOnce(); err != nil {
 		t.Fatal(err)
 	}
 	past := time.Now().Add(-time.Hour)
-	os.Chtimes(statsStatePath(), past, past)
-	if err := statsSampleOnce(); err != nil {
+	os.Chtimes(d.statsStateFile(), past, past)
+	if err := d.statsSampleOnce(); err != nil {
 		t.Fatal(err)
 	}
-	info, _ := os.Stat(statsStatePath())
+	info, _ := os.Stat(d.statsStateFile())
 	if !info.ModTime().Equal(past) {
 		t.Errorf("no-change sample rewrote state file: mtime %v, want %v", info.ModTime(), past)
 	}
 	totals = `{"uploadTotal":101,"downloadTotal":200,"connections":[]}`
-	if err := statsSampleOnce(); err != nil {
+	if err := d.statsSampleOnce(); err != nil {
 		t.Fatal(err)
 	}
-	info, _ = os.Stat(statsStatePath())
+	info, _ = os.Stat(d.statsStateFile())
 	if info.ModTime().Equal(past) {
 		t.Error("changed sample should rewrite state file")
 	}
