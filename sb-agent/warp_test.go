@@ -81,13 +81,18 @@ func TestWarpInjectServerConfig(t *testing.T) {
 		`"http_clients"`, `"tag": "rule-set-direct"`, `"detour": "direct"`,
 		`"default_http_client": "rule-set-direct"`,
 		`"ntp"`, `"server": "time.apple.com"`, `"interval": "30m0s"`,
-		`"update_interval": "24h0m0s"`, `"reserved"`} {
+		`"url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/{tag}.srs"`,
+		`"reserved"`} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("config 缺 %s:\n%s", want, s)
 		}
 	}
 	if strings.Contains(s, "download_detour") {
 		t.Fatalf("download_detour 已弃用不应再生成:\n%s", s)
+	}
+	// tag 数组一条定义 8 个规则集，update_interval 省略（默认 1d）
+	if strings.Contains(s, "update_interval") || strings.Count(s, `"type": "remote"`) != 1 {
+		t.Fatalf("规则集应为 tag 数组单条定义且无 update_interval:\n%s", s)
 	}
 	// 关：不注入 warp/http_clients，ntp 常驻
 	g2 := &genOut{p: &genParams{}, dir: dir}
