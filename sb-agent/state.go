@@ -93,6 +93,21 @@ func (a *app) enforceRealmIDNotUUID() {
 	}
 }
 
+// parseLastArgsLine ^([A-Z_0-9]+)=(.*)$（入参已按行拆，.* 不含换行）
+func parseLastArgsLine(line string) (string, string, bool) {
+	key, val, ok := strings.Cut(line, "=")
+	if !ok || key == "" {
+		return "", "", false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if !isDigitB(c) && c != '_' && !(c >= 'A' && c <= 'Z') {
+			return "", "", false
+		}
+	}
+	return key, val, true
+}
+
 func (a *app) loadLastArgsFile(path string) {
 	a.resetLastArgState() // 先清菜单残留，文件缺项不复活旧值
 	data, err := os.ReadFile(path)
@@ -103,26 +118,26 @@ func (a *app) loadLastArgsFile(path string) {
 	vals := map[string]string{}
 	hasArgo := false
 	for _, line := range strings.Split(string(data), "\n") {
-		m := lastArgsLineRe.FindStringSubmatch(line)
-		if m == nil {
+		key, rawVal, ok := parseLastArgsLine(line)
+		if !ok {
 			continue
 		}
-		if _, ok := fields[m[1]]; !ok {
+		if _, ok := fields[key]; !ok {
 			continue
 		}
-		if m[1] == "ARGO" {
+		if key == "ARGO" {
 			hasArgo = true // 见键即记：值非法也不走 auth 推断误开隧道
 		}
-		v := parseShellValue(m[2])
+		v := parseShellValue(rawVal)
 		if hasControl(v) {
-			a.warnf("last-args %s 含控制字符，已忽略该项", m[1])
+			a.warnf("last-args %s 含控制字符，已忽略该项", key)
 			continue
 		}
-		if !validLastArgValue(m[1], v) {
-			a.warnf("last-args %s 值非法，已忽略该项", m[1])
+		if !validLastArgValue(key, v) {
+			a.warnf("last-args %s 值非法，已忽略该项", key)
 			continue
 		}
-		vals[m[1]] = v
+		vals[key] = v
 	}
 	for k, v := range vals {
 		if d, ok := fields[k]; ok {
@@ -673,7 +688,7 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-func (a *app) saveLastArgs() {
+func (a *app) saveLastArgs() bool {
 	os.MkdirAll(a.confDir(), 0o755)
 	var b strings.Builder
 	b.WriteString("# sing-box 最小状态（自动生成；端口/凭证等从 conf/config.json 反推，PROTOCOLS 存生成意图，此文件只存不可反推项，含 Argo 凭据勿外传）\n")
@@ -697,6 +712,7 @@ func (a *app) saveLastArgs() {
 	}
 	// 所有值一律 shellQuote（load 的 parseShellValue 兼容带引号/裸值旧格式）；
 	// always=空也写（带默认值）。含控制字符的值拒绝落盘（防换行注入伪造行）。
+	ok := true
 	rows := a.lastArgRows(sip, intent)
 	for _, r := range rows {
 		if r.val == "" && !r.always {
@@ -704,6 +720,7 @@ func (a *app) saveLastArgs() {
 		}
 		if hasControl(r.val) {
 			a.warnf("last-args %s 含控制字符，拒绝保存该项", r.key)
+			ok = false
 			continue
 		}
 		fmt.Fprintf(&b, "%s=%s\n", r.key, shellQuote(r.val))
@@ -711,11 +728,13 @@ func (a *app) saveLastArgs() {
 	dst := a.lastArgsFile()
 	if err := writeFileAtomicSys(dst, []byte(b.String()), 0o600); err != nil {
 		a.warnf("保存 last-args 失败: %v", err)
+		ok = false
 	}
 	if intent != "" {
 		a.protocolIntent = intent
 		a.portMapAligned, a.loadedPortMap = intent, a.portMap
 	}
+	return ok
 }
 func strOr(s, def string) string {
 	if s == "" {
@@ -774,7 +793,6 @@ func (a *app) loadLastArgs() {
 	f := a.lastArgsFile()
 	if _, err := os.Stat(f); err == nil {
 		a.loadLastArgsFile(f)
-		a.infof("已沿用上次参数 %s（--fresh 可忽略）", f)
 	} else {
 		a.resetLastArgState() // 无参数记忆也清菜单残留，恒 derive 以 config 为准
 	}
@@ -858,11 +876,13 @@ func (a *app) trimTokenFields() {
 //     Token 模式 ws 临时域名同理保留。
 //
 // a.argo 未表态（triUnset）时不动文件。
-func (a *app) clearStaleArgoFiles() {
+func (a *app) clearStaleArgoFiles() bool {
+	ok := true
 	remove := func(names ...string) {
 		for _, name := range names {
 			if err := os.Remove(name); err != nil && !os.IsNotExist(err) {
 				a.warnf("清理旧 Argo 凭据文件失败 %s：%v（旧凭据可能残留）", name, err)
+				ok = false
 			}
 		}
 	}
@@ -876,6 +896,7 @@ func (a *app) clearStaleArgoFiles() {
 	default: // Token 固定或临时隧道
 		remove(a.tunnelJSONFile(), a.tunnelYMLFile())
 	}
+	return ok
 }
 
 // resetAppAfterUninstall 菜单内卸载后重置内存状态（B2）：旧协议/token/
@@ -897,7 +918,7 @@ func (a *app) resetAppAfterUninstall() {
 func (a *app) confirmStatsReset() bool {
 	ans, ok := a.readLine("确认重置流量统计？累计与按协议统计清零，历史用量不可恢复 [y/N] ")
 	if !ok || (ans != "y" && ans != "Y") {
-		a.infof("已取消，统计未重置")
+		a.infof("已取消")
 		return false
 	}
 	return true
@@ -929,7 +950,9 @@ func (a *app) askCDNChoice() bool {
 	if !ok {
 		return false
 	}
-	a.cdn = cdnIn
+	if !(a.cdn == "" && (cdnIn == "1" || cdnIn == cdnDomains[0])) {
+		a.cdn = cdnIn // 空=默认优选（首候选），回车保持原表示
+	}
 	return true
 }
 func (a *app) askRealmCreds() bool {
