@@ -225,9 +225,6 @@ func (a *app) doInstall() int {
 			needGen = true
 		}
 	}
-	// 下载/安装都成功、马上要生成或沿用配置时才清旧 Argo 残留，
-	// 中途失败不误删正在跑的固定隧道凭据文件
-	ok = a.clearStaleArgoFiles() && ok
 	if needGen {
 		ok = a.generateConfig() && ok
 	} else {
@@ -235,6 +232,7 @@ func (a *app) doInstall() int {
 		if err := runCmd(a.binPath, "check", "-c", a.configFile()); err != nil {
 			exitNow(1)
 		}
+		ok = a.clearStaleArgoFiles() && ok
 		a.ensureSubscribeToken()
 		a.resolveAgentMode()
 		a.detectArgoType(strOr(a.protocols, defaultProtocols()))
@@ -271,44 +269,35 @@ func (a *app) doUpdate() int {
 	}
 	installed := a.installedVersion()
 	updated := false
+	bak := ""
+	keepBak := false
+	defer func() {
+		if bak != "" && !keepBak {
+			os.Remove(bak)
+		}
+	}()
+	restoreBak := func(msg string) {
+		if bak == "" {
+			return
+		}
+		if err := os.Rename(bak, a.binPath); err != nil {
+			keepBak = true
+			a.errf("恢复失败：%v；备份 %s，手动 mv 回 %s", err, bak, a.binPath)
+			return
+		}
+		syncDir(filepath.Dir(a.binPath))
+		bak = ""
+		a.warnf(msg, strOr(installed, "未知"))
+	}
 	if installed != "" && versionCompare(installed, latest) >= 0 {
 		a.logf("当前 sing-box v%s 无需更新（最新 v%s）", installed, latest)
 	} else {
-		var bak string
-		if data, err := os.ReadFile(a.binPath); err != nil {
-			if installed != "" {
-				a.warnf("更新前二进制备份失败（读 %s：%v），本次更新无回退保障", a.binPath, err)
-			}
-		} else if f, err := os.CreateTemp("", "sing-box-bak-*"); err != nil {
-			a.warnf("更新前二进制备份失败（建临时文件：%v），本次更新无回退保障", err)
-		} else {
-			// 备份写全才算数：写一半（磁盘满）当有效备份，
-			// 回退时会把截断二进制写回 binPath
-			if n, werr := f.Write(data); werr == nil && n == len(data) && f.Close() == nil {
-				bak = f.Name()
-			} else {
-				f.Close()
-				os.Remove(f.Name())
+		if _, err := os.Stat(a.binPath); err == nil {
+			bak = atomicTmpPath(a.binPath + ".bak")
+			if err := copyFileAtomicSys(a.binPath, bak, 0o755); err != nil {
+				bak = ""
 				a.warnf("更新前二进制备份失败，本次更新无回退保障")
 			}
-		}
-		restoreBak := func(msg string) {
-			if bak == "" {
-				return
-			}
-			data, err := os.ReadFile(bak)
-			if err == nil && len(data) > 0 {
-				if werr := writeFileAtomicSys(a.binPath, data, 0o755); werr != nil {
-					// 恢复失败保留备份并报路径，不宣称已恢复
-					a.errf("恢复更新前二进制失败：%v；备份保留在 %s，可手动 cp 回 %s", werr, bak, a.binPath)
-					return
-				}
-				a.warnf(msg, strOr(installed, "未知"))
-			} else {
-				a.errf("更新前备份不可读（%s），无法自动恢复", bak)
-				return
-			}
-			os.Remove(bak)
 		}
 		kind := "稳定版"
 		if strings.Contains(latest, "-") {
@@ -317,45 +306,56 @@ func (a *app) doUpdate() int {
 		a.infof("尝试更新 sing-box 到最新%s v%s（当前 %s，最新稳定版 v%s）", kind, latest, strOr(installed, "未安装"), stable)
 		if a.installSingbox(latest) {
 			updated = true
-			a.logf("sing-box 已更新到 v%s", a.installedVersion())
-		} else if latest != stable {
-			a.warnf("更新到 v%s 失败（下载/安装/验证任一步），自动回退最新稳定版 v%s", latest, stable)
-			if a.installSingbox(stable) {
-				updated = true
-				a.logf("已回退到 sing-box 稳定版 v%s", a.installedVersion())
-			} else {
-				restoreBak("回退稳定版也失败，已恢复更新前的二进制 v%s")
-				a.errf("sing-box 更新失败且回退失败")
-				a.fixf("检查网络后重跑 sb -v；仍失败可重跑 install 修复二进制")
-				return 1
-			}
+		} else if latest != stable && a.installSingbox(stable) {
+			updated = true
+			a.logf("已回退到 sing-box 稳定版 v%s", a.installedVersion())
 		} else {
 			restoreBak("已恢复更新前的二进制 v%s")
-			a.errf("sing-box 更新到 v%s 失败", latest)
+			a.errf("sing-box 更新失败")
 			a.fixf("检查网络后重跑 sb -v")
 			return 1
 		}
-		if bak != "" {
-			os.Remove(bak)
+		if updated {
+			a.logf("sing-box 已更新到 v%s", a.installedVersion())
+			// 新版先过现有配置 check，旧进程仍跑旧 inode，零停机发现不兼容
+			if _, err := os.Stat(a.configFile()); err == nil {
+				if out, okc := a.checkConfig(a.configFile()); !okc {
+					a.printCheckOut(out, true)
+					restoreBak("新版与现有配置不兼容，已恢复更新前的二进制 v%s")
+					return 1
+				}
+			}
 		}
 	}
-	if !updated {
-		if !a.installSbShortcut() {
-			return 1
-		}
-		return 0 // 无新版不重启服务，临时隧道域名不白变
-	}
-	ok := true
-	if lookPath("systemctl") && !a.isAlpine() && !cmdOK("systemctl", "daemon-reload") {
-		a.warnf("systemctl daemon-reload 失败，新定义可能未被 systemd 读到")
-		ok = false
-	}
-	a.startService()
+	// cloudflared 同步更新（digest 等值跳过不重启隧道）
+	cfChanged, cfOK := false, true
 	if _, err := os.Stat(a.lastArgsFile()); err == nil {
 		a.loadLastArgs()
 		a.ensureSubscribeToken()
 		a.resolveAgentMode()
 		a.detectArgoType(strOr(a.protocols, defaultProtocols()))
+		cfChanged, cfOK = a.updateCloudflared()
+	}
+	if !updated && !cfChanged {
+		if !a.installSbShortcut() || !cfOK {
+			return 1
+		}
+		return 0 // 无变化不重启，临时隧道域名不白变
+	}
+	ok := cfOK
+	if lookPath("systemctl") && !a.isAlpine() && !cmdOK("systemctl", "daemon-reload") {
+		a.warnf("systemctl daemon-reload 失败，新定义可能未被 systemd 读到")
+		ok = false
+	}
+	if updated {
+		if started, code := a.tryStartSingBox(); !started {
+			a.printStartFailure(code)
+			restoreBak("新版启动失败，已恢复更新前的二进制 v%s")
+			a.tryStartSingBox()
+			return 1
+		}
+	}
+	if _, err := os.Stat(a.lastArgsFile()); err == nil {
 		ok = a.setupServices() && ok
 		if a.stats.or(false) {
 			if data, err := os.ReadFile(a.configFile()); err != nil || !strings.Contains(string(data), `"clash_api"`) {
@@ -366,6 +366,10 @@ func (a *app) doUpdate() int {
 	}
 	ok = a.installSbShortcut() && ok
 	if !ok {
+		keepBak = bak != "" // 部分失败保留备份供手动回退
+		if keepBak {
+			a.warnf("更新前二进制备份保留在 %s", bak)
+		}
 		return a.partialFail("更新")
 	}
 	return 0
