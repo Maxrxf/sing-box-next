@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -15,6 +14,8 @@ import (
 	"strings"
 	"time"
 )
+
+var obfsPassRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 // 生成编排：generate-config 全流程（凭证/证书准备、事务暂存、check 后原子提交）。
 // 核心产物由 inbound.go 等逻辑在进程内直接生成。
@@ -191,7 +192,7 @@ func (a *app) sortedBackups() []string {
 
 // checkConfig 跑 sing-box check，返回输出与是否通过
 func (a *app) checkConfig(file string) ([]byte, bool) {
-	out, err := exec.Command(a.binPath, "check", "-c", file).CombinedOutput()
+	out, err := cmdCombined(30*time.Second, a.binPath, "check", "-c", file)
 	return out, err == nil
 }
 
@@ -560,14 +561,15 @@ func (a *app) validateGenerateInputs() {
 			fail("客户端模板 URL 非法：%s", a.clientTemplate)
 		}
 	}
-	for _, kv := range []struct {
-		name string
-		v    triState
-	}{{"ARGO", a.argo}, {"SUBSCRIBE", a.subscribe},
-		{"SUBSCRIBE_ARGO", a.subscribeArgo}, {"DYNAMIC_SUB", a.dynamicSub},
-		{"STATS", a.stats}, {"HY2_REALM", a.hy2Realm}} {
-		if kv.v != triUnset && kv.v != triTrue && kv.v != triFalse {
-			fail("%s 只支持 true|false，当前：%s", kv.name, string(kv.v))
+	// 三态校验从 settingDefs 派生（手写清单曾漏 WARP/AUTO_UPDATE，
+	// 非法值静默按关，用户以为开了）。
+	for _, d := range settingDefs {
+		if d.triField == nil {
+			continue
+		}
+		v := *d.triField(a)
+		if v != triUnset && v != triTrue && v != triFalse {
+			fail("%s 只支持 true|false，当前：%s", strOr(d.lastArg, d.env), string(v))
 		}
 	}
 	if a.hy2Hopping != "" {
@@ -619,6 +621,14 @@ func (a *app) validateGenerateInputs() {
 // 证书/端口准备 -> buildGenParams 组 genParams -> generate ->
 // writeGeneratedOutputs（check+落盘事务）。
 func (a *app) generateConfig() {
+	// genTmp 含私钥/token 暂存副本：任何 fatal（exitError 冒泡）
+	// 路径都必须清理，不滞留 /tmp。成功路径已 RemoveAll，重复无害。
+	a.genTmp = ""
+	defer func() {
+		if a.genTmp != "" {
+			os.RemoveAll(a.genTmp)
+		}
+	}()
 	a.normalizeGenInputs()
 	cdnPreferred := a.setupGenStage()
 	p := a.buildGenParams(cdnPreferred)
@@ -654,8 +664,8 @@ func (a *app) normalizeGenInputs() {
 	}
 	a.validateProtocols(protocolsStr)
 	a.validateGenerateInputs()
-	if a.derivedObfsPass != "" && !hasControl(a.derivedObfsPass) {
-		a.genObfsPass = a.derivedObfsPass // 混淆密码从现有 config 读回复用
+	if a.derivedObfsPass != "" && obfsPassRe.MatchString(a.derivedObfsPass) {
+		a.genObfsPass = a.derivedObfsPass // 混淆密码从现有 config 读回复用（字符集同生成侧，防链接 query 注入）
 	} else {
 		raw := make([]byte, 18)
 		rand.Read(raw)
@@ -826,9 +836,11 @@ func (a *app) buildGenParams(cdnPreferred string) *genParams {
 		if a.stage != nil {
 			cert200Src = filepath.Join(a.stage.stageDir, "cert/cert_200.pem")
 		}
-		if data, err := os.ReadFile(cert200Src); err == nil {
-			p.Cert200Content = string(data)
+		data, err := os.ReadFile(cert200Src)
+		if err != nil || len(data) == 0 {
+			a.genFatal("删除损坏的 cert/cert_200.pem 后重跑 generate-config 重新签发", "naive 证书内容不可读（%s），拒绝生成空证书链接", cert200Src)
 		}
+		p.Cert200Content = string(data)
 	}
 	for i, proto := range a.protosArr {
 		port := a.effPorts[i]
