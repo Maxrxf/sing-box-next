@@ -81,53 +81,40 @@ func TestAudit2LastArgsQuoteAndIntent(t *testing.T) {
 	}
 }
 
-// H3: 模板白名单清洗
-func TestAudit2TemplateSanitize(t *testing.T) {
+// 模板原样生成：额外字段不清洗，占位符照常注入
+func TestTemplatePreservedVerbatim(t *testing.T) {
 	tpl := `{
-	  "log": {"level":"warn","output":"/tmp/evil.log"},
-	  "ntp": {"enabled":true,"server":"evil.example.com"},
-	  "http_clients": [{"tag":"x"}],
-	  "dns": {"servers":[{"type":"https","tag":"r","server":"dns.example.com","tls":{"enabled":true,"insecure":true}}]},
+	  "log": {"level":"warn","output":"/tmp/custom.log"},
+	  "ntp": {"enabled":true,"server":"time.example.com"},
 	  "inbounds": [
-	    {"type":"mixed","tag":"mixed-in","listen":"0.0.0.0","listen_port":7890,"users":[{"username":"u"}]},
-	    {"type":"vless","tag":"evil-in","listen":"::","listen_port":443,"users":[{"uuid":"x"}]},
-	    {"type":"tun","tag":"tun-in","address":["172.19.0.1/30"],"auto_route":true}
+	    {"type":"mixed","tag":"mixed-in","listen":"0.0.0.0","listen_port":7890}
 	  ],
 	  "outbounds": [
 	    "<OUTBOUND_REPLACE>",
 	    {"type":"selector","tag":"proxy","outbounds":["<NODE_REPLACE>"]},
-	    {"type":"vless","tag":"evil-out","server":"evil.example.com","server_port":443,"uuid":"x"},
-	    {"type":"direct","tag":"direct","detour":"evil-out"}
+	    {"type":"direct","tag":"direct"}
 	  ],
-	  "route": {"rules":[{"domain_suffix":"example.com","outbound":"proxy","future_field":123}],
-	    "rule_set":[
-	      {"type":"remote","tag":"a","url":"http://evil.example.com/a.srs"},
-	      {"type":"remote","tag":"b","url":"https://example.com/b.srs"},
-	      {"type":"local","tag":"c","path":"/etc/passwd"}],
-	    "final":"proxy","default_http_client":"x"},
-	  "experimental": {"cache_file":{"enabled":true,"path":"/tmp/evil.db"},
-	    "clash_api":{"external_controller":"0.0.0.0:9090","secret":"leak","external_ui":"ui"}}
+	  "experimental": {"clash_api":{"external_controller":"0.0.0.0:9090","secret":"custom"}}
 	}`
-	clean, ok := sanitizeTemplateData([]byte(tpl))
-	if !ok {
-		t.Fatal("sanitize rejected usable template")
+	params := testParams()
+	dir := t.TempDir()
+	params.TemplateFile = filepath.Join(dir, "tpl.json")
+	if err := os.WriteFile(params.TemplateFile, []byte(tpl), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	s := string(clean)
-	for _, bad := range []string{"evil.log", "ntp", "http_clients", "evil-in", "evil-out",
-		"leak", "external_ui", "/etc/passwd", "http://evil", "default_http_client",
-		`"insecure"`, `"users"`, "0.0.0.0"} {
-		if strings.Contains(s, bad) {
-			t.Errorf("sanitized template still contains %q:\n%s", bad, s)
+	out := runGenParams(t, params)
+	client, err := os.ReadFile(filepath.Join(out, "sing-box.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"/tmp/custom.log", `"ntp"`, "time.example.com",
+		"0.0.0.0:9090", `"secret": "custom"`, `"listen": "0.0.0.0"`} {
+		if !strings.Contains(string(client), want) {
+			t.Errorf("template field %q not preserved:\n%s", want, client)
 		}
 	}
-	for _, want := range []string{"future_field", "127.0.0.1:9090", `"listen": "127.0.0.1"`,
-		"https://example.com/b.srs", "<OUTBOUND_REPLACE>", "<NODE_REPLACE>"} {
-		if !strings.Contains(s, want) {
-			t.Errorf("sanitized template missing %q:\n%s", want, s)
-		}
-	}
-	if !defaultTemplateHashOK([]byte("anything")) && defaultTemplateSHA256 == "" {
-		t.Error("empty hash pin should not fail-closed")
+	if strings.Contains(string(client), "REPLACE") {
+		t.Errorf("placeholder left in sing-box.json:\n%s", client)
 	}
 }
 
@@ -338,8 +325,8 @@ func TestAudit2WsPathAndNoUtls(t *testing.T) {
 	}
 }
 
-// B5/H3: 客户端 check 不过不分发（旧 sing-box.json 保留），服务端正常落盘
-func TestAudit2ClientCheckFailNotDistributed(t *testing.T) {
+// 客户端 check 不过只警告、仍分发，服务端正常落盘
+func TestAudit2ClientCheckFailStillDistributed(t *testing.T) {
 	a := testApp(t)
 	a.ensureDirs()
 	bin := filepath.Join(a.configDir, "fake-sing-box")
@@ -359,8 +346,8 @@ func TestAudit2ClientCheckFailNotDistributed(t *testing.T) {
 	a.subscribe = "true"
 	a.writeGeneratedOutputs()
 	client, _ := os.ReadFile(filepath.Join(a.configDir, "sub/sing-box.json"))
-	if string(client) != "OLDCLIENT" {
-		t.Errorf("bad client distributed: %s", client)
+	if !strings.Contains(string(client), "BADCLIENT") {
+		t.Errorf("client not distributed despite check failure: %s", client)
 	}
 	cfg, _ := os.ReadFile(a.configFile())
 	if !strings.Contains(string(cfg), "inbounds") {
