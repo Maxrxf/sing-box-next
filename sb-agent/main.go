@@ -55,7 +55,7 @@ import (
 	"time"
 )
 
-const version = "sb-agent v2.0.2"
+const version = "sb-agent v2.0.3"
 
 type config struct {
 	configDir          string
@@ -72,6 +72,7 @@ type config struct {
 	argoRestartCmd     string
 	serverIP           string
 	dynamicSub         bool
+	autoUpdate         bool
 	tunnelHealthSec    int
 	tunnelHealCooldown int
 }
@@ -110,6 +111,7 @@ daemon:
 	flag.StringVar(&cfg.argoRestartCmd, "argo-restart-cmd", "", "temp tunnel restart command, comma-separated argv (empty=self-heal off)")
 	flag.StringVar(&cfg.serverIP, "server-ip", "", "current server IP in node links, for Host-based dynamic subscription rendering")
 	flag.BoolVar(&cfg.dynamicSub, "dynamic-sub", false, "render subscription by request Host (default off)")
+	flag.BoolVar(&cfg.autoUpdate, "auto-update", false, "check agent updates daily and auto-update (default off)")
 	flag.IntVar(&cfg.tunnelHealthSec, "tunnel-health-interval", 60, "temp tunnel domain DNS health check interval seconds")
 	flag.IntVar(&cfg.tunnelHealCooldown, "tunnel-heal-cooldown", 300, "minimum seconds between tunnel self-heal restarts")
 	flag.BoolVar(&once, "once", false, "sample stats once and exit")
@@ -216,6 +218,7 @@ func daemonScheduler() {
 			healthInterval, tunnelHealFailThreshold, cooldown, tunnelHealMaxAttempts)
 	}
 	nextFree := now.Add(60 * time.Second)
+	nextUpdate := now.Add(time.Hour) // 首查延迟 1h，之后每 24h
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -249,6 +252,10 @@ func daemonScheduler() {
 		if !now.Before(nextFree) {
 			debug.FreeOSMemory()
 			nextFree = now.Add(60 * time.Second)
+		}
+		if cfg.autoUpdate && !now.Before(nextUpdate) {
+			nextUpdate = now.Add(24 * time.Hour)
+			daemonAutoUpdate() // 有新版时替换二进制并重启本进程，不返回
 		}
 		<-ticker.C
 	}
