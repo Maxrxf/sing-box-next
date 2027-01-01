@@ -480,6 +480,11 @@ func (a *app) installSingbox(version string) bool {
 			rc = false
 		}
 	}
+	if rc && (a.pkg == "deb" || a.pkg == "rpm") && a.installedVersion() != version {
+		// dpkg 失败+apt 无事成功会拷到旧二进制：版本不对改 tar 重装
+		a.warnf("包安装后版本 %s 与目标 v%s 不符，改用 tar 包重装", strOr(a.installedVersion(), "未知"), version)
+		rc = a.installSingboxTar(version, tmp)
+	}
 	if rc && !cmdOK(a.binPath, "version") {
 		a.warnf("%s 无法执行，改用 tar 包重装（按架构/libc 选包）", a.binPath)
 		rc = a.installSingboxTar(version, tmp)
@@ -602,9 +607,12 @@ func parseVersionFile(body string) (string, string) {
 		return "", ""
 	}
 	script := strings.TrimPrefix(fields[0], "v")
+	if !regexp.MustCompile(`^[0-9]+\.[0-9]+$`).MatchString(script) {
+		return "", "" // 畸形版本不参与比较，防每日重复下载重启
+	}
 	agent := ""
 	for _, f := range fields[1:] {
-		if strings.HasPrefix(f, "v") && strings.Contains(f, ".") {
+		if strings.HasPrefix(f, "v") && versionNumRe.FindString(f) == strings.TrimPrefix(f, "v") {
 			agent = f
 		}
 	}
