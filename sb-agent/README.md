@@ -19,7 +19,7 @@ sing-box 安装脚本的 Go 本体（v7.28，sb-agent v2.0.24）：菜单/向导
   --once / --reset 供 sb -t 调用。
 
 构建（静态二进制，发布由 GitHub Actions 工作流 .github/workflows/release.yml
-在 tag v* 时自动完成；本地 release.sh 只做打 tag 前校验）：
+在 tag v* 时自动完成）：
   CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags nethttpomithttp2 -gcflags=-l -ldflags='-s -w' -o sb-agent-linux-amd64 .
   CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -tags nethttpomithttp2 -gcflags=-l -ldflags='-s -w' -o sb-agent-linux-arm64 .
 
