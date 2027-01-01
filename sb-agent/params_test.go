@@ -79,7 +79,7 @@ func TestRefactorProtoLetterDerivation(t *testing.T) {
 }
 
 func TestProtocolsAExpands(t *testing.T) {
-	a := &app{out: &strings.Builder{}, errOut: &strings.Builder{}, logFile: os.DevNull}
+	a := &app{runtimeState: runtimeState{out: &strings.Builder{}, errOut: &strings.Builder{}, logFile: os.DevNull}}
 	a.parseArgs([]string{"install", "--protocols", "a"})
 	if a.protocols != defaultProtocols() {
 		t.Errorf("protocols = %q, want all", a.protocols)
@@ -147,7 +147,8 @@ func TestAudit2PortMapRemapAndReservedPorts(t *testing.T) {
 		t.Fatalf("portMap remap: %s %s", a.protocols, a.portMap)
 	}
 	for _, rp := range []string{"18080", "18081", "18083", "19090"} {
-		for _, proto := range protoNames {
+		for _, def := range protoDefs {
+			proto := def.name
 			if portsListValid(rp, proto) {
 				t.Errorf("reserved port %s accepted for %s", rp, proto)
 			}
@@ -216,9 +217,8 @@ func TestRefactorKnownFlagsDerived(t *testing.T) {
 			t.Errorf("knownFlags 缺 %s", k)
 		}
 	}
-	a := &app{}
 	seen := map[string]string{}
-	for name, table := range map[string]map[string]*string{"strFlags": a.strFlags(), "boolFlags": a.boolFlags()} {
+	for name, table := range map[string]map[string]settingDef{"strFlags": strFlags(), "boolFlags": boolFlags()} {
 		for k := range table {
 			if prev, dup := seen[k]; dup {
 				t.Errorf("%s 同时登记在 %s 与 %s", k, prev, name)
@@ -255,7 +255,7 @@ func TestRefactorClearStaleArgoFilesTokenWithTunnelSecret(t *testing.T) {
 			_, err := os.Stat(filepath.Join(dir, n))
 			return err == nil
 		}
-		return &app{configDir: dir, argo: "true", argoAuth: auth}, exists
+		return &app{paths: paths{configDir: dir}, settings: settings{argo: "true", argoAuth: auth}}, exists
 	}
 	a, exists := setup(strings.Repeat("A", 60) + "TunnelSecret" + strings.Repeat("B", 60))
 	a.clearStaleArgoFiles()
@@ -544,7 +544,7 @@ func TestLoadDeriveClearsStaleState(t *testing.T) {
 // last-args 一致性：load 侧 lastArgFields 键集 == save 侧 lastArgRows 键集。
 func TestRefactorLastArgKeysConsistent(t *testing.T) {
 	a := &app{}
-	fields := a.lastArgFields()
+	fields := lastArgFields()
 	rows := a.lastArgRows("", "")
 	rowKeys := map[string]bool{}
 	for _, r := range rows {
@@ -560,6 +560,129 @@ func TestRefactorLastArgKeysConsistent(t *testing.T) {
 		if !rowKeys[k] {
 			t.Errorf("lastArgFields 有 %s，lastArgRows 没有（读了存不下）", k)
 		}
+	}
+}
+
+// settingDefs 单一事实源：派生的 flag 键集、last-args 落盘序/always
+// 默认、字段校验分类、环境/默认值须与重构前四处登记逐项一致。
+func TestRefactorSettingDefsKeySets(t *testing.T) {
+	a := &app{}
+	wantStr := []string{"--sni", "--hy2-hopping", "--port-map", "--hy2-obfs", "--hy2-up", "--hy2-down",
+		"--hy2-realm-url", "--hy2-realm-token", "--hy2-realm-id", "--hy2-realm-stun",
+		"--cdn", "--cdn-port", "--argo-domain", "--argo-auth", "--uuid", "--subscribe", "--agent-bin"}
+	wantBool := []string{"--stats", "--subscribe-argo", "--dynamic-sub", "--auto-update", "--warp"}
+	if got := strFlags(); len(got) != len(wantStr) {
+		t.Errorf("strFlags 共 %d 项，want %d：%v", len(got), len(wantStr), got)
+	} else {
+		for _, k := range wantStr {
+			if _, ok := got[k]; !ok {
+				t.Errorf("strFlags 缺 %s", k)
+			}
+		}
+	}
+	if got := boolFlags(); len(got) != len(wantBool) {
+		t.Errorf("boolFlags 共 %d 项，want %d：%v", len(got), len(wantBool), got)
+	} else {
+		for _, k := range wantBool {
+			if _, ok := got[k]; !ok {
+				t.Errorf("boolFlags 缺 %s", k)
+			}
+		}
+	}
+	// 落盘序与 always 默认（空值行）逐项
+	wantRows := []lastArgRow{
+		{"PROTOCOLS", "intent-x", false}, {"SERVER_IP", "203.0.113.7", false},
+		{"HY2_HOPPING", "", false}, {"HY2_UP", "", false}, {"HY2_DOWN", "", false},
+		{"PORT_MAP", "", false}, {"CDN", "", false}, {"CDN_PORT", "", false},
+		{"SUBSCRIBE", "true", true}, {"SUBSCRIBE_ARGO", "true", true},
+		{"DYNAMIC_SUB", "false", true}, {"AUTO_UPDATE", "false", true},
+		{"WARP", "false", true}, {"ARGO", "false", true},
+		{"ARGO_DOMAIN", "", false}, {"ARGO_AUTH", "", false}, {"NODE_NAME", "", false},
+		{"AGENT_URL", "", false}, {"CLIENT_TEMPLATE", "", false},
+	}
+	rows := a.lastArgRows("203.0.113.7", "intent-x")
+	if len(rows) != len(wantRows) {
+		t.Fatalf("lastArgRows 共 %d 行，want %d：%v", len(rows), len(wantRows), rows)
+	}
+	for i, w := range wantRows {
+		if rows[i] != w {
+			t.Errorf("lastArgRows[%d] = %+v，want %+v", i, rows[i], w)
+		}
+	}
+	// 校验分类：bool/bw/ip/url/free/plain 与未知键 plain、空值恒过
+	cases := []struct {
+		key, val string
+		want     bool
+	}{
+		{"SUBSCRIBE", "yes", false}, {"ARGO", "true", true}, {"WARP", "1", false},
+		{"HY2_UP", "0", true}, {"HY2_DOWN", "100001", false}, {"HY2_UP", "-1", false}, {"HY2_UP", "abc", false},
+		{"SERVER_IP", "203.0.113.7", true}, {"SERVER_IP", "example.com", false},
+		{"AGENT_URL", "https://example.com/x", true}, {"AGENT_URL", "http://example.com/x", false},
+		{"CLIENT_TEMPLATE", "/tmp/tpl.json", true}, {"CLIENT_TEMPLATE", "a b", false},
+		{"NODE_NAME", "my host", true}, {"ARGO_AUTH", `{"a": "b c"}`, true},
+		{"CDN", "a b", false}, {"PROTOCOLS", "a$b", false}, {"CDN_PORT", "8443", true},
+		{"UNKNOWN_KEY", "a b", false}, {"UNKNOWN_KEY", "abc", true}, {"WARP", "", true},
+	}
+	for _, c := range cases {
+		if got := validLastArgValue(c.key, c.val); got != c.want {
+			t.Errorf("validLastArgValue(%s, %q) = %v，want %v", c.key, c.val, got, c.want)
+		}
+	}
+	// 环境/默认值：env 覆盖、缺省、legacy agent URL 迁移
+	t.Setenv("SUBSCRIBE", "false")
+	t.Setenv("CDN_PORT", "8443")
+	t.Setenv("SB_AGENT_URL", legacyDefaultAgentURL)
+	b := newApp()
+	if b.subscribe != "false" || b.cdnPort != "8443" || b.agentURL != defaultAgentURL {
+		t.Errorf("env 覆盖异常：subscribe=%q cdnPort=%q agentURL=%q", b.subscribe, b.cdnPort, b.agentURL)
+	}
+	if b.argo != "true" || b.warp != "false" || b.stats != "true" || b.hy2Obfs != "gecko" ||
+		b.hy2RealmURL != "https://realm.hy2.io" || b.protocols != defaultProtocols() {
+		t.Errorf("默认值异常：argo=%q warp=%q stats=%q obfs=%q realmURL=%q protocols=%q",
+			b.argo, b.warp, b.stats, b.hy2Obfs, b.hy2RealmURL, b.protocols)
+	}
+}
+
+// 改参数菜单表驱动后打印须与重构前逐字一致（编号序/分组/对齐空格）。
+func TestRefactorChangeParamsMenuSnapshot(t *testing.T) {
+	a := &app{runtimeState: runtimeState{out: &strings.Builder{}, errOut: &strings.Builder{}, logFile: os.DevNull}}
+	a.argo, a.sni, a.nodeName = "true", "example.com", "host1"
+	a.subscribe, a.subscribeArgo, a.dynamicSub, a.autoUpdate = "true", "true", "false", "true"
+	a.stats, a.hy2Realm, a.hy2RealmURL, a.warp = "true", "true", "https://realm.hy2.io", "false"
+	a.printChangeParamsMenu(a.paramItems())
+	want := "=== 修改参数（当前生效值，改完重新生成，凭证不变）===\n" +
+		"【协议/端口】\n" +
+		" 1. 端口            当前: CF443系默认\n" +
+		" 2. SNI             当前: example.com\n" +
+		" 3. 节点名          当前: host1\n" +
+		" 6. Hy2 混淆        当前: gecko\n" +
+		" 7. 服务器 IP       当前: 自动探测（输入 - 恢复自动）\n" +
+		"【隧道/订阅】\n" +
+		" 4. CDN 优选        当前: 默认优选 openai.com（Argo ws 连接地址，SNI/Host=隧道域名）\n" +
+		" 5. Argo 隧道       当前: 临时隧道（默认）\n" +
+		" 8. 生成订阅文件    当前: true\n" +
+		" 10. 订阅 Argo 访问 当前: 开（随 Argo 隧道对外，可重置 token）\n" +
+		" 13. 动态订阅      当前: 关（按 Host 渲染直连节点地址，适合多 IP/域名）\n" +
+		" 14. agent 自动更新 当前: 开（守护每 24h 检查仓库新版并自动更新，sb update-agent 手动立即更新）\n" +
+		"【高级】\n" +
+		" 9. 客户端模板      当前: 默认（Maxrxf/client_template）\n" +
+		" 11. 流量统计      当前: 开（本地统计，sb -t 查看）\n" +
+		" 12. Hy2 Realm 打洞 当前: 开（https://realm.hy2.io）（无公网入口/NAT 机器用，与端口跳跃互斥）\n" +
+		" 15. WARP 出站      当前: 关（流媒体+AI 远程规则集分流走 WARP，其余直连；可重新注册）\n" +
+		" 0. 返回\n"
+	if got := a.out.(*strings.Builder).String(); got != want {
+		t.Errorf("菜单输出不一致：\ngot:  %q\nwant: %q", got, want)
+	}
+	// 编号 1-15 各恰一项
+	seen := map[int]bool{}
+	for _, it := range a.paramItems() {
+		if seen[it.num] || it.num < 1 || it.num > 15 {
+			t.Errorf("paramItems 编号异常：%d", it.num)
+		}
+		seen[it.num] = true
+	}
+	if len(seen) != 15 {
+		t.Errorf("paramItems 共 %d 项，want 15", len(seen))
 	}
 }
 
