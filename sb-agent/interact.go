@@ -77,7 +77,7 @@ func (a *app) clearStaleArgoFiles() {
 		// 未表态：不猜模式，不删
 	case a.argo != "true":
 		remove(".argo-domain", "tunnel.json", "tunnel.yml")
-	case strings.Contains(a.argoAuth, "TunnelSecret"):
+	case a.isArgoJSONAuth():
 		remove(".argo-domain")
 	default: // Token 固定或临时隧道
 		remove("tunnel.json", "tunnel.yml")
@@ -116,7 +116,7 @@ func onOff(v string) string {
 	return "关"
 }
 func (a *app) askSNI() bool {
-	def := strOr(a.sni, "gateway.icloud.com")
+	def := strOr(a.sni, defaultSNI)
 	if !a.askInput(fmt.Sprintf("SNI [%s]: ", def), def, vNonempty) {
 		return false
 	}
@@ -146,22 +146,51 @@ func (a *app) askRealmCreds() bool {
 	return true
 }
 
+// strFlags 简单字符串 flag 表（值原样赋值）。
+func (a *app) strFlags() map[string]*string {
+	return map[string]*string{
+		"--sni": &a.sni, "--hy2-hopping": &a.hy2Hopping,
+		"--port-map": &a.portMap, "--hy2-obfs": &a.hy2Obfs, "--hy2-up": &a.hy2Up, "--hy2-down": &a.hy2Down,
+		"--hy2-realm-url": &a.hy2RealmURL, "--hy2-realm-token": &a.hy2RealmToken,
+		"--hy2-realm-id": &a.hy2RealmID, "--hy2-realm-stun": &a.hy2RealmSTUN,
+		"--cdn": &a.cdn, "--cdn-port": &a.cdnPort, "--argo-domain": &a.argoDomain,
+		"--argo-auth": &a.argoAuth, "--uuid": &a.uuidOverride, "--subscribe": &a.subscribe,
+		"--agent-bin": &a.agentBinFlag,
+	}
+}
+
+// boolFlags bool flag 表（只收 true|false）。
+func (a *app) boolFlags() map[string]*string {
+	return map[string]*string{
+		"--stats": &a.stats, "--subscribe-argo": &a.subscribeArgo, "--dynamic-sub": &a.dynamicSub, "--auto-update": &a.autoUpdate, "--warp": &a.warp,
+	}
+}
+
+// specialFlags parseArgs 的 switch 单独处理的 flag（可选值/特殊赋值/无值开关）。
+var specialFlags = []string{
+	"--ports", "--protocol", "--protocols", "--fresh", "--server-ip", "--hy2-realm",
+	"--cdn-list", "--argo", "--argo=true", "--argo=false", "--no-argo", "--argo-temp",
+	"--agent-url", "--client-template", "--node-name", "--force-config", "--full",
+	"-h", "--help",
+}
+
 // knownFlags 参数解析认得的全部 flag：判断某个 flag 后面是不是缺值时，
 // 紧跟已知 flag 即视为缺值（--uuid --sni x 里的 --sni 不是 uuid 的值）。
-var knownFlags = map[string]bool{
-	"--sni": true, "--hy2-hopping": true, "--port-map": true, "--hy2-obfs": true,
-	"--hy2-up": true, "--hy2-down": true, "--hy2-realm-url": true,
-	"--hy2-realm-token": true, "--hy2-realm-id": true, "--hy2-realm-stun": true,
-	"--cdn": true, "--cdn-port": true, "--argo-domain": true, "--argo-auth": true,
-	"--uuid": true, "--subscribe": true, "--agent-bin": true,
-	"--stats": true, "--subscribe-argo": true, "--dynamic-sub": true,
-	"--auto-update": true, "--warp": true, "--ports": true, "--protocol": true, "--protocols": true,
-	"--fresh": true, "--server-ip": true, "--hy2-realm": true, "--cdn-list": true,
-	"--argo": true, "--argo=true": true, "--argo=false": true, "--no-argo": true,
-	"--argo-temp": true, "--agent-url": true, "--client-template": true,
-	"--node-name": true, "--force-config": true, "--full": true,
-	"-h": true, "--help": true,
-}
+// 由 strFlags/boolFlags/specialFlags 三表派生，不再单独维护清单。
+var knownFlags = func() map[string]bool {
+	m := map[string]bool{}
+	a := &app{}
+	for k := range a.strFlags() {
+		m[k] = true
+	}
+	for k := range a.boolFlags() {
+		m[k] = true
+	}
+	for _, k := range specialFlags {
+		m[k] = true
+	}
+	return m
+}()
 
 // flagValue 取 rest[i] 这个 flag 的值；缺值返回 ok=false。
 func flagValue(rest []string, i int) (string, bool) {
@@ -229,19 +258,8 @@ func (a *app) parseArgs(args []string) (string, string) {
 		}
 		return v
 	}
-	// 简单字符串 flag 表（值原样赋值）；bool flag 表（只收 true|false）
-	strFlags := map[string]*string{
-		"--sni": &a.sni, "--hy2-hopping": &a.hy2Hopping,
-		"--port-map": &a.portMap, "--hy2-obfs": &a.hy2Obfs, "--hy2-up": &a.hy2Up, "--hy2-down": &a.hy2Down,
-		"--hy2-realm-url": &a.hy2RealmURL, "--hy2-realm-token": &a.hy2RealmToken,
-		"--hy2-realm-id": &a.hy2RealmID, "--hy2-realm-stun": &a.hy2RealmSTUN,
-		"--cdn": &a.cdn, "--cdn-port": &a.cdnPort, "--argo-domain": &a.argoDomain,
-		"--argo-auth": &a.argoAuth, "--uuid": &a.uuidOverride, "--subscribe": &a.subscribe,
-		"--agent-bin": &a.agentBinFlag,
-	}
-	boolFlags := map[string]*string{
-		"--stats": &a.stats, "--subscribe-argo": &a.subscribeArgo, "--dynamic-sub": &a.dynamicSub, "--auto-update": &a.autoUpdate, "--warp": &a.warp,
-	}
+	strFlags := a.strFlags()
+	boolFlags := a.boolFlags()
 	for i := 0; i < len(rest); i++ {
 		arg := rest[i]
 		if p, ok := strFlags[arg]; ok {
@@ -429,7 +447,7 @@ func (a *app) showNodes() int {
 		if a.argo == "true" && a.cdn != "off" {
 			a.parseCDN()
 			wsDomain := ""
-			if a.argoAuth != "" && strings.Contains(a.argoAuth, `"TunnelSecret"`) {
+			if a.isArgoJSONAuth() {
 				wsDomain = a.argoDomain // Json 固定隧道 ws 域名
 			} else {
 				b, _ := os.ReadFile(filepath.Join(a.configDir, ".argo-domain"))
@@ -462,7 +480,7 @@ func (a *app) showNodes() int {
 	if a.protocols != "" {
 		a.printf("协议：%s\n", a.protocols)
 	}
-	a.printf("端口：%s | SNI：%s | 节点名：%s\n", a.portsLabel(), strOr(a.sni, "gateway.icloud.com"), strOr(a.nodeName, "自动（国旗+主机名）"))
+	a.printf("端口：%s | SNI：%s | 节点名：%s\n", a.portsLabel(), strOr(a.sni, defaultSNI), strOr(a.nodeName, "自动（国旗+主机名）"))
 	a.println("")
 	a.println("链接：")
 	if data, err := os.ReadFile(txtFile); err == nil {
@@ -571,55 +589,7 @@ func (a *app) changeParams() int {
 	if a.argo == "" {
 		a.argo = "true"
 	}
-	argoLabel := "关"
-	if a.argo == "true" && a.argoAuth != "" {
-		if strings.Contains(a.argoAuth, `"TunnelSecret"`) {
-			argoLabel = "固定隧道 Json " + a.argoDomain
-		} else {
-			argoLabel = "固定隧道 Token " + a.argoDomain + "（订阅固定、ws 临时）"
-		}
-	}
-	if a.argo == "true" && a.argoAuth == "" {
-		argoLabel = "临时隧道（默认）"
-	}
-	a.println("=== 修改参数（当前生效值，改完重新生成，凭证不变）===")
-	nodeLabel := a.nodeName
-	if nodeLabel == "" {
-		nodeLabel = "sing-box（旧默认，重新生成时自动生成国旗+主机名）"
-	}
-	a.parseCDN() // 序号归一化为域名显示
-	var cdnLabel string
-	switch {
-	case a.cdn == "off":
-		cdnLabel = "关（Argo ws 连接地址=隧道域名）"
-	case a.cdn == "":
-		cdnLabel = "默认优选 " + cdnDomains[0] + "（Argo ws 连接地址，SNI/Host=隧道域名）"
-	default:
-		cdnLabel = a.cdn + "（Argo ws 连接地址，SNI/Host=隧道域名）"
-	}
-	a.println("【协议/端口】")
-	a.printf(" 1. 端口            当前: %s\n", a.portsLabel())
-	a.printf(" 2. SNI             当前: %s\n", strOr(a.sni, "gateway.icloud.com"))
-	a.printf(" 3. 节点名          当前: %s\n", nodeLabel)
-	a.printf(" 6. Hy2 混淆        当前: %s\n", strOr(a.hy2Obfs, "gecko"))
-	a.printf(" 7. 服务器 IP       当前: %s（输入 - 恢复自动）\n", strOr(a.serverIP, "自动探测"))
-	a.println("【隧道/订阅】")
-	a.printf(" 4. CDN 优选        当前: %s\n", cdnLabel)
-	a.printf(" 5. Argo 隧道       当前: %s\n", argoLabel)
-	a.printf(" 8. 生成订阅文件    当前: %s\n", strOr(a.subscribe, "true"))
-	a.printf(" 10. 订阅 Argo 访问 当前: %s（随 Argo 隧道对外，可重置 token）\n", onOff(a.subscribeArgo))
-	a.printf(" 13. 动态订阅      当前: %s（按 Host 渲染直连节点地址，适合多 IP/域名）\n", onOff(a.dynamicSub))
-	a.printf(" 14. agent 自动更新 当前: %s（守护每 24h 检查仓库新版并自动更新，sb update-agent 手动立即更新）\n", onOff(a.autoUpdate))
-	a.println("【高级】")
-	a.printf(" 9. 客户端模板      当前: %s\n", strOr(a.clientTemplate, "默认（Maxrxf/client_template）"))
-	a.printf(" 11. 流量统计      当前: %s（本地统计，sb -t 查看）\n", onOff(a.stats))
-	if a.hy2Realm == "true" {
-		a.printf(" 12. Hy2 Realm 打洞 当前: 开（%s）（无公网入口/NAT 机器用，与端口跳跃互斥）\n", a.hy2RealmURL)
-	} else {
-		a.println(" 12. Hy2 Realm 打洞 当前: 关（无公网入口/NAT 机器用，与端口跳跃互斥）")
-	}
-	a.printf(" 15. WARP 出站      当前: %s（流媒体+AI 远程规则集分流走 WARP，其余直连；可重新注册）\n", onOff(a.warp))
-	a.println(" 0. 返回")
+	a.printChangeParamsMenu()
 	if !a.askInput("请选择要改的编号: ", "0", func(s string) bool {
 		n, err := strconv.Atoi(s)
 		return err == nil && n >= 0 && n <= 15
@@ -630,7 +600,7 @@ func (a *app) changeParams() int {
 	case "0":
 		return 0
 	case "1":
-		a.println(" 1. 恢复 " + cf443Label + "")
+		a.println(" 1. 恢复 " + cf443Label)
 		a.println(" 2. 手动指定端口列表（逗号分隔，与协议顺序对齐，空位=默认）")
 		if !a.askInput("选择 [1]: ", "1", v12) {
 			return 0
@@ -724,6 +694,37 @@ func (a *app) changeParams() int {
 			}
 			a.clientTemplate = inputVal
 		}
+	case "10":
+		a.println(" 1. 开启订阅 Argo 访问 2. 关闭 3. 重置订阅 token")
+		a.dangerf("关闭后订阅链接不可达（本地订阅文件保留）；重置 token 后旧订阅链接立即失效，所有客户端需换新链接")
+		if !a.askInput("选择 [1]: ", "1", v123) {
+			return 0
+		}
+		switch inputVal {
+		case "1":
+			a.subscribeArgo = "true"
+		case "2":
+			a.subscribeArgo = "false"
+		case "3":
+			a.subscribeArgo, a.subscribeToken = "true", ""
+		}
+	case "11":
+		a.println(" 1. 开启流量统计 2. 关闭 3. 重置统计基线")
+		a.dangerf("关闭后 clash_api 统计段移除、累计不再增长；重置只清累计不清配置，历史用量不可恢复")
+		if !a.askInput("选择 [1]: ", "1", v123) {
+			return 0
+		}
+		switch inputVal {
+		case "1":
+			a.stats = "true"
+		case "2":
+			a.stats = "false"
+		case "3":
+			if !a.confirmStatsReset() {
+				return 0
+			}
+			return a.showStats("reset")
+		}
 	case "12":
 		a.println(" 1. 开启 Realm（默认公共 realm.hy2.io） 2. 关闭 3. 自定义 realm server")
 		if !a.askInput("选择 [1]: ", "1", v123) {
@@ -745,42 +746,13 @@ func (a *app) changeParams() int {
 			a.hy2RealmID = inputVal
 			a.enforceRealmIDNotUUID()
 		}
-	case "11":
-		a.println(" 1. 开启流量统计 2. 关闭 3. 重置统计基线")
-		a.dangerf("关闭后 clash_api 统计段移除、累计不再增长；重置只清累计不清配置，历史用量不可恢复")
-		if !a.askInput("选择 [1]: ", "1", v123) {
-			return 0
-		}
-		switch inputVal {
-		case "1":
-			a.stats = "true"
-		case "2":
-			a.stats = "false"
-		case "3":
-			if !a.confirmStatsReset() {
-				return 0
-			}
-			return a.showStats("reset")
-		}
 	case "13":
-		a.println(" 1. 开启动态订阅 2. 关闭")
-		if !a.askInput("选择 [1]: ", "1", v12) {
+		if !a.askToggle(" 1. 开启动态订阅 2. 关闭", &a.dynamicSub) {
 			return 0
-		}
-		if inputVal == "1" {
-			a.dynamicSub = "true"
-		} else {
-			a.dynamicSub = "false"
 		}
 	case "14":
-		a.println(" 1. 开启 agent 自动更新（守护每 24h 检查并自动更新） 2. 关闭")
-		if !a.askInput("选择 [1]: ", "1", v12) {
+		if !a.askToggle(" 1. 开启 agent 自动更新（守护每 24h 检查并自动更新） 2. 关闭", &a.autoUpdate) {
 			return 0
-		}
-		if inputVal == "1" {
-			a.autoUpdate = "true"
-		} else {
-			a.autoUpdate = "false"
 		}
 	case "15":
 		a.println(" 1. 开启 WARP 出站（首次自动注册，流媒体+AI 走 WARP） 2. 关闭 3. 重新注册账号")
@@ -796,26 +768,99 @@ func (a *app) changeParams() int {
 		case "3":
 			a.warp, a.warpForce = "true", true
 		}
-	case "10":
-		a.println(" 1. 开启订阅 Argo 访问 2. 关闭 3. 重置订阅 token")
-		a.dangerf("关闭后订阅链接不可达（本地订阅文件保留）；重置 token 后旧订阅链接立即失效，所有客户端需换新链接")
-		if !a.askInput("选择 [1]: ", "1", v123) {
-			return 0
-		}
-		switch inputVal {
-		case "1":
-			a.subscribeArgo = "true"
-		case "2":
-			a.subscribeArgo = "false"
-		case "3":
-			a.subscribeArgo, a.subscribeToken = "true", ""
-		}
 	default:
 		a.noteInputError("无效编号")
 		return 1
 	}
 	a.regenerateAndRestart()
 	return 0
+}
+
+// printChangeParamsMenu 打印改参数菜单（当前生效值；argoLabel/cdnLabel 在此计算）。
+func (a *app) printChangeParamsMenu() {
+	argoLabel := "关"
+	if a.argo == "true" && a.argoAuth != "" {
+		if a.isArgoJSONAuth() {
+			argoLabel = "固定隧道 Json " + a.argoDomain
+		} else {
+			argoLabel = "固定隧道 Token " + a.argoDomain + "（订阅固定、ws 临时）"
+		}
+	}
+	if a.argo == "true" && a.argoAuth == "" {
+		argoLabel = "临时隧道（默认）"
+	}
+	a.println("=== 修改参数（当前生效值，改完重新生成，凭证不变）===")
+	nodeLabel := a.nodeName
+	if nodeLabel == "" {
+		nodeLabel = "sing-box（旧默认，重新生成时自动生成国旗+主机名）"
+	}
+	a.parseCDN() // 序号归一化为域名显示
+	var cdnLabel string
+	switch {
+	case a.cdn == "off":
+		cdnLabel = "关（Argo ws 连接地址=隧道域名）"
+	case a.cdn == "":
+		cdnLabel = "默认优选 " + cdnDomains[0] + "（Argo ws 连接地址，SNI/Host=隧道域名）"
+	default:
+		cdnLabel = a.cdn + "（Argo ws 连接地址，SNI/Host=隧道域名）"
+	}
+	a.println("【协议/端口】")
+	a.printf(" 1. 端口            当前: %s\n", a.portsLabel())
+	a.printf(" 2. SNI             当前: %s\n", strOr(a.sni, defaultSNI))
+	a.printf(" 3. 节点名          当前: %s\n", nodeLabel)
+	a.printf(" 6. Hy2 混淆        当前: %s\n", strOr(a.hy2Obfs, "gecko"))
+	a.printf(" 7. 服务器 IP       当前: %s（输入 - 恢复自动）\n", strOr(a.serverIP, "自动探测"))
+	a.println("【隧道/订阅】")
+	a.printf(" 4. CDN 优选        当前: %s\n", cdnLabel)
+	a.printf(" 5. Argo 隧道       当前: %s\n", argoLabel)
+	a.printf(" 8. 生成订阅文件    当前: %s\n", strOr(a.subscribe, "true"))
+	a.printf(" 10. 订阅 Argo 访问 当前: %s（随 Argo 隧道对外，可重置 token）\n", onOff(a.subscribeArgo))
+	a.printf(" 13. 动态订阅      当前: %s（按 Host 渲染直连节点地址，适合多 IP/域名）\n", onOff(a.dynamicSub))
+	a.printf(" 14. agent 自动更新 当前: %s（守护每 24h 检查仓库新版并自动更新，sb update-agent 手动立即更新）\n", onOff(a.autoUpdate))
+	a.println("【高级】")
+	a.printf(" 9. 客户端模板      当前: %s\n", strOr(a.clientTemplate, "默认（Maxrxf/client_template）"))
+	a.printf(" 11. 流量统计      当前: %s（本地统计，sb -t 查看）\n", onOff(a.stats))
+	if a.hy2Realm == "true" {
+		a.printf(" 12. Hy2 Realm 打洞 当前: 开（%s）（无公网入口/NAT 机器用，与端口跳跃互斥）\n", a.hy2RealmURL)
+	} else {
+		a.println(" 12. Hy2 Realm 打洞 当前: 关（无公网入口/NAT 机器用，与端口跳跃互斥）")
+	}
+	a.printf(" 15. WARP 出站      当前: %s（流媒体+AI 远程规则集分流走 WARP，其余直连；可重新注册）\n", onOff(a.warp))
+	a.println(" 0. 返回")
+}
+
+// askToggle 开/关二选一（1=开 2=关，默认 1）：落值返回 true，调用方落底
+// 重生成；取消/EOF 返回 false，调用方直接 return 0 不重生成。
+func (a *app) askToggle(label string, dst *string) bool {
+	a.println(label)
+	if !a.askInput("选择 [1]: ", "1", v12) {
+		return false
+	}
+	if inputVal == "1" {
+		*dst = "true"
+	} else {
+		*dst = "false"
+	}
+	return true
+}
+
+// printProtoLetters 打印协议字母对照表；withAll 时多一行「a. 全部」。
+func (a *app) printProtoLetters(withAll bool) {
+	for i, p := range protoNames {
+		a.printf("  %s. %s\n", protoLetters[i], p)
+	}
+	if withAll {
+		a.println("  a. 全部")
+	}
+}
+
+// askProtocols 问协议字母组合（校验同 lettersToProtocols）；
+// 返回 false 表示取消/EOF，调用方直接返回不做改动。
+func (a *app) askProtocols(prompt, def string) bool {
+	return a.askInput(prompt, def, func(s string) bool {
+		_, ok := lettersToProtocols(s)
+		return ok
+	})
 }
 
 func (a *app) changeProtocols() int {
@@ -826,14 +871,8 @@ func (a *app) changeProtocols() int {
 	cur := strOr(a.protocols, defaultProtocols())
 	a.println("=== 增加 / 删除协议 ===")
 	a.printf("当前协议：%s（字母 %s）\n", cur, protocolsToLetters(cur))
-	for i, p := range protoNames {
-		a.printf("  %s. %s\n", protoLetters[i], p)
-	}
-	a.println("  a. 全部")
-	if !a.askInput("输入新的字母组合（如 bcd，回车保持不变）: ", protocolsToLetters(cur), func(s string) bool {
-		_, ok := lettersToProtocols(s)
-		return ok
-	}) {
+	a.printProtoLetters(true)
+	if !a.askProtocols("输入新的字母组合（如 bcd，回车保持不变）: ", protocolsToLetters(cur)) {
 		return 0
 	}
 	newProtos, _ := lettersToProtocols(inputVal)
@@ -996,14 +1035,9 @@ func (a *app) customInstall() {
 	step++
 	a.println("")
 	a.printf("[步骤 %d] 选择协议（字母多选，如 bcd；a=全选）\n", step)
-	for i, p := range protoNames {
-		a.printf("  %s. %s\n", protoLetters[i], p)
-	}
+	a.printProtoLetters(false)
 	defLetters := protocolsToLetters(strOr(a.protocols, defaultProtocols()))
-	if !a.askInput(fmt.Sprintf("请选择 [%s]: ", defLetters), defLetters, func(s string) bool {
-		_, ok := lettersToProtocols(s)
-		return ok
-	}) {
+	if !a.askProtocols(fmt.Sprintf("请选择 [%s]: ", defLetters), defLetters) {
 		return
 	}
 	a.protocols, _ = lettersToProtocols(inputVal)
@@ -1021,7 +1055,7 @@ func (a *app) customInstall() {
 		step++
 		a.println("")
 		a.printf("[步骤 %d] 端口\n", step)
-		a.println("  1. " + cf443Label + "")
+		a.println("  1. " + cf443Label)
 		a.println("  2. 手动指定（逗号分隔，与协议顺序对齐，空位=默认）")
 		defChoice, curPorts := "1", ""
 		if a.ports != "" {
@@ -1184,7 +1218,7 @@ func (a *app) customInstall() {
 		a.println("Argo：临时隧道（默认开启）")
 	}
 	if a.argo == "true" && a.argoAuth != "" {
-		if strings.Contains(a.argoAuth, `"TunnelSecret"`) {
+		if a.isArgoJSONAuth() {
 			a.printf("Argo：固定隧道 Json %s（ws+订阅共用固定域名）\n", a.argoDomain)
 		} else {
 			a.printf("Argo：固定隧道 Token %s（订阅固定、ws 临时；面板 ingress 需指 127.0.0.1:%d）\n", a.argoDomain, agentPort)
@@ -1241,16 +1275,14 @@ func (a *app) portMapWizard() int {
 		joined, _ := lettersToProtocols(inputVal)
 		protos = strings.Split(joined, ",")
 	}
-	a.println("内网监听端口：1. " + cf443Label + "")
+	a.println("内网监听端口：1. " + cf443Label)
 	a.println("              2. 手动指定（逗号分隔，与协议顺序对齐，空位=默认）")
 	if !a.askInput("请选择 [1]: ", "1", v12) {
 		return 1
 	}
 	layoutInput := inputVal
 	manualPorts := ""
-	switch layoutInput {
-	case "1":
-	case "2":
+	if layoutInput == "2" {
 		protoStr := strings.Join(protos, ",")
 		if !a.askInput("端口列表（如 443,443,8443，空位=默认）: ", "", func(s string) bool {
 			return portsListValid(s, protoStr)
