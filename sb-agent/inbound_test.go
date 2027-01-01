@@ -652,7 +652,7 @@ func TestWarpInjectServerConfig(t *testing.T) {
 	s := string(data)
 	for _, want := range []string{`"endpoints"`, `"type": "wireguard"`, `"tag": "warp"`,
 		`"geosite-netflix"`, `"geosite-openai"`, `"final": "direct"`,
-		`"http_clients"`, `"tag": "rule-set-direct"`, `"detour": "direct"`,
+		`"http_clients"`, `"tag": "rule-set-direct"`,
 		`"default_http_client": "rule-set-direct"`,
 		`"ntp"`, `"server": "time.apple.com"`, `"interval": "30m0s"`,
 		`"url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/{tag}.srs"`,
@@ -663,6 +663,11 @@ func TestWarpInjectServerConfig(t *testing.T) {
 	}
 	if strings.Contains(s, "download_detour") {
 		t.Fatalf("download_detour 已弃用不应再生成:\n%s", s)
+	}
+	// http_clients/ntp 不写 detour：无 detour 即直连；detour:"direct"
+	// 指向空 direct 出站在 sing-box 1.14.13 启动 FATAL（check 不报）
+	if strings.Contains(s, `"detour"`) {
+		t.Fatalf("服务端 config 不应生成 detour（空 direct FATAL）:\n%s", s)
 	}
 	// allowed_ips 必须显式双栈：省略默认双栈是 1.15 才有，
 	// 1.14 check 报 missing allowed ips for peer 0
