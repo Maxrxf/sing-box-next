@@ -222,3 +222,130 @@ func TestDeriveLegacyOrderMigration(t *testing.T) {
 		t.Fatalf("portMap after re-derive=%q", a.portMap)
 	}
 }
+
+// v7.18: CLI 锁在 /run（runDir）按 configDir 哈希区分多实例，不在 configDir；
+// runDir 不可写回退 TempDir。
+func TestCLILockPathHashedOutsideConfigDir(t *testing.T) {
+	a := testApp(t)
+	a.runDir = t.TempDir()
+	lock, ok := a.acquireCLILock("menu", "")
+	if !ok || lock == nil {
+		t.Fatalf("lock: ok=%v lock=%v", ok, lock)
+	}
+	if _, err := os.Stat(a.cliLockPathIn(a.runDir)); err != nil {
+		t.Errorf("lock file not in runDir: %v", err)
+	}
+	if entries, _ := os.ReadDir(a.configDir); len(entries) != 0 {
+		t.Errorf("lock polluted configDir: %v", entries)
+	}
+	// 同 configDir 第二个进程被挡，不同 configDir（多实例）可并行
+	b := testApp(t)
+	b.configDir, b.runDir = a.configDir, a.runDir
+	if _, ok := b.acquireCLILock("change", ""); ok {
+		t.Error("same configDir should be blocked")
+	}
+	c := testApp(t)
+	c.runDir = a.runDir
+	lock2, ok := c.acquireCLILock("change", "")
+	if !ok || lock2 == nil {
+		t.Errorf("different configDir should lock independently: ok=%v", ok)
+	}
+	unlockFlock(lock)
+	unlockFlock(lock2)
+	// runDir 不存在/不可写 -> 回退 TempDir
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	d := testApp(t)
+	d.runDir = filepath.Join(tmp, "no-such-dir", "run")
+	lock3, ok := d.acquireCLILock("menu", "")
+	if !ok || lock3 == nil {
+		t.Fatalf("fallback lock: ok=%v lock=%v", ok, lock3)
+	}
+	if _, err := os.Stat(d.cliLockPathIn(tmp)); err != nil {
+		t.Errorf("fallback lock not in TempDir: %v", err)
+	}
+	unlockFlock(lock3)
+}
+
+func TestPeekCLICommand(t *testing.T) {
+	for args, want := range map[string][2]string{
+		"": {"menu", ""}, "-l": {"fast", ""}, "-t": {"stats", ""},
+		"-t reset": {"stats", "reset"}, "install": {"install", ""}, "-u": {"uninstall", ""},
+	} {
+		var argv []string
+		if args != "" {
+			argv = strings.Split(args, " ")
+		}
+		cmd, act := peekCLICommand(argv)
+		if cmd != want[0] || act != want[1] {
+			t.Errorf("peek(%q)=%s,%s want %s,%s", args, cmd, act, want[0], want[1])
+		}
+	}
+}
+
+// v7.18: 未知 inbound 跳过不判损坏；全未知才损坏；realm_id==UUID 强制轮换。
+func TestDeriveUnknownInboundAndRealmRotate(t *testing.T) {
+	a := testApp(t)
+	os.MkdirAll(filepath.Join(a.configDir, "conf"), 0o755)
+	uuid := "11111111-2222-3333-4444-555555555555"
+	cfg := `{"inbounds":[
+		{"type":"vless","tag":"xtls-reality","listen_port":443,"users":[{"uuid":"` + uuid + `"}]},
+		{"type":"hysteria2","tag":"hysteria2","listen_port":443,"users":[{"password":"` + uuid + `"}],
+		 "realm":{"server_url":"https://realm.hy2.io","token":"public","realm_id":"` + uuid + `"}},
+		{"type":"socks","tag":"my-manual-socks","listen_port":1080}
+	]}`
+	os.WriteFile(a.configFile(), []byte(cfg), 0o600)
+	a.deriveStateFromConfig()
+	if a.configCorrupt {
+		t.Fatalf("unknown inbound judged corrupt: %s", a.configCorruptErr)
+	}
+	if a.protocols != "xtls-reality,hysteria2" {
+		t.Errorf("protocols=%s", a.protocols)
+	}
+	if a.hy2RealmID == "" || a.hy2RealmID == uuid {
+		t.Errorf("realm_id not rotated: %q", a.hy2RealmID)
+	}
+	// 全未知 inbound = 空，判损坏
+	b := testApp(t)
+	os.MkdirAll(filepath.Join(b.configDir, "conf"), 0o755)
+	os.WriteFile(b.configFile(), []byte(`{"inbounds":[{"type":"socks","tag":"manual","listen_port":1080}]}`), 0o600)
+	b.deriveStateFromConfig()
+	if !b.configCorrupt {
+		t.Error("all-unknown inbounds should be corrupt")
+	}
+}
+
+// v7.18: load/derive 前清零，删协议再加回旧私钥/token/Argo 凭据不复活。
+func TestLoadDeriveClearsStaleState(t *testing.T) {
+	a := testApp(t)
+	os.MkdirAll(filepath.Join(a.configDir, "conf"), 0o755)
+	cfg := `{"inbounds":[{"type":"vless","tag":"xtls-reality","listen_port":443,
+		"users":[{"uuid":"11111111-2222-3333-4444-555555555555"}],
+		"tls":{"server_name":"sni.example.com","reality":{"private_key":"PRIVKEY"}}}]}`
+	os.WriteFile(a.configFile(), []byte(cfg), 0o600)
+	os.WriteFile(filepath.Join(a.configDir, ".subscribe-token"), []byte("tok123"), 0o600)
+	a.deriveStateFromConfig()
+	if a.realityPriv != "PRIVKEY" || a.subscribeToken != "tok123" {
+		t.Fatalf("derive1: priv=%q tok=%q", a.realityPriv, a.subscribeToken)
+	}
+	// 删掉 xtls 与 token 文件后重新 derive：旧值不得残留
+	os.WriteFile(a.configFile(), []byte(
+		`{"inbounds":[{"type":"snell","tag":"snell","listen_port":2083,"psk":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}]}`), 0o600)
+	os.Remove(filepath.Join(a.configDir, ".subscribe-token"))
+	a.deriveStateFromConfig()
+	if a.realityPriv != "" || a.realityPub != "" || a.subscribeToken != "" || a.sni != "" {
+		t.Errorf("stale state resurrected: priv=%q pub=%q tok=%q sni=%q",
+			a.realityPriv, a.realityPub, a.subscribeToken, a.sni)
+	}
+	if a.protocols != "snell" {
+		t.Errorf("protocols=%s", a.protocols)
+	}
+	// last-args 缺项不复活菜单残留 Argo 凭据/节点名
+	a.argo, a.argoAuth, a.argoDomain, a.nodeName = "true", "old-token", "old.example.com", "oldhost"
+	la := filepath.Join(a.configDir, "conf/last-args.conf")
+	os.WriteFile(la, []byte("SUBSCRIBE='true'\n"), 0o600)
+	a.loadLastArgsFile(la)
+	if a.argoAuth != "" || a.argoDomain != "" || a.nodeName != "" {
+		t.Errorf("last-args stale resurrected: auth=%q domain=%q node=%q", a.argoAuth, a.argoDomain, a.nodeName)
+	}
+}
