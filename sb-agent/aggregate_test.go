@@ -2,7 +2,6 @@ package main
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -53,11 +52,11 @@ func TestSubItemFailureReturns(t *testing.T) {
 	if !strings.Contains(outStr(a), "未检测到本机防火墙后端") {
 		t.Errorf("no-backend warning missing:\n%s", outStr(a))
 	}
-	// 未知包管理器且 curl/openssl 不在 PATH：依赖未就绪
+	// 未知包管理器且 curl 不在 PATH：依赖未就绪
 	b := feedApp(t, "")
 	b.pkg = "tar"
 	if b.installDeps() {
-		t.Error("installDeps unknown pkg without curl/openssl should fail")
+		t.Error("installDeps unknown pkg without curl should fail")
 	}
 	// 包管理成功即就绪
 	fakePATH(t, map[string]string{"apt-get": "exit 0"})
@@ -198,19 +197,14 @@ func TestChangeProtocolsNoChangeSkipsRegen(t *testing.T) {
 // 改参落底聚合：agent 服务 restart 后未 active 时返回 1 明说未完全成功。
 func TestRegenerateAggregatesSubFailure(t *testing.T) {
 	requireRoot(t)
-	openssl, err := exec.LookPath("openssl")
-	if err != nil {
-		t.Skip("generate 证书需 openssl")
-	}
 	a := genFixture(t, true)
-	dir := fakePATH(t, map[string]string{
+	fakePATH(t, map[string]string{
 		// sing-box active；其余（含 sing-box-agent）restart 成功但未 active
 		"systemctl": `[ "$1" = is-active ] && [ "$3" != sing-box ] && exit 1; exit 0`,
 		"iptables":  "exit 0",
 		"ip6tables": "exit 0",
 		"uname":     "echo x86_64",
 	})
-	os.Symlink(openssl, filepath.Join(dir, "openssl"))
 	if code := a.regenerateAndRestart(); code != 1 {
 		t.Fatalf("regenerate with inactive agent code=%d want 1, out:\n%s", code, outStr(a))
 	}
