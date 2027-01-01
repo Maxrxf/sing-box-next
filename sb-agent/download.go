@@ -1,14 +1,15 @@
 package main
 
 import (
-	"archive/tar"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -366,6 +368,37 @@ func (a *app) downloadBinarySHA(url, dest string, verify func(string) bool, expe
 	}
 	return false
 }
+
+// retryableStatus 状态码分类：408/429/5xx 与网络错误才重试同
+// URL；其余 4xx 重试无意义，立即失败让调用方换镜像。
+func retryableStatus(code int) bool {
+	return code == 408 || code == 429 || code >= 500
+}
+
+// downloadStallTimeout 下载无进展上限（var 供测试缩短）：代替
+// 总超时——慢速但持续传输不被误杀，挂死连接 60s 断开重试。
+var downloadStallTimeout = 60 * time.Second
+
+// downloadMaxDuration 单次下载绝对上限：持续有字节但涓滴
+// 的连接也不能无限拖（64MB 上限下 30 分钟已远超正常慢传）。
+var downloadMaxDuration = 30 * time.Minute
+
+// downloadRetrySleep 重试间隔（var 供测试缩短）。
+var downloadRetrySleep = 2 * time.Second
+
+type stallReader struct {
+	r    io.Reader
+	last atomic.Int64
+}
+
+func (s *stallReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if n > 0 {
+		s.last.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
 func (a *app) httpDownload(url, dest string) bool {
 	const maxDownload = 64 << 20
 	if !strings.HasPrefix(url, "https://") {
@@ -373,23 +406,55 @@ func (a *app) httpDownload(url, dest string) bool {
 	}
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
-			time.Sleep(2 * time.Second)
+			time.Sleep(downloadRetrySleep)
 		}
-		client := secureHTTPClient(300 * time.Second)
-		resp, err := client.Get(url)
+		ctx, cancel := context.WithCancel(context.Background())
+		sr := &stallReader{}
+		sr.last.Store(time.Now().UnixNano())
+		done := make(chan struct{})
+		go func() {
+			tick := time.NewTicker(downloadStallTimeout / 6)
+			defer tick.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-tick.C:
+					if time.Since(time.Unix(0, sr.last.Load())) > downloadStallTimeout {
+						cancel()
+						return
+					}
+				}
+			}
+		}()
+		finish := func() { close(done); cancel() }
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
-			continue
+			finish()
+			return false
+		}
+		resp, err := secureHTTPClient(0).Do(req)
+		if err != nil {
+			finish()
+			continue // 网络错误/停滞取消：重试
 		}
 		if resp.StatusCode != 200 {
+			retry := retryableStatus(resp.StatusCode)
 			resp.Body.Close()
+			finish()
+			if !retry {
+				return false
+			}
 			continue
 		}
-		if strings.HasPrefix(url, "https://") && resp.Request != nil && resp.Request.URL.Scheme != "https" {
+		if resp.Request != nil && resp.Request.URL.Scheme != "https" {
 			resp.Body.Close()
+			finish()
 			return false // 降级重定向（CheckRedirect 已拦，双保险）
 		}
 		if resp.ContentLength > maxDownload {
 			resp.Body.Close()
+			finish()
 			return false
 		}
 		// dest 是同目录随机 tmp：每试先删后 O_EXCL 新建，防预置
@@ -398,10 +463,16 @@ func (a *app) httpDownload(url, dest string) bool {
 		f, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
 		if err != nil {
 			resp.Body.Close()
+			finish()
 			return false
 		}
-		n, err := io.Copy(f, io.LimitReader(resp.Body, maxDownload+1))
+		sr.r = resp.Body
+		n, err := io.Copy(f, io.LimitReader(sr, maxDownload+1))
 		resp.Body.Close()
+		finish()
+		if err == nil && resp.ContentLength >= 0 && n != resp.ContentLength {
+			err = io.ErrUnexpectedEOF // 截断不算成功，重试
+		}
 		if err == nil {
 			err = f.Sync()
 		}
@@ -440,6 +511,56 @@ func (a *app) installSingboxTar(version, workDir string) bool {
 	return a.extractSingboxTar(tarPath, base)
 }
 
+// tarNextHeader 读一个 512 字节 tar 头（name/typeflag/size），
+// body 紧随其后由调用方消费/跳过。零块/EOF/坏校验和报错。
+func tarNextHeader(r io.Reader) (string, byte, int64, error) {
+	var hdr [512]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return "", 0, 0, err
+	}
+	cstr := func(b []byte) string {
+		if i := strings.IndexByte(string(b), 0); i >= 0 {
+			return string(b[:i])
+		}
+		return string(b)
+	}
+	name := cstr(hdr[0:100])
+	if name == "" {
+		return "", 0, 0, io.EOF // 零块结束
+	}
+	// 校验和：chksum 字段按空格计
+	var sum int64
+	for i, c := range hdr {
+		if i >= 148 && i < 156 {
+			sum += ' '
+		} else {
+			sum += int64(c)
+		}
+	}
+	want, err := strconv.ParseInt(strings.Trim(cstr(hdr[148:156]), " "), 8, 64)
+	if err != nil || want != sum {
+		return "", 0, 0, fmt.Errorf("tar 头校验和不符")
+	}
+	if prefix := cstr(hdr[345:500]); prefix != "" && strings.HasPrefix(string(hdr[257:263]), "ustar") {
+		name = prefix + "/" + name
+	}
+	var size int64
+	if hdr[124]&0x80 != 0 { // base-256 大端
+		for _, c := range hdr[125:136] {
+			size = size<<8 | int64(c)
+			if size > 1<<40 {
+				return "", 0, 0, fmt.Errorf("tar 条目大小异常")
+			}
+		}
+	} else {
+		size, err = strconv.ParseInt(strings.Trim(cstr(hdr[124:136]), " "), 8, 64)
+		if err != nil || size < 0 {
+			return "", 0, 0, fmt.Errorf("tar 条目大小非法")
+		}
+	}
+	return name, hdr[156], size, nil
+}
+
 // extractSingboxTar 从已校验 tar.gz 只提取 base/sing-box 普通
 // 文件（异名/符号链接/目录条目一律跳过，防路径穿越与链接
 // 攻击），大小上限防解压炸弹，验可执行后原子 rename 落位；
@@ -454,17 +575,28 @@ func (a *app) extractSingboxTar(tarPath, base string) bool {
 	if err != nil {
 		return false
 	}
-	tr := tar.NewReader(gz)
-	for {
-		hdr, err := tr.Next()
+	// 手工 tar 头解析（archive/tar 整包 24KB 只为读一个条目）：
+	// ustar 前缀、八进制/base-256 size、校验和都验，语义与
+	// archive/tar 对本用途等价；条目/跳过总量封顶防解压炸弹。
+	var skipped int64
+	for entries := 0; entries < 1024; entries++ {
+		name, typeflag, size, err := tarNextHeader(gz)
 		if err != nil {
 			return false
 		}
-		if hdr.Name != base+"/sing-box" || hdr.Typeflag != tar.TypeReg {
+		padded := (size + 511) / 512 * 512
+		if name != base+"/sing-box" || (typeflag != '0' && typeflag != 0) {
+			skipped += padded
+			if skipped > 256<<20 {
+				return false
+			}
+			if _, err := io.CopyN(io.Discard, gz, padded); err != nil {
+				return false
+			}
 			continue
 		}
-		if hdr.Size <= 0 || hdr.Size > maxSingboxBinSize {
-			a.errf("sing-box tar 内二进制大小异常（%d 字节，上限 %d），拒绝解压", hdr.Size, maxSingboxBinSize)
+		if size <= 0 || size > maxSingboxBinSize {
+			a.errf("sing-box tar 内二进制大小异常（%d 字节，上限 %d），拒绝解压", size, maxSingboxBinSize)
 			return false
 		}
 		if err := os.MkdirAll(filepath.Dir(a.binPath), 0o755); err != nil {
@@ -479,9 +611,9 @@ func (a *app) extractSingboxTar(tarPath, base string) bool {
 			a.errf("创建 sing-box 临时文件失败：%v", err)
 			return false
 		}
-		n, err := io.Copy(out, io.LimitReader(tr, maxSingboxBinSize+1))
-		if err == nil && n > maxSingboxBinSize {
-			err = fmt.Errorf("解压后超过 %d 字节上限", maxSingboxBinSize)
+		n, err := io.Copy(out, io.LimitReader(gz, size))
+		if err == nil && n != size {
+			err = io.ErrUnexpectedEOF
 		}
 		if err == nil {
 			err = out.Chmod(0o755)
@@ -510,6 +642,7 @@ func (a *app) extractSingboxTar(tarPath, base string) bool {
 		syncDir(filepath.Dir(a.binPath))
 		return true
 	}
+	return false // 条目数超上限仍未找到目标
 }
 
 func (a *app) verifySingboxBin() bool {
@@ -742,10 +875,19 @@ func fetchViaMirrors(rawURL string, timeout time.Duration, limit int64,
 			lastErr = err
 			continue
 		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, limit))
-		resp.Body.Close()
 		if resp.StatusCode != 200 {
+			resp.Body.Close()
 			lastErr = fmt.Errorf("%s 返回 %d", u, resp.StatusCode)
+			continue
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+		resp.Body.Close()
+		if err != nil {
+			lastErr = err // 截断/读错不吞，换镜像重试
+			continue
+		}
+		if int64(len(body)) > limit {
+			lastErr = fmt.Errorf("%s 内容超过 %d 字节上限", u, limit)
 			continue
 		}
 		ok, aerr := accept(u, body)
