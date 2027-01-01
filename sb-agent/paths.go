@@ -24,6 +24,7 @@ func (p paths) clientConfigFile() string         { return p.join("sub/sing-box.j
 func (p paths) certFile() string                 { return p.join("cert/cert.pem") }
 func (p paths) keyFile() string                  { return p.join("cert/key.pem") }
 func (p paths) cert200File() string              { return p.join("cert/cert_200.pem") }
+func (p paths) certPendingFile() string          { return p.join(".cert-pending") }
 func (p paths) logGlob() string                  { return p.join("log/*.log") }
 func (p paths) singBoxLogFile() string           { return p.join("log/sing-box.log") }
 func (p paths) argoLogFile() string              { return p.join("log/argo.log") }
