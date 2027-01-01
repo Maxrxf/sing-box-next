@@ -87,7 +87,7 @@ func TestEnsureCertPairing(t *testing.T) {
 		t.Skip("no openssl")
 	}
 	dir := t.TempDir()
-	a := &app{out: &strings.Builder{}, errOut: &strings.Builder{}, logFile: os.DevNull, configDir: dir}
+	a := &app{runtimeState: runtimeState{out: &strings.Builder{}, errOut: &strings.Builder{}, logFile: os.DevNull}, paths: paths{configDir: dir}}
 	cert, key := a.ensureCert()
 	if _, err := tls.LoadX509KeyPair(cert, key); err != nil {
 		t.Fatalf("generated pair mismatch: %v", err)
@@ -115,7 +115,7 @@ func TestCert200Reusable(t *testing.T) {
 		t.Skip("no openssl")
 	}
 	dir := t.TempDir()
-	a := &app{out: &strings.Builder{}, errOut: &strings.Builder{}, logFile: os.DevNull, configDir: dir}
+	a := &app{runtimeState: runtimeState{out: &strings.Builder{}, errOut: &strings.Builder{}, logFile: os.DevNull}, paths: paths{configDir: dir}}
 	_, key := a.ensureCert()
 	cert200 := a.ensureCert200()
 	sni := a.certSNI()
@@ -170,7 +170,7 @@ func TestImplicitCandidateTrusted(t *testing.T) {
 // applyTempDomain 写失败不报假成功、不更新 argoDomainEff
 func TestApplyTempDomainFailureNotFakeSuccess(t *testing.T) {
 	dir := t.TempDir()
-	a := &app{out: &strings.Builder{}, errOut: &strings.Builder{}, logFile: os.DevNull, configDir: dir}
+	a := &app{runtimeState: runtimeState{out: &strings.Builder{}, errOut: &strings.Builder{}, logFile: os.DevNull}, paths: paths{configDir: dir}}
 	// sub/subscription.txt 做成目录 -> 刷新读文件失败
 	if err := os.MkdirAll(filepath.Join(dir, "sub/subscription.txt"), 0o755); err != nil {
 		t.Fatal(err)
@@ -319,7 +319,7 @@ func TestDownloadBinarySHAFailClosedNoHash(t *testing.T) {
 	srv := newTLSTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("payload"))
 	}))
-	a := &app{out: &strings.Builder{}, errOut: &strings.Builder{}, logFile: os.DevNull}
+	a := &app{runtimeState: runtimeState{out: &strings.Builder{}, errOut: &strings.Builder{}, logFile: os.DevNull}}
 	dest := filepath.Join(t.TempDir(), "bin")
 	for _, sha := range []string{"", "xyz", strings.Repeat("g", 64)} {
 		if a.downloadBinarySHA(srv.URL+"/bin", dest, nil, sha) {
@@ -376,7 +376,7 @@ func TestDownloadBinarySHAMismatchRejected(t *testing.T) {
 	defer srv.Close()
 	testTransportOverride = srv.Client().Transport
 	defer func() { testTransportOverride = nil }()
-	a := &app{out: &strings.Builder{}, errOut: &strings.Builder{}, logFile: os.DevNull}
+	a := &app{runtimeState: runtimeState{out: &strings.Builder{}, errOut: &strings.Builder{}, logFile: os.DevNull}}
 	dest := filepath.Join(t.TempDir(), "bin")
 	good := sha256FileBytes([]byte("payload"))
 	if a.downloadBinarySHA(srv.URL+"/bin", dest, nil, strings.Repeat("0", 64)) {
@@ -425,7 +425,7 @@ func TestUpdateAgentCoreSHA256SUMSFailClosed(t *testing.T) {
 
 	dir := t.TempDir()
 	srv := mkSrv(false)
-	if updated, msg := updateAgentCore(srv.URL+"/sb-agent-linux-{arch}", dir); updated {
+	if updated, msg := updateAgentCore(srv.URL+"/sb-agent-linux-{arch}", paths{configDir: dir}); updated {
 		t.Errorf("no SHA256SUMS should fail-closed, got updated: %s", msg)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "sb-agent")); err == nil {
@@ -433,7 +433,7 @@ func TestUpdateAgentCoreSHA256SUMSFailClosed(t *testing.T) {
 	}
 
 	srv2 := mkSrv(true)
-	updated, msg := updateAgentCore(srv2.URL+"/sb-agent-linux-{arch}", dir)
+	updated, msg := updateAgentCore(srv2.URL+"/sb-agent-linux-{arch}", paths{configDir: dir})
 	if !updated {
 		t.Fatalf("with SHA256SUMS should update: %s", msg)
 	}
@@ -562,7 +562,7 @@ func TestUpdateAgentCoreFakeRepo(t *testing.T) {
 	srv := newTLSTestServer(t, mux)
 	t.Setenv("SB_GH_MIRROR", "none")
 	agentURL := srv.URL + "/sb-agent-linux-{arch}"
-	updated, msg := updateAgentCore(agentURL, dir)
+	updated, msg := updateAgentCore(agentURL, paths{configDir: dir})
 	if !updated {
 		t.Fatalf("not updated: %s", msg)
 	}
@@ -576,7 +576,7 @@ func TestUpdateAgentCoreFakeRepo(t *testing.T) {
 		w.Write([]byte("v1.0 sb-agent v1.0.0\n"))
 	})
 	srv2 := newTLSTestServer(t, mux2)
-	updated, msg = updateAgentCore(srv2.URL+"/sb-agent-linux-{arch}", dir)
+	updated, msg = updateAgentCore(srv2.URL+"/sb-agent-linux-{arch}", paths{configDir: dir})
 	if updated {
 		t.Fatalf("should not update: %s", msg)
 	}
@@ -602,7 +602,7 @@ func TestUpdateAgentCoreCustomFilename(t *testing.T) {
 	})
 	srv := newTLSTestServer(t, mux)
 	t.Setenv("SB_GH_MIRROR", "none")
-	updated, msg := updateAgentCore(srv.URL+"/rel/my-agent-{arch}", dir)
+	updated, msg := updateAgentCore(srv.URL+"/rel/my-agent-{arch}", paths{configDir: dir})
 	if !updated {
 		t.Fatalf("custom filename not updated: %s", msg)
 	}
@@ -611,7 +611,7 @@ func TestUpdateAgentCoreCustomFilename(t *testing.T) {
 // http agent-url 拒绝并报错，不下载
 func TestUpdateAgentCoreHTTPRejected(t *testing.T) {
 	dir := t.TempDir()
-	updated, msg := updateAgentCore("http://127.0.0.1:9/sb-agent-linux-{arch}", dir)
+	updated, msg := updateAgentCore("http://127.0.0.1:9/sb-agent-linux-{arch}", paths{configDir: dir})
 	if updated || !strings.Contains(msg, "https") {
 		t.Fatalf("http should be rejected: %v %q", updated, msg)
 	}
@@ -628,7 +628,7 @@ func TestUpdateAgentCoreLockBusy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer unlockFlock(lock)
-	updated, msg := updateAgentCore(defaultAgentURL, dir)
+	updated, msg := updateAgentCore(defaultAgentURL, paths{configDir: dir})
 	if updated || !strings.Contains(msg, "已有 agent 更新") {
 		t.Fatalf("lock busy should report: %v %q", updated, msg)
 	}
