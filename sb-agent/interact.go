@@ -14,7 +14,7 @@ import (
 )
 
 func (a *app) printUsage() {
-	fmt.Fprintf(a.out, `sing-box 安装脚本 %s（7 协议，交互参考 fscarmen/sing-box）
+	fmt.Fprintf(a.out, `sing-box 安装脚本 %s（7 协议）
 用法：
   bash %s                 主菜单
   bash %s -l              极速安装（全选 + CF443系端口 + Argo 默认临时隧道）
@@ -1197,7 +1197,7 @@ func (a *app) mainMenu() {
 		}
 		a.println("======================================================================================================================")
 		a.println("")
-		a.printf(" 版本: %s（基于 fscarmen/sing-box %s 修改，只保留七协议）\n", scriptVersion, fscarmenBase)
+		a.printf(" 版本: %s（七协议）\n", scriptVersion)
 		a.println(" 系统信息:")
 		a.printf("\t 操作系统: %s\n", osPretty)
 		a.printf("\t 内核: %s\n", strings.TrimSpace(cmdOut("uname", "-r")))
