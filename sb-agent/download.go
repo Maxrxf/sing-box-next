@@ -9,14 +9,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -67,13 +66,7 @@ func maxVersion(vs []string) string {
 	if len(vs) == 0 {
 		return ""
 	}
-	max := vs[0]
-	for _, v := range vs[1:] {
-		if versionCompare(v, max) > 0 {
-			max = v
-		}
-	}
-	return max
+	return slices.MaxFunc(vs, versionCompare)
 }
 
 var (
@@ -641,15 +634,34 @@ func validateHTTPSURL(raw string) error {
 	return nil
 }
 
+// urlPathBase URL 路径最后一段（path.Base 语义：空/根="."、
+// 尾斜杠忽略），strings 实现免直引 path 包（文件系统路径仍 filepath）。
+func urlPathBase(p string) string {
+	p = strings.TrimRight(p, "/")
+	if p == "" {
+		return "."
+	}
+	if i := strings.LastIndex(p, "/"); i >= 0 {
+		return p[i+1:]
+	}
+	return p
+}
+
 // siblingURL 同目录文件 URL：把 agentURL 路径最后一段换成 name
 // （query 丢弃）。推导不出（无文件名段）返回空。
 func siblingURL(agentURL, name string) string {
 	probe := strings.ReplaceAll(agentURL, "{arch}", "amd64")
 	u, err := url.Parse(probe)
-	if err != nil || u.Host == "" || path.Base(u.Path) == "." || path.Base(u.Path) == "/" {
+	if err != nil || u.Host == "" || urlPathBase(u.Path) == "." || urlPathBase(u.Path) == "/" {
 		return ""
 	}
-	u.Path = path.Join(path.Dir(u.Path), name)
+	trimmed := strings.TrimRight(u.Path, "/")
+	dir := trimmed[:len(trimmed)-len(urlPathBase(u.Path))] // 含尾斜杠或空
+	if dir == "" {
+		u.Path = name
+	} else {
+		u.Path = strings.TrimRight(dir, "/") + "/" + name
+	}
 	u.RawQuery = ""
 	u.Fragment = ""
 	return u.String()
@@ -682,7 +694,7 @@ func mirrorURLs(rawURL string) []string {
 		return urls
 	}
 	if err := validateHTTPSURL(mirror); err != nil {
-		log.Printf("SB_GH_MIRROR 非法已忽略（只走直连）：%v；镜像须为 https:// 前缀或 none/off 禁用", err)
+		daemonLogf("SB_GH_MIRROR 非法已忽略（只走直连）：%v；镜像须为 https:// 前缀或 none/off 禁用", err)
 		return urls
 	}
 	if strings.HasPrefix(rawURL, "https://github.com/") ||
@@ -805,7 +817,7 @@ func agentSHAEntry(agentURL, arch string) (sumsURL, entry string, ok bool) {
 	if err != nil || u.Host == "" {
 		return "", "", false
 	}
-	entry = path.Base(u.Path)
+	entry = urlPathBase(u.Path)
 	if entry == "." || entry == "/" || entry == "" {
 		return "", "", false
 	}
@@ -819,7 +831,7 @@ func agentSHAEntry(agentURL, arch string) (sumsURL, entry string, ok bool) {
 func fetchAgentSHA(agentURL, arch string) string {
 	sumsURL, entry, ok := agentSHAEntry(agentURL, arch)
 	if !ok {
-		log.Printf("agent 下载 URL 无法推导 SHA256SUMS 位置/条目名（须形如 https://host/目录/文件名，支持 {arch} 占位符）：%s", agentURL)
+		daemonLogf("agent 下载 URL 无法推导 SHA256SUMS 位置/条目名（须形如 https://host/目录/文件名，支持 {arch} 占位符）：%s", agentURL)
 		return ""
 	}
 	// SHA 条目缺失不算终局：日志说明后继续试下一镜像（accept
@@ -831,7 +843,7 @@ func fetchAgentSHA(agentURL, arch string) string {
 				sha = s
 				return true, nil
 			}
-			log.Printf("SHA256SUMS（%s）里没有条目 %s，自定义 agent-url 须在同目录发布含该文件名的 SHA256SUMS", u, entry)
+			daemonLogf("SHA256SUMS（%s）里没有条目 %s，自定义 agent-url 须在同目录发布含该文件名的 SHA256SUMS", u, entry)
 			return false, nil
 		})
 	return sha
@@ -847,12 +859,12 @@ func downloadAgentBinary(agentURL, dest, wantAgentVer string) bool {
 		return false
 	}
 	if err := validateHTTPSURL(agentURL); err != nil {
-		log.Printf("agent 更新拒绝：%v", err)
+		daemonLogf("agent 更新拒绝：%v", err)
 		return false
 	}
 	sha := fetchAgentSHA(agentURL, arch)
 	if !isSHA256Hex(sha) {
-		log.Printf("agent 更新拒绝：未取得 SHA256SUMS 校验和（%s），fail-closed 不下载未验证二进制；检查网络/GitHub 可达性与同目录 SHA256SUMS 后重试", agentURL)
+		daemonLogf("agent 更新拒绝：未取得 SHA256SUMS 校验和（%s），fail-closed 不下载未验证二进制；检查网络/GitHub 可达性与同目录 SHA256SUMS 后重试", agentURL)
 		return false
 	}
 	url := strings.ReplaceAll(agentURL, "{arch}", arch)
@@ -869,7 +881,7 @@ func downloadAgentBinary(agentURL, dest, wantAgentVer string) bool {
 		if destVer != "" {
 			if got := versionNumRe.FindString(out); got == "" ||
 				versionCompare(got, strings.TrimPrefix(destVer, "v")) < 0 {
-				log.Printf("agent 更新拒绝降级：下载版 %s 低于现有 %s（%s），现有二进制未动", got, destVer, dest)
+				daemonLogf("agent 更新拒绝降级：下载版 %s 低于现有 %s（%s），现有二进制未动", got, destVer, dest)
 				return false
 			}
 		}
@@ -881,7 +893,7 @@ func downloadAgentBinary(agentURL, dest, wantAgentVer string) bool {
 	if st, err := os.Stat(dest); err == nil && st.Mode().IsRegular() {
 		backup = atomicTmpPath(dest + ".bak")
 		if err := copyFileAtomicSys(dest, backup, 0o755); err != nil {
-			log.Printf("agent 更新中止：备份旧二进制失败 %s：%v", dest, err)
+			daemonLogf("agent 更新中止：备份旧二进制失败 %s：%v", dest, err)
 			return false
 		}
 		defer func() {
@@ -895,12 +907,12 @@ func downloadAgentBinary(agentURL, dest, wantAgentVer string) bool {
 		return false
 	}
 	if !verify(dest) {
-		log.Printf("agent 更新后复验 --version 失败，回滚旧二进制")
+		daemonLogf("agent 更新后复验 --version 失败，回滚旧二进制")
 		if backup != "" {
 			if err := os.Rename(backup, dest); err != nil {
 				// 保留备份供手动恢复，defer 不得删掉唯一旧版副本
 				keepBackup = true
-				log.Printf("agent 回滚失败（旧版备份保留在 %s）：%v，请手动 mv 回 %s", backup, err, dest)
+				daemonLogf("agent 回滚失败（旧版备份保留在 %s）：%v，请手动 mv 回 %s", backup, err, dest)
 			}
 		} else {
 			os.Remove(dest)
@@ -1020,16 +1032,16 @@ var execSelf = syscall.Exec
 func (d *daemon) daemonAutoUpdate() {
 	agentURL, skip := d.autoUpdateSource()
 	if skip != "" {
-		log.Printf("agent 自动更新跳过：%s", skip)
+		daemonLogf("agent 自动更新跳过：%s", skip)
 		return
 	}
 	updated, msg := updateAgentCore(agentURL, d.paths)
 	if !updated {
-		log.Printf("agent 自动更新检查：%s", msg)
+		daemonLogf("agent 自动更新检查：%s", msg)
 		return
 	}
-	log.Printf("agent 自动更新：%s，exec 新二进制自替换", msg)
+	daemonLogf("agent 自动更新：%s，exec 新二进制自替换", msg)
 	if err := execSelf(d.agentFile(), os.Args, os.Environ()); err != nil {
-		log.Printf("agent 自动更新已替换二进制但 exec 自替换失败：%v；本进程继续运行旧版，下周期重试，也可手动重启 sing-box-agent 服务", err)
+		daemonLogf("agent 自动更新已替换二进制但 exec 自替换失败：%v；本进程继续运行旧版，下周期重试，也可手动重启 sing-box-agent 服务", err)
 	}
 }
