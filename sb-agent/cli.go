@@ -25,10 +25,25 @@ import (
 	"unicode"
 )
 
-const scriptVersion = "v7.27"
+const scriptVersion = "v7.28"
 const fallbackVersion = "1.14.11"
 const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
-const defaultAgentURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sb-agent-linux-{arch}"
+
+// 二进制走 GitHub Release assets（不存仓库）；同目录约定下
+// VERSION/SHA256SUMS 亦为同 release 的 assets，sibling 推导不变。
+const defaultAgentURL = "https://github.com/Maxrxf/sing-box-next/releases/latest/download/sb-agent-linux-{arch}"
+
+// legacyDefaultAgentURL v7.28 前默认源（仓库内二进制，已改走 Release）：
+// 存量 last-args/环境里写死的旧默认值迁移到新默认，自定义源不动。
+const legacyDefaultAgentURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sb-agent-linux-{arch}"
+
+func normalizeAgentURL(u string) string {
+	if u == legacyDefaultAgentURL {
+		return defaultAgentURL
+	}
+	return u
+}
+
 const defaultSNI = "gateway.icloud.com"
 
 var protoNames = []string{"xtls-reality", "hysteria2", "anytls-reality", "tuic", "naive", "snell", "vless-ws-tls"}
@@ -220,7 +235,7 @@ func newApp() *app {
 	a.argoDomain = os.Getenv("ARGO_DOMAIN")
 	a.argoAuth = os.Getenv("ARGO_AUTH")
 	a.agentBinFlag = os.Getenv("SB_AGENT_BIN")
-	a.agentURL = envOr("SB_AGENT_URL", defaultAgentURL)
+	a.agentURL = normalizeAgentURL(envOr("SB_AGENT_URL", defaultAgentURL))
 	a.serverIPOver = os.Getenv("SERVER_IP")
 	a.nodeName = os.Getenv("NODE_NAME")
 	a.clientTemplate = os.Getenv("CLIENT_TEMPLATE")
@@ -1121,6 +1136,7 @@ func (a *app) loadLastArgsFile(path string) {
 	} else {
 		a.savedProtocols = a.protocols
 	}
+	a.agentURL = normalizeAgentURL(a.agentURL)
 	a.loadedPortMap = a.portMap
 	if a.nodeName == "sing-box" {
 		a.nodeName = ""
