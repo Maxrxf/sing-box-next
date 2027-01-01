@@ -4,6 +4,7 @@ package main
 // 安装/更新/卸载/状态/port-map 工具/参数解析/入口。文案与 v6.42 bash 一致。
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -305,6 +306,40 @@ func (a *app) showNodes() int {
 	a.println("==================================================")
 	a.printf(" 节点信息（%s）\n", infoFile)
 	a.println("==================================================")
+	// 订阅链接置顶：最常用，先于协议链接显示
+	lastArgs := filepath.Join(a.configDir, "conf/last-args.conf")
+	if _, err := os.Stat(lastArgs); err == nil {
+		save := a.loadMigrate
+		a.loadMigrate = false
+		a.loadLastArgsFile(lastArgs)
+		a.loadMigrate = save
+		a.deriveStateFromConfig()
+		if a.argo == "true" && a.subscribeArgo == "true" && a.subscribeToken != "" {
+			subDomain := ""
+			if a.argoAuth != "" {
+				subDomain = a.argoDomain
+			} else {
+				b, _ := os.ReadFile(filepath.Join(a.configDir, ".argo-domain"))
+				subDomain = strings.TrimSpace(string(b))
+			}
+			if subDomain != "" {
+				a.printf("订阅链接：https://%s/%s/sub\n", subDomain, a.subscribeToken)
+				a.println("  单链接自动分格式（sing-box 得 JSON，Throne 等得 base64）；手动指定加 ?format=txt|sing-box；含全部凭据，勿外传")
+				if a.dynamicSub == "true" {
+					a.println("  动态订阅：开（用域名/IPv4/IPv6 访问订阅，直连节点地址换成该 Host，ws 不变）")
+				} else {
+					a.println("  动态订阅：关（--dynamic-sub true 或 sb -d 第 13 项开启）")
+				}
+			} else {
+				a.printf("订阅链接：临时隧道域名还没拿到（守护会自动回填），稍后 sb -n 再看，或看隧道日志（Alpine: tail %s/log/argo.log）\n", a.configDir)
+			}
+		} else if a.argo == "true" {
+			a.println("订阅链接：已关闭（sb -d 第 10 项可开启）")
+		} else {
+			a.println("订阅链接：无（Argo 未开启；sb -d 开启 Argo 后自动带上）")
+		}
+		a.println("")
+	}
 	if data, err := os.ReadFile(infoFile); err == nil {
 		fmt.Fprint(a.out, string(data))
 	}
@@ -316,41 +351,6 @@ func (a *app) showNodes() int {
 	if _, err := os.Stat(filepath.Join(a.configDir, "sub/sing-box.json")); err == nil {
 		a.println("")
 		a.printf("完整客户端配置：%s/sub/sing-box.json（外部模板 + 出站注入，含凭据，勿外传）\n", a.configDir)
-	}
-	lastArgs := filepath.Join(a.configDir, "conf/last-args.conf")
-	if _, err := os.Stat(lastArgs); err == nil {
-		save := a.loadMigrate
-		a.loadMigrate = false
-		a.loadLastArgsFile(lastArgs)
-		a.loadMigrate = save
-		a.deriveStateFromConfig()
-		a.println("")
-		if a.argo == "true" && a.subscribeArgo == "true" && a.subscribeToken != "" {
-			subDomain := ""
-			if a.argoAuth != "" {
-				// Json/Token 固定隧道订阅都走固定域名
-				subDomain = a.argoDomain
-			} else {
-				b, _ := os.ReadFile(filepath.Join(a.configDir, ".argo-domain"))
-				subDomain = strings.TrimSpace(string(b))
-			}
-			if subDomain != "" {
-				a.println("订阅链接（经 Argo 隧道，含全部凭据，勿外传）：")
-				a.printf("  订阅（单链接自动分格式：sing-box 客户端得 JSON，Throne 等得 base64）：https://%s/%s/sub\n", subDomain, a.subscribeToken)
-				a.println("  手动指定格式（兜底）：在上面链接后加 ?format=txt|sing-box（txt=明文，sing-box=完整 JSON 配置）")
-				if a.dynamicSub == "true" {
-					a.println("  动态订阅：开（用域名/IPv4/IPv6 访问订阅，直连节点地址换成该 Host，ws 不变）")
-				} else {
-					a.println("  动态订阅：关（--dynamic-sub true 或 sb -d 第 13 项开启）")
-				}
-			} else {
-				a.printf("订阅链接：临时隧道域名还没拿到（守护会自动回填 client-info），稍后 sb -n 再看，或看隧道日志（Alpine: tail %s/log/argo.log）\n", a.configDir)
-			}
-		} else if a.argo == "true" {
-			a.println("订阅链接：已关闭（sb -d 第 10 项可开启）")
-		} else {
-			a.println("订阅链接：无（Argo 未开启；sb -d 开启 Argo 后自动带上）")
-		}
 	}
 	return 0
 }
@@ -469,31 +469,34 @@ func (a *app) changeParams() int {
 		argoLabel = "临时隧道（默认）"
 	}
 	a.println("=== 修改参数（当前生效值，改完重新生成，凭证不变）===")
-	a.printf(" 1. 端口            当前: %s\n", a.portsLabel())
-	a.printf(" 2. SNI             当前: %s\n", strOr(a.sni, "www.microsoft.com"))
 	nodeLabel := a.nodeName
 	if nodeLabel == "" {
 		nodeLabel = "sing-box（旧默认，重新生成时自动生成国旗+主机名）"
 	}
-	a.printf(" 3. 节点名          当前: %s\n", nodeLabel)
 	cdnLabel := strOr(a.cdn, "关")
 	if a.vlessDomain != "" {
 		cdnLabel += "（域名 " + a.vlessDomain + "）"
 	}
-	a.printf(" 4. CDN 优选        当前: %s\n", cdnLabel)
-	a.printf(" 5. Argo 隧道       当前: %s\n", argoLabel)
+	a.println("【协议/端口】")
+	a.printf(" 1. 端口            当前: %s\n", a.portsLabel())
+	a.printf(" 2. SNI             当前: %s\n", strOr(a.sni, "www.microsoft.com"))
+	a.printf(" 3. 节点名          当前: %s\n", nodeLabel)
 	a.printf(" 6. Hy2 混淆        当前: %s\n", strOr(a.hy2Obfs, "gecko"))
 	a.printf(" 7. 服务器 IP       当前: %s（输入 - 恢复自动）\n", strOr(a.serverIP, "自动探测"))
+	a.println("【隧道/订阅】")
+	a.printf(" 4. CDN 优选        当前: %s\n", cdnLabel)
+	a.printf(" 5. Argo 隧道       当前: %s\n", argoLabel)
 	a.printf(" 8. 生成订阅文件    当前: %s\n", strOr(a.subscribe, "true"))
-	a.printf(" 9. 客户端模板      当前: %s\n", strOr(a.clientTemplate, "默认（Maxrxf/client_template）"))
 	a.printf(" 10. 订阅 Argo 访问 当前: %s（随 Argo 隧道对外，可重置 token）\n", onOff(a.subscribeArgo))
+	a.printf(" 13. 动态订阅      当前: %s（按 Host 渲染直连节点地址，适合多 IP/域名）\n", onOff(a.dynamicSub))
+	a.println("【高级】")
+	a.printf(" 9. 客户端模板      当前: %s\n", strOr(a.clientTemplate, "默认（Maxrxf/client_template）"))
+	a.printf(" 11. 流量统计      当前: %s（本地统计，sb -t 查看）\n", onOff(a.stats))
 	if a.hy2Realm == "true" {
 		a.printf(" 12. Hy2 Realm 打洞 当前: 开（%s）（无公网入口/NAT 机器用，与端口跳跃互斥）\n", a.hy2RealmURL)
 	} else {
 		a.println(" 12. Hy2 Realm 打洞 当前: 关（无公网入口/NAT 机器用，与端口跳跃互斥）")
 	}
-	a.printf(" 11. 流量统计      当前: %s（本地统计，sb -t 查看）\n", onOff(a.stats))
-	a.printf(" 13. 动态订阅      当前: %s（按 Host 渲染直连节点地址，适合多 IP/域名）\n", onOff(a.dynamicSub))
 	a.println(" 0. 返回")
 	if !a.askInput("请选择要改的编号: ", "0", nil) {
 		return 0
@@ -1165,6 +1168,35 @@ func isTTY(f *os.File) bool {
 	return err == nil && st.Mode()&os.ModeCharDevice != 0
 }
 
+// menuStatusLine 主菜单顶部一行状态：协议数 | 隧道域名 | 累计流量 | 版本
+func (a *app) menuStatusLine(sbVer string) string {
+	protoCount := 0
+	if data, err := os.ReadFile(a.configFile()); err == nil {
+		var cfg struct {
+			Inbounds []json.RawMessage `json:"inbounds"`
+		}
+		if json.Unmarshal(data, &cfg) == nil {
+			protoCount = len(cfg.Inbounds)
+		}
+	}
+	domain := "无隧道"
+	if b, err := os.ReadFile(filepath.Join(a.configDir, ".argo-domain")); err == nil && strings.TrimSpace(string(b)) != "" {
+		domain = strings.TrimSpace(string(b))
+	}
+	traffic := "流量 -"
+	if data, err := os.ReadFile(filepath.Join(a.configDir, ".stats-state.json")); err == nil {
+		var state statsState
+		if json.Unmarshal(data, &state) == nil {
+			traffic = "累计 " + fmtBytes(float64(state.OffsetUp+state.LastUp+state.OffsetDown+state.LastDown))
+		}
+	}
+	ver := "sing-box 未装"
+	if sbVer != "" {
+		ver = "sing-box v" + sbVer
+	}
+	return fmt.Sprintf(" 状态: %d 协议 | %s | %s | %s / %s", protoCount, domain, traffic, ver, version)
+}
+
 func (a *app) mainMenu() {
 	for {
 		if isTTY(os.Stdout) {
@@ -1198,6 +1230,7 @@ func (a *app) mainMenu() {
 		a.println("======================================================================================================================")
 		a.println("")
 		a.printf(" 版本: %s（七协议）\n", scriptVersion)
+		a.println(a.menuStatusLine(sbVer))
 		a.println(" 系统信息:")
 		a.printf("\t 操作系统: %s\n", osPretty)
 		a.printf("\t 内核: %s\n", strings.TrimSpace(cmdOut("uname", "-r")))
