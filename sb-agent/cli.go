@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-const scriptVersion = "v7.12"
+const scriptVersion = "v7.13"
 const fallbackVersion = "1.14.11"
 const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
 const defaultAgentURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sb-agent-linux-{arch}"
@@ -144,9 +144,26 @@ func envOr(key, def string) string {
 	return def
 }
 
+// validateConfigDir 拒绝浅路径：卸载会 RemoveAll(configDir)，
+// CONFIG_DIR=/、/etc 等误设会删系统目录。至少两级且非系统根目录。
+func validateConfigDir(dir string) string {
+	clean := filepath.Clean(dir)
+	parts := strings.Split(strings.Trim(clean, "/"), "/")
+	bad := clean == "/" || clean == "." || len(parts) < 2
+	switch clean {
+	case "/etc", "/usr", "/var", "/home", "/root", "/opt", "/bin", "/sbin", "/lib", "/boot", "/dev", "/proc", "/sys":
+		bad = true
+	}
+	if bad {
+		fmt.Fprintf(os.Stderr, "[ERROR] CONFIG_DIR=%s 过浅，拒绝使用（卸载会整目录删除）；请用 /etc/sing-box 这类专用目录\n", dir)
+		os.Exit(1)
+	}
+	return clean
+}
+
 func newApp() *app {
 	a := &app{
-		configDir:  envOr("CONFIG_DIR", "/etc/sing-box"),
+		configDir:  validateConfigDir(envOr("CONFIG_DIR", "/etc/sing-box")),
 		sysctlConf: envOr("SYSCTL_CONF", "/etc/sysctl.conf"),
 		binPath:    envOr("SB_BIN_PATH", "/usr/local/bin/sing-box"),
 		logFile:    envOr("SB_LOG_FILE", "/var/log/sing-box-install.log"),
@@ -195,7 +212,7 @@ func (a *app) cloudflaredBin() string { return filepath.Join(a.configDir, "cloud
 
 func (a *app) logLine(w io.Writer, s string) {
 	fmt.Fprintln(w, s)
-	if f, err := os.OpenFile(a.logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+	if f, err := os.OpenFile(a.logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
 		fmt.Fprintln(f, s)
 		f.Close()
 	}
@@ -376,6 +393,10 @@ func protocolsToLetters(list string) string {
 }
 
 func (a *app) validateProtocols(list string) {
+	if strings.TrimSpace(list) == "a" {
+		list = defaultProtocols()
+		a.protocols = list
+	}
 	a.protosArr = nil
 	for _, p := range strings.Split(list, ",") {
 		norm := normalizeProtocol(p)
@@ -821,6 +842,13 @@ func (a *app) loadLastArgsFile(path string) {
 func (a *app) ensureDirs() {
 	for _, d := range []string{"conf", "sub", "cert", "log"} {
 		os.MkdirAll(filepath.Join(a.configDir, d), 0o755)
+	}
+	// 日志可能含 ws path（UUID）等，目录与已有日志收紧到仅 root
+	os.Chmod(filepath.Join(a.configDir, "log"), 0o700)
+	if logs, _ := filepath.Glob(filepath.Join(a.configDir, "log/*.log")); logs != nil {
+		for _, l := range logs {
+			os.Chmod(l, 0o600)
+		}
 	}
 }
 
