@@ -1,12 +1,12 @@
 # sing-box-next
 
-sing-box 七协议安装脚本，基于 [fscarmen/sing-box](https://github.com/fscarmen/sing-box) 的 sing-box.sh 修改（GPL-3.0）。
+sing-box 七协议安装脚本（GPL-3.0）。
 
 只保留七个协议（共用一个 UUID）：xtls-reality（Vision）、hysteria2（gecko 混淆）、tuic、vless-ws-tls（CDN/Argo）、anytls-reality、naive、snell。
 
 ## 特性
 
-- fscarmen 式交互：主菜单、`-l` 极速安装、自定义向导、`sb` 快捷指令
+- 交互：主菜单、`-l` 极速安装、自定义向导、`sb` 快捷指令
 - CF443 系默认端口布局，NAT port-map（共用内网端口共用外网端口）
 - 节点名默认 IP 国旗 emoji + 主机名
 - 完整客户端配置：外部订阅模板（默认 Maxrxf/client_template）+ 出站注入
@@ -49,4 +49,4 @@ cd sb-agent && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o sb-agent .
 
 ## License
 
-GPL-3.0，衍生自 fscarmen/sing-box。
+GPL-3.0。
