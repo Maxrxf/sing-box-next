@@ -1,6 +1,6 @@
 # sing-box-next
 
-sing-box 七协议安装脚本 v7.15（GPL-3.0）。
+sing-box 七协议安装脚本 v7.16（GPL-3.0）。
 
 只保留七个协议（共用一个 UUID）：xtls-reality（Vision）、hysteria2（gecko 混淆）、anytls-reality、tuic、naive、snell、vless-ws-tls（只 Argo + CDN 优选地址，默认优选 openai.com，SNI/Host 为隧道域名；优选失效把连接地址改回隧道域名，sb -d 第 4 项可换优选或关闭）。
 
@@ -22,7 +22,7 @@ sing-box 七协议安装脚本 v7.15（GPL-3.0）。
 - Alpine 强制 OpenRC，systemd 亦支持
 - 配置校验前置：生成后 sing-box check，失败自动回滚；配置备份只留最近 1 个
 - 卸载完全清除，sysctl/防火墙按安装记录零误伤恢复，重装全新凭证
-- 二进制统一下载：GitHub 直连失败自动走镜像 fallback，原子落位；下载先验 SHA256（agent 验仓库 SHA256SUMS，sing-box/cloudflared 验上游 release digest，取不到校验和明确警告后降级），镜像只作传输不作信任源；单文件下载上限 64MB
+- 二进制统一下载：GitHub 直连失败自动走镜像 fallback，原子落位；下载先验 SHA256（agent 验仓库 SHA256SUMS，sing-box/cloudflared 验上游 release digest，取不到校验和即失败（fail-closed，不执行未验证二进制）），镜像只作传输不作信任源；单文件下载上限 64MB
 - Argo Token 经 600 环境文件 TUNNEL_TOKEN 注入，不进服务定义与进程命令行；OpenRC 服务 supervise-daemon 崩溃自动拉起；naive 200 天证书临期守护自动重签并同步订阅；日志文件 600
 
 ## 安装
