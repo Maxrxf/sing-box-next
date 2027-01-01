@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box 安装脚本 v7.17 —— 七个协议
+# sing-box 安装脚本 v7.18 —— 七个协议
 # 菜单/向导/参数/下载/防火墙/sysctl/服务/卸载全在 sb-agent（Go）；本脚本只
 #   探测架构、找到或下载 agent、exec 传参。sb 快捷指令直接指向 agent 二进制。
 #   一行安装：bash <(curl -fsSL https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sing-box-install-optimized.sh) -l
@@ -18,6 +18,12 @@ CONFIG_DIR="${CONFIG_DIR:-/etc/sing-box}"
 case "$CONFIG_DIR" in
     /*) ;;
     *) echo "[ERROR] CONFIG_DIR=$CONFIG_DIR 须为绝对路径的专用目录（如 /etc/sing-box），拒绝相对路径。" >&2; exit 1 ;;
+esac
+# 空格/引号/$/%/反引号/反斜杠拒绝：路径要拼进服务定义与守护 argv，
+# 带这些字符无法可靠引用（与 agent configDirSafe 一致）。
+case "$CONFIG_DIR" in
+    *\ *|*"'"*|*'"'*|*'$'*|*%*|*'`'*|*'\'*)
+        echo "[ERROR] CONFIG_DIR=$CONFIG_DIR 含空格/引号等特殊字符，拒绝使用；请用 /etc/sing-box 这类专用目录。" >&2; exit 1 ;;
 esac
 CONFIG_DIR="${CONFIG_DIR%/}"
 case "$CONFIG_DIR" in
@@ -50,28 +56,94 @@ for ((i = 0; i < ${#args[@]}; i++)); do
     esac
 done
 
+# 下载源 https-only（与 agent 一致，http 拒绝并报错；本地候选命中
+# 时也先把关，避免把 http 地址透传给 agent 后续自动更新）。
+if [[ -n "$AGENT_URL" ]]; then
+    case "$AGENT_URL" in
+        https://*\ *|https://*"'"*|https://*'"'*)
+            echo "[ERROR] sb-agent 下载地址含空格/引号，拒绝：$AGENT_URL" >&2; exit 1 ;;
+        https://?*/*) ;;
+        *) echo "[ERROR] sb-agent 下载地址须为 https://（拒绝明文下载）：$AGENT_URL" >&2; exit 1 ;;
+    esac
+fi
+mirror="${SB_GH_MIRROR-https://gh-proxy.com/}"
+case "$mirror" in ""|none|off|-) mirror="" ;; esac
+if [[ -n "$mirror" ]]; then
+    case "$mirror" in
+        https://?*) ;;
+        *) echo "[WARN] SB_GH_MIRROR=$mirror 非 https，已忽略镜像只走直连（镜像须 https:// 前缀或 none/off 禁用）。" >&2; mirror="" ;;
+    esac
+fi
+
 # 找 agent：--agent-bin > 脚本同目录 > $CONFIG_DIR/sb-agent > PATH
 script_dir=""
 [[ -f "$0" ]] && script_dir=$(cd "$(dirname "$0")" 2>/dev/null && pwd || true)
 candidates=()
-[[ -n "$AGENT_BIN" ]] && candidates+=("$AGENT_BIN")
-[[ -n "$script_dir" ]] && candidates+=("$script_dir/sb-agent-linux-$ARCH" "$script_dir/sb-agent/sb-agent" "$script_dir/sb-agent")
-candidates+=("$CONFIG_DIR/sb-agent")
+candidates_explicit=()
+if [[ -n "$AGENT_BIN" ]]; then candidates+=("$AGENT_BIN"); candidates_explicit+=(1); fi
+if [[ -n "$script_dir" ]]; then
+    candidates+=("$script_dir/sb-agent-linux-$ARCH" "$script_dir/sb-agent/sb-agent" "$script_dir/sb-agent")
+    candidates_explicit+=(0 0 0)
+fi
+candidates+=("$CONFIG_DIR/sb-agent"); candidates_explicit+=(0)
 path_agent=$(command -v sb-agent 2>/dev/null || true)
-[[ -n "$path_agent" ]] && candidates+=("$path_agent")
+if [[ -n "$path_agent" ]]; then candidates+=("$path_agent"); candidates_explicit+=(0); fi
 
-for cand in "${candidates[@]}"; do
+agent_ver_of() {
+    "$1" --version 2>/dev/null | sed -n 's/.*sb-agent v\([0-9][0-9.]*\).*/\1/p' | head -1
+}
+# ver_lt A B：A<B 返回 0（点分数字逐段比）
+ver_lt() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        na = split(a, x, "."); nb = split(b, y, ".")
+        for (i = 1; i <= na || i <= nb; i++) {
+            if (x[i] + 0 != y[i] + 0) exit !(x[i] + 0 < y[i] + 0)
+        }
+        exit 1
+    }'
+}
+# 现有 dest 版本（降级防护基准）：dest 过隐式信任（uid=0、组/其他
+# 不可写）才执行探版。
+dest_ver=""
+dest_bin="$CONFIG_DIR/sb-agent"
+if [[ -f "$dest_bin" && -x "$dest_bin" ]]; then
+    dperm=$(stat -c %a "$dest_bin" 2>/dev/null || stat -f %Lp "$dest_bin" 2>/dev/null || echo "")
+    downer=$(stat -c %u "$dest_bin" 2>/dev/null || stat -f %u "$dest_bin" 2>/dev/null || echo "")
+    if [[ "$downer" == "0" && -n "$dperm" ]] && (( (8#$dperm & 0022) == 0 )); then
+        dest_ver=$(agent_ver_of "$dest_bin")
+    fi
+fi
+
+for ((ci = 0; ci < ${#candidates[@]}; ci++)); do
+    cand="${candidates[ci]}"
+    explicit="${candidates_explicit[ci]}"
     [[ -f "$cand" && -x "$cand" ]] || continue
     # 本机候选/PATH 二进制执行前校验：拒绝 world-writable（防他人可写
-    # 文件被 root 执行），--version 输出须含 sb-agent 标识。
+    # 文件被 root 执行）；隐式候选（脚本同目录/PATH/configDir）另须
+    # 属主 uid=0 且组/其他不可写，只拒 world-writable 不够——非 root
+    # 放的 755 文件同样会被 root 执行并持久化。--agent-bin 显式指定
+    # 除外（用户自担）。--version 输出须含 sb-agent 标识与版本号。
     perm=$(stat -c %a "$cand" 2>/dev/null || stat -f %Lp "$cand" 2>/dev/null || echo "")
     if [[ -n "$perm" ]] && (( (8#$perm & 0002) != 0 )); then
         echo "[WARN] 跳过 world-writable 的 sb-agent 候选 $cand（权限 $perm），请 chmod 755 并确认来源。" >&2
         continue
     fi
-    if "$cand" --version 2>/dev/null | grep -q "sb-agent"; then
-        exec "$cand" "$@"
+    if [[ "$explicit" == "0" ]]; then
+        owner=$(stat -c %u "$cand" 2>/dev/null || stat -f %u "$cand" 2>/dev/null || echo "")
+        if [[ "$owner" != "0" ]] || { [[ -n "$perm" ]] && (( (8#$perm & 0022) != 0 )); }; then
+            echo "[WARN] 跳过非 root 属主/组可写的 sb-agent 候选 $cand（uid ${owner:-未知}，权限 ${perm:-未知}）：隐式候选须 chown root 且 chmod 755，或 --agent-bin 显式指定。" >&2
+            continue
+        fi
     fi
+    cand_ver=$(agent_ver_of "$cand")
+    [[ -n "$cand_ver" ]] || continue
+    # 降级防护：旧脚本同目录/PATH 的旧 agent 不得顶替 configDir 里
+    # 已装的新版（显式 --agent-bin 除外）。
+    if [[ "$explicit" == "0" && -n "$dest_ver" && "$cand" != "$dest_bin" ]] && ver_lt "$cand_ver" "$dest_ver"; then
+        echo "[WARN] 跳过旧版 sb-agent 候选 $cand（v$cand_ver，现有 v$dest_ver 更高，不降级）。" >&2
+        continue
+    fi
+    exec "$cand" "$@"
 done
 
 hint="把 sb-agent-linux-$ARCH 放到脚本同目录，或 --agent-bin <路径> 指定。"
@@ -87,17 +159,11 @@ if [[ -z "$AGENT_URL" ]]; then
     exit 1
 fi
 url="${AGENT_URL//\{arch\}/$ARCH}"
-case "$url" in
-    https://*) ;;
-    *) echo "[ERROR] sb-agent 下载地址须为 https://（拒绝明文下载）：$url" >&2; exit 1 ;;
-esac
 mkdir -p "$CONFIG_DIR" || { echo "[ERROR] 创建 $CONFIG_DIR 失败，请确认权限（root）后重跑。" >&2; exit 1; }
 chmod 700 "$CONFIG_DIR" 2>/dev/null || true
 dest="$CONFIG_DIR/sb-agent"
 tmp=$(mktemp "$CONFIG_DIR/.sb-agent.tmp.XXXXXX") || { echo "[ERROR] 在 $CONFIG_DIR 创建临时文件失败。" >&2; exit 1; }
 trap 'rm -f "$tmp"' EXIT
-mirror="${SB_GH_MIRROR-https://gh-proxy.com/}"
-case "$mirror" in ""|none|off|-) mirror="" ;; esac
 urls=("$url")
 case "$url" in
     https://github.com/*|https://raw.githubusercontent.com/*)
@@ -105,7 +171,13 @@ case "$url" in
 esac
 # 取同目录 SHA256SUMS 验哈希（镜像只作传输）；取不到 fail-closed 拒绝
 expected_sha=""
-sums_url="${url%/*}/SHA256SUMS"
+url_path="${url%%[?#]*}"
+sums_entry="${url_path##*/}"
+if [[ -z "$sums_entry" ]]; then
+    echo "[ERROR] sb-agent 下载地址缺文件名（须形如 https://host/目录/sb-agent-linux-{arch}）：$url" >&2
+    exit 1
+fi
+sums_url="${url_path%/*}/SHA256SUMS"
 sums_urls=("$sums_url")
 case "$sums_url" in
     https://github.com/*|https://raw.githubusercontent.com/*)
@@ -119,13 +191,13 @@ for su in "${sums_urls[@]}"; do
         sums_body=$(wget -qO- --https-only --timeout=15 --tries=2 "$su" 2>/dev/null || true)
     fi
     if [[ -n "$sums_body" ]]; then
-        expected_sha=$(printf '%s\n' "$sums_body" | awk -v n="sb-agent-linux-$ARCH" '$2==n || $2=="*"n {print $1; exit}')
+        expected_sha=$(printf '%s\n' "$sums_body" | awk -v n="$sums_entry" '$2==n || $2=="*"n {print $1; exit}')
         [[ -n "$expected_sha" ]] && break
     fi
 done
 # fail-closed：取不到 SHA256SUMS 校验和即拒绝下载/执行，不降级。
 if [[ -z "$expected_sha" ]]; then
-    echo "[ERROR] 未取得 SHA256SUMS 校验和（$sums_url），拒绝下载未验证的 sb-agent（fail-closed）。" >&2
+    echo "[ERROR] 未取得 SHA256SUMS 校验和（$sums_url 条目 $sums_entry），拒绝下载未验证的 sb-agent（fail-closed）。" >&2
     echo "[ERROR] 修复：检查网络/GitHub 可达性（直连失败会自动试镜像，SB_GH_MIRROR 可换镜像）后重跑；或手动下载 sb-agent-linux-$ARCH 核对 SHA256 后 --agent-bin 指定。$hint" >&2
     exit 1
 fi
