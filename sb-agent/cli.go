@@ -25,7 +25,7 @@ import (
 	"unicode"
 )
 
-const scriptVersion = "v7.18"
+const scriptVersion = "v7.19"
 const fallbackVersion = "1.14.11"
 const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
 const defaultAgentURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sb-agent-linux-{arch}"
@@ -82,6 +82,7 @@ type app struct {
 	derivedShortIDs  map[string]string // xtls/anytls 各自 ShortID（config 读回）
 	derivedObfsPass  string            // Hy2 混淆密码（config 读回）
 	derivedWsPath    string            // ws path（config 读回，旧 path 复用不断链）
+	derivedAnyTLSPad []string          // anytls padding_scheme（config 读回，存量复用不轮换）
 	ports            string
 	portMap          string
 	sni              string
@@ -1000,6 +1001,7 @@ func (a *app) clearDerivedState() {
 	a.configCorrupt, a.configCorruptErr = false, ""
 	a.derivedShortIDs = map[string]string{}
 	a.derivedObfsPass, a.derivedWsPath = "", ""
+	a.derivedAnyTLSPad = nil
 	a.protocols, a.savedProtocols, a.ports = defaultProtocols(), "", ""
 	a.uuidOverride, a.realityPriv, a.realityPub = "", "", ""
 	a.sni = fresh.sni
@@ -1209,6 +1211,19 @@ func (a *app) deriveStateFromConfig() {
 			case string:
 				if validShortID(sid) {
 					a.derivedShortIDs[tag] = sid
+				}
+			}
+		}
+		if tag == "anytls-reality" {
+			if raw, ok := in["padding_scheme"].([]any); ok {
+				var scheme []string
+				for _, v := range raw {
+					if s, ok := v.(string); ok {
+						scheme = append(scheme, s)
+					}
+				}
+				if validAnyTLSPaddingScheme(scheme) {
+					a.derivedAnyTLSPad = scheme // 存量方案复用，不每次轮换
 				}
 			}
 		}
