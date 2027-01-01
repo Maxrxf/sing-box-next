@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
@@ -31,6 +32,15 @@ func runCmd(name string, args ...string) error {
 }
 func cmdOut(name string, args ...string) string {
 	out, _ := exec.Command(name, args...).Output()
+	return string(out)
+}
+
+// cmdOutTimeout 带超时的 cmdOut：验证类调用（新二进制
+// --version 复验）若挂死不能拖死调用方（守护调度器/更新）。
+func cmdOutTimeout(timeout time.Duration, name string, args ...string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	out, _ := exec.CommandContext(ctx, name, args...).Output()
 	return string(out)
 }
 func cmdOK(name string, args ...string) bool {
@@ -194,7 +204,9 @@ func (a *app) checkRoot() {
 	if err := os.MkdirAll(a.configDir, 0o700); err != nil {
 		a.fatalf("", "创建配置目录失败 %s：%v", a.configDir, err)
 	}
-	os.Chmod(a.configDir, 0o700) // 含凭证/订阅 token，目录仅 root
+	if err := os.Chmod(a.configDir, 0o700); err != nil { // 含凭证/订阅 token，目录仅 root
+		a.fatalf("", "配置目录权限收紧失败 %s（应为 700）：%v", a.configDir, err)
+	}
 	os.MkdirAll(filepath.Dir(a.logFile), 0o755)
 	a.ensureDirs()
 	if f, err := os.OpenFile(a.logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
@@ -592,8 +604,12 @@ func (a *app) certSNI() string {
 }
 
 // runOpenssl 跑 openssl 并把失败输出带回（不吞错）。
+// 30s 超时：daemon cert 重签在调度器串行任务里跑，openssl
+// 挂死不能拖死整个调度器（统计/watcher/自愈全停摆）。
 func runOpenssl(args ...string) error {
-	out, err := exec.Command("openssl", args...).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "openssl", args...).CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
 		if len(msg) > 300 {
