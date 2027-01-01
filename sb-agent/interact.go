@@ -42,7 +42,7 @@ Hy2 Realm 打洞默认关（无公网入口/NAT 机器用，--hy2-realm true 开
 
 func (a *app) setArgoTemp() { a.argo, a.argoDomain, a.argoAuth = "true", "", "" }
 func (a *app) setNodeName(v string, manual bool) {
-	a.nodeName, a.nodeManual, a.nodeForceAuto, a.nodeLegacy = v, manual, !manual, false
+	a.nodeName, a.nodeManual, a.nodeForceAuto = v, manual, !manual
 }
 func onOff(v string) string {
 	if v == "true" {
@@ -139,7 +139,7 @@ func (a *app) parseArgs(args []string) (string, string) {
 		}
 		if fresh {
 			a.ports, a.nodeName = "", ""
-			a.nodeManual, a.nodeForceAuto, a.nodeLegacy = false, true, false
+			a.nodeManual, a.nodeForceAuto = false, true
 			a.clientTemplate, a.agentURL, a.subscribeToken = "", "", ""
 			a.subscribeArgo, a.dynamicSub, a.autoUpdate, a.stats, a.statsSecret = "true", "false", "false", "true", ""
 			a.hy2Realm, a.hy2RealmID = "false", ""
@@ -185,19 +185,14 @@ func (a *app) parseArgs(args []string) (string, string) {
 			continue
 		}
 		switch {
-		case arg == "--port" || strings.HasPrefix(arg, "--port=") ||
-			arg == "--dual-443" || strings.HasPrefix(arg, "--dual-443=") ||
-			arg == "--port-layout" || strings.HasPrefix(arg, "--port-layout="):
-			a.errf("旧端口参数 %s 已移除：端口默认 CF443系，手动指定请用 --ports（与协议顺序对齐，空位=默认）", arg)
-			os.Exit(1)
 		case arg == "--ports":
 			a.ports, a.cliPortsSet = need(i), true
 			i++
 		case arg == "--protocol" || arg == "--protocols":
 			a.protocols = need(i)
 			i++
-		case arg == "--non-interactive" || arg == "--fresh":
-			// 兼容保留：--fresh 已在上方处理，--non-interactive 无实际作用
+		case arg == "--fresh":
+			// 已在上方处理
 		case arg == "--server-ip":
 			a.serverIPOver, a.serverIP = need(i), need(i)
 			i++
@@ -254,9 +249,6 @@ func (a *app) parseArgs(args []string) (string, string) {
 			a.forceConfig = true
 		case arg == "--full":
 			a.nodesFull = true
-		case arg == "-f" || arg == "--config-file":
-			a.errf("-f 配置文件安装方式已移除，请用主菜单、setup 向导或命令行参数")
-			os.Exit(1)
 		case arg == "-h" || arg == "--help":
 			a.printUsage()
 			os.Exit(0)
@@ -302,7 +294,6 @@ func (a *app) installSbShortcut() {
 }
 func (a *app) removeSbShortcut() {
 	os.Remove(a.sbPath)
-	os.Remove(filepath.Join(a.configDir, "sb.sh"))
 }
 
 func (a *app) showNodes() int {
@@ -319,12 +310,7 @@ func (a *app) showNodes() int {
 	a.printf(" 节点信息（%s）\n", infoFile)
 	a.println("==================================================")
 	// 订阅链接置顶：最常用，先于协议链接显示
-	lastArgs := filepath.Join(a.configDir, "conf/last-args.conf")
-	if _, err := os.Stat(lastArgs); err == nil {
-		save := a.loadMigrate
-		a.loadMigrate = false
-		a.loadLastArgsFile(lastArgs)
-		a.loadMigrate = save
+	if a.loadLastArgsIfExists() {
 		a.deriveStateFromConfig()
 		if a.argo == "true" && a.subscribeArgo == "true" && a.subscribeToken != "" {
 			subDomain := ""
@@ -1411,7 +1397,7 @@ func (a *app) doInstall() {
 	if _, err := os.Stat(a.configFile()); err != nil {
 		needGen = true
 	}
-	if a.forceConfig || a.argo == "true" || a.nodeLegacy || a.nodeManual || a.nodeForceAuto {
+	if a.forceConfig || a.argo == "true" || a.nodeManual || a.nodeForceAuto {
 		needGen = true
 	}
 	if a.stats == "true" {
@@ -1661,7 +1647,6 @@ func (a *app) doStatus() {
 // runCLI 入口分发，返回退出码
 func runCLI(args []string) int {
 	a := newApp()
-	a.ensureLayout()
 	cmd, statsAction := a.parseArgs(args)
 	switch cmd {
 	case "menu":
