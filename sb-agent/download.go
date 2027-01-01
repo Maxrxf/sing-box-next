@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -70,24 +69,124 @@ func maxVersion(vs []string) string {
 	return vs[len(vs)-1]
 }
 
-var (
-	atomTagRe    = regexp.MustCompile(`releases/tag/v([0-9][^"<]*)`)
-	apiTagRe     = regexp.MustCompile(`"tag_name":\s*"v([^"]*)"`)
-	stableVerRe  = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
-	anyVerRe     = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`)
-	versionNumRe = regexp.MustCompile(`[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?`)
-)
+// validVersionParts ^[0-9]+(\.[0-9]+){parts-1}(-[0-9A-Za-z.-]+)?$
+// （suffix=false 时无后缀组，即 stable 版/脚本版形态）。
+func validVersionParts(s string, parts int, suffix bool) bool {
+	i := 0
+	for part := 0; part < parts; part++ {
+		start := i
+		for i < len(s) && isDigitB(s[i]) {
+			i++
+		}
+		if i == start {
+			return false
+		}
+		if part < parts-1 {
+			if i >= len(s) || s[i] != '.' {
+				return false
+			}
+			i++
+		}
+	}
+	if i == len(s) {
+		return true
+	}
+	return suffix && s[i] == '-' && charsetOK(s[i+1:], ".-", 1, -1)
+}
+
+// scanVersionNum [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)? 首个匹配
+func scanVersionNum(s string) string {
+	for i := 0; i < len(s); i++ {
+		if !isDigitB(s[i]) {
+			continue
+		}
+		j, ok := i, true
+		for part := 0; part < 3; part++ {
+			start := j
+			for j < len(s) && isDigitB(s[j]) {
+				j++
+			}
+			if j == start {
+				ok = false
+				break
+			}
+			if part < 2 {
+				if j >= len(s) || s[j] != '.' {
+					ok = false
+					break
+				}
+				j++
+			}
+		}
+		if !ok {
+			continue
+		}
+		if j < len(s) && s[j] == '-' {
+			k := j + 1
+			for k < len(s) && (isAlnumB(s[k]) || s[k] == '.' || s[k] == '-') {
+				k++
+			}
+			if k > j+1 {
+				j = k
+			}
+		}
+		return s[i:j]
+	}
+	return ""
+}
+
+// atomTags releases/tag/v([0-9][^"<]*) 全部捕获（匹配间不重叠）
+func atomTags(body string) []string {
+	const prefix = "releases/tag/v"
+	var res []string
+	for from := 0; ; {
+		i := strings.Index(body[from:], prefix)
+		if i < 0 {
+			return res
+		}
+		i += from
+		start := i + len(prefix)
+		if start >= len(body) || !isDigitB(body[start]) {
+			from = i + 1
+			continue
+		}
+		end := start + 1
+		for end < len(body) && body[end] != '"' && body[end] != '<' {
+			end++
+		}
+		res = append(res, body[start:end])
+		from = end
+	}
+}
+
+// apiTags "tag_name":\s*"v([^"]*)" 全部捕获（匹配间不重叠）
+func apiTags(body string) []string {
+	const prefix = `"tag_name":`
+	var res []string
+	for from := 0; ; {
+		i := strings.Index(body[from:], prefix)
+		if i < 0 {
+			return res
+		}
+		i += from
+		j := skipWS(body, i+len(prefix))
+		if j+1 < len(body) && body[j] == '"' && body[j+1] == 'v' {
+			if k := strings.IndexByte(body[j+2:], '"'); k >= 0 {
+				res = append(res, body[j+2:j+2+k])
+				from = j + 2 + k + 1
+				continue
+			}
+		}
+		from = i + 1
+	}
+}
 
 func (a *app) atomVersions(stableOnly bool) []string {
 	body := a.httpGet("https://github.com/SagerNet/sing-box/releases.atom", 10*time.Second)
-	re := anyVerRe
-	if stableOnly {
-		re = stableVerRe
-	}
 	var out []string
-	for _, m := range atomTagRe.FindAllStringSubmatch(body, -1) {
-		if re.MatchString(m[1]) {
-			out = append(out, m[1])
+	for _, v := range atomTags(body) {
+		if validVersionParts(v, 3, !stableOnly) {
+			out = append(out, v)
 		}
 	}
 	return out
@@ -100,17 +199,17 @@ func (a *app) latestVersion(stableOnly bool) string {
 	}
 	if stableOnly {
 		body := a.httpGet("https://api.github.com/repos/SagerNet/sing-box/releases/latest", 15*time.Second)
-		if m := apiTagRe.FindStringSubmatch(body); m != nil && stableVerRe.MatchString(m[1]) {
-			return m[1]
+		if tags := apiTags(body); len(tags) > 0 && validVersionParts(tags[0], 3, false) {
+			return tags[0]
 		}
 		a.warnf("atom 和 API 都抓不到最新稳定版，用 fallback：v%s", fallbackVersion)
 		return fallbackVersion
 	}
 	body := a.httpGet("https://api.github.com/repos/SagerNet/sing-box/releases?per_page=20", 15*time.Second)
 	var out []string
-	for _, m := range apiTagRe.FindAllStringSubmatch(body, -1) {
-		if anyVerRe.MatchString(m[1]) {
-			out = append(out, m[1])
+	for _, v := range apiTags(body) {
+		if validVersionParts(v, 3, true) {
+			out = append(out, v)
 		}
 	}
 	return maxVersion(out)
@@ -123,7 +222,7 @@ func (a *app) installedVersion() string {
 	}
 	out := cmdOut(a.binPath, "version")
 	first := strings.SplitN(out, "\n", 2)[0]
-	if m := versionNumRe.FindString(first); m != "" {
+	if m := scanVersionNum(first); m != "" {
 		return m
 	}
 	return ""
@@ -607,12 +706,12 @@ func parseVersionFile(body string) (string, string) {
 		return "", ""
 	}
 	script := strings.TrimPrefix(fields[0], "v")
-	if !regexp.MustCompile(`^[0-9]+\.[0-9]+$`).MatchString(script) {
+	if !validVersionParts(script, 2, false) {
 		return "", "" // 畸形版本不参与比较，防每日重复下载重启
 	}
 	agent := ""
 	for _, f := range fields[1:] {
-		if strings.HasPrefix(f, "v") && versionNumRe.FindString(f) == strings.TrimPrefix(f, "v") {
+		if strings.HasPrefix(f, "v") && scanVersionNum(f) == strings.TrimPrefix(f, "v") {
 			agent = f
 		}
 	}
@@ -764,7 +863,7 @@ func downloadAgentBinary(agentURL, dest, wantAgentVer string) bool {
 		}
 		// 降级防护：下载到的版本低于现有 dest 不覆盖
 		if destVer != "" {
-			if got := versionNumRe.FindString(out); got == "" ||
+			if got := scanVersionNum(out); got == "" ||
 				versionCompare(got, strings.TrimPrefix(destVer, "v")) < 0 {
 				log.Printf("agent 更新拒绝降级：下载版 %s 低于现有 %s（%s），现有二进制未动", got, destVer, dest)
 				return false
