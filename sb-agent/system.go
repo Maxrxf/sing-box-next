@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -19,33 +20,83 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
 
 // 平台层：命令执行、安全 HTTP 客户端、原子写、系统/架构检测、依赖安装。
 
+// runCmd 前台执行（包管理/check/服务重启）：10 分钟上限防挂死持
+// CLI 锁，DEBIAN_FRONTEND 防 dpkg conffile 交互提问卡住 install。
 func runCmd(name string, args ...string) error {
-	c := exec.Command(name, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	c := exec.CommandContext(ctx, name, args...)
 	c.Stdout, c.Stderr, c.Stdin = os.Stdout, os.Stderr, os.Stdin
+	c.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
+	c.WaitDelay = 5 * time.Second
 	return c.Run()
 }
-func cmdOut(name string, args ...string) string {
-	out, _ := exec.Command(name, args...).Output()
-	return string(out)
+
+// limitedBuffer 截断保存子进程输出（超限丢弃后续，防狂输出吃内存）。
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
 }
 
-// cmdOutTimeout 带超时的 cmdOut：验证类调用（新二进制
-// --version 复验）若挂死不能拖死调用方（守护调度器/更新）。
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if room := b.max - b.buf.Len(); room > 0 {
+		if len(p) > room {
+			b.buf.Write(p[:room])
+		} else {
+			b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+// cmdOut 捕获输出：30 秒超时 + 1MB 上限。验证/探测类调用挂死或
+// 狂输出不能拖死调用方（曾无超时无界，候选二进制可挂死整个 CLI）。
+func cmdOut(name string, args ...string) string {
+	return cmdOutTimeout(30*time.Second, name, args...)
+}
+
+// cmdOutTimeout 带超时的 cmdOut（新二进制 --version 复验等）。
 func cmdOutTimeout(timeout time.Duration, name string, args ...string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	out, _ := exec.CommandContext(ctx, name, args...).Output()
-	return string(out)
+	c := exec.CommandContext(ctx, name, args...)
+	out := &limitedBuffer{max: 1 << 20}
+	c.Stdout = out
+	c.WaitDelay = 5 * time.Second
+	_ = c.Run()
+	return out.buf.String()
 }
+
+// cmdOK 只看退出码：60 秒超时（systemctl enable --now 等服务
+// 操作留足），输出丢弃；WaitDelay 防孙进程占管道不 EOF。
 func cmdOK(name string, args ...string) bool {
-	return exec.Command(name, args...).Run() == nil
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	c := exec.CommandContext(ctx, name, args...)
+	c.WaitDelay = 5 * time.Second
+	return c.Run() == nil
 }
+
+// cmdCombined 合并 stdout+stderr 捕获：超时 + 1MB 上限（check/
+// status/openssl/重启命令等裸 exec 统一走这里，不无界不挂死）。
+func cmdCombined(timeout time.Duration, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	c := exec.CommandContext(ctx, name, args...)
+	out := &limitedBuffer{max: 1 << 20}
+	c.Stdout, c.Stderr = out, out
+	c.WaitDelay = 5 * time.Second
+	err := c.Run()
+	return out.buf.Bytes(), err
+}
+
 func lookPath(name string) bool {
 	_, err := exec.LookPath(name)
 	return err == nil
@@ -279,7 +330,7 @@ func isMusl() bool {
 	if len(matches) > 0 {
 		return true
 	}
-	out, _ := exec.Command("ldd", "--version").CombinedOutput()
+	out, _ := cmdCombined(10*time.Second, "ldd", "--version")
 	return strings.Contains(strings.ToLower(string(out)), "musl")
 }
 
@@ -352,8 +403,12 @@ func (a *app) stateAppend(line string) {
 	if _, err := fmt.Fprintln(f, line); err != nil {
 		a.warnf("安装状态记录写入失败（%s）：%v，卸载时可能无法精确恢复 sysctl/防火墙", a.installStateFile(), err)
 	}
-	f.Close()
-	os.Chmod(a.installStateFile(), 0o600)
+	if err := f.Close(); err != nil {
+		a.warnf("安装状态记录落盘失败（%s）：%v，卸载时可能无法精确恢复 sysctl/防火墙", a.installStateFile(), err)
+	}
+	if err := os.Chmod(a.installStateFile(), 0o600); err != nil {
+		a.warnf("安装状态记录权限收紧失败（%s）：%v", a.installStateFile(), err)
+	}
 }
 func (a *app) recordSysctlState() {
 	if a.stateRecorded("sysctl|") {
@@ -409,18 +464,22 @@ func (a *app) optimizeSystem() {
 	a.recordSysctlState()
 	data, _ := os.ReadFile(a.sysctlConf)
 	content := string(data)
-	if !strings.Contains(content, "net.core.default_qdisc=fq") {
-		var add strings.Builder
-		for i, kv := range sysctlPairs {
-			if !sysctlPairRes[i].MatchString(content) {
-				fmt.Fprintf(&add, "%s=%s\n", kv.key, kv.val)
-			}
+	// 逐项判缺失（注释行不算已设置）：曾以 qdisc 子串短路整组，
+	// 只有 qdisc 或注释行时其余 5 项全被跳过。
+	var add strings.Builder
+	for i, kv := range sysctlPairs {
+		if !sysctlPairRes[i].MatchString(content) {
+			fmt.Fprintf(&add, "%s=%s\n", kv.key, kv.val)
 		}
+	}
+	if add.Len() > 0 {
 		if f, err := os.OpenFile(a.sysctlConf, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0o644); err == nil {
 			if _, err := f.WriteString(add.String()); err != nil {
 				a.warnf("写入 %s 失败：%v，BBR 等优化项可能未生效", a.sysctlConf, err)
 			}
-			f.Close()
+			if err := f.Close(); err != nil {
+				a.warnf("关闭 %s 失败：%v，BBR 等优化项可能未落盘", a.sysctlConf, err)
+			}
 		} else {
 			a.warnf("打开 %s 失败：%v，BBR 等优化项未写入", a.sysctlConf, err)
 		}
@@ -520,22 +579,34 @@ func (a *app) openProtocolFirewall(proto string, port int) {
 func (a *app) clearHoppingRedirect() {
 	state := a.hoppingStateFile()
 	data, err := os.ReadFile(state)
-	if err == nil {
-		fields := strings.Fields(string(data))
-		if len(fields) == 2 {
-			rng, port := fields[0], fields[1]
-			for _, cmd := range []string{"iptables", "ip6tables"} {
-				if !lookPath(cmd) {
-					continue
-				}
-				for cmdOK(cmd, "-t", "nat", "-C", "PREROUTING", "-p", "udp", "--dport", rng, "-m", "comment", "--comment", "sing-box-hy2-hopping", "-j", "REDIRECT", "--to-ports", port) {
-					if !cmdOK(cmd, "-t", "nat", "-D", "PREROUTING", "-p", "udp", "--dport", rng, "-m", "comment", "--comment", "sing-box-hy2-hopping", "-j", "REDIRECT", "--to-ports", port) {
-						break
-					}
-				}
+	if err != nil {
+		return
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) != 2 || !hoppingRe.MatchString(fields[0]) || !vPort(fields[1]) {
+		// 内容损坏：不把未校验字段拼进 iptables argv；状态文件
+		// 保留并警告，人工核对后删（规则可能仍在）。
+		a.warnf("端口跳跃状态文件内容异常（%s），未清理 nat 规则，请人工核对 iptables -t nat 后删除该文件", state)
+		return
+	}
+	rng, port := fields[0], fields[1]
+	cleared := true
+	for _, cmd := range []string{"iptables", "ip6tables"} {
+		if !lookPath(cmd) {
+			continue
+		}
+		for cmdOK(cmd, "-t", "nat", "-C", "PREROUTING", "-p", "udp", "--dport", rng, "-m", "comment", "--comment", "sing-box-hy2-hopping", "-j", "REDIRECT", "--to-ports", port) {
+			if !cmdOK(cmd, "-t", "nat", "-D", "PREROUTING", "-p", "udp", "--dport", rng, "-m", "comment", "--comment", "sing-box-hy2-hopping", "-j", "REDIRECT", "--to-ports", port) {
+				cleared = false
+				break
 			}
 		}
+	}
+	if cleared {
 		os.Remove(state)
+	} else {
+		// 删规则失败保留状态文件，下次生成/卸载还能再清，不丢记录。
+		a.warnf("端口跳跃 nat 规则删除失败，状态文件保留（%s）供下次清理", state)
 	}
 }
 
@@ -607,9 +678,7 @@ func (a *app) certSNI() string {
 // 30s 超时：daemon cert 重签在调度器串行任务里跑，openssl
 // 挂死不能拖死整个调度器（统计/watcher/自愈全停摆）。
 func runOpenssl(args ...string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "openssl", args...).CombinedOutput()
+	out, err := cmdCombined(30*time.Second, "openssl", args...)
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
 		if len(msg) > 300 {
@@ -791,19 +860,30 @@ func implicitCandidateTrusted(st os.FileInfo) bool {
 
 // agentVersionOf 读二进制 --version 的 agent 版（"vX.Y.Z"）；
 // 不是 sb-agent/读不到返回空。执行前调用方须先过信任校验。
+// agentVerCache 同一二进制（path+size+mtime）只探版一次：
+// resolve 一次曾把同一文件执行最多 4 遍。
+var agentVerCache sync.Map
+
 func agentVersionOf(path string) string {
 	st, err := os.Stat(path)
 	if err != nil || !st.Mode().IsRegular() || st.Mode()&0o111 == 0 {
 		return ""
 	}
-	out := cmdOut(path, "--version")
-	if !strings.Contains(out, "sb-agent") {
-		return ""
+	key := fmt.Sprintf("%s|%d|%d", path, st.Size(), st.ModTime().UnixNano())
+	if v, ok := agentVerCache.Load(key); ok {
+		return v.(string)
 	}
-	if v := versionNumRe.FindString(out); v != "" {
-		return "v" + v
+	ver := ""
+	// 只认首行 "sb-agent vX.Y.Z"（--version 实际输出），任意位置
+	// 含 sb-agent+版本号的无关输出不认，防降级基准被污染。
+	out := cmdOutTimeout(10*time.Second, path, "--version")
+	if line, _, _ := strings.Cut(out, "\n"); strings.HasPrefix(strings.TrimSpace(line), "sb-agent ") {
+		if v := versionNumRe.FindString(line); v != "" {
+			ver = "v" + v
+		}
 	}
-	return ""
+	agentVerCache.Store(key, ver)
+	return ver
 }
 
 func (a *app) resolveAgentMode() {
