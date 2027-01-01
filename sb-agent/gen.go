@@ -43,7 +43,6 @@ type genParams struct {
 	Hy2RealmToken   string
 	Hy2RealmID      string
 	Hy2RealmSTUN    string
-	ArgoEnabled     bool
 	ArgoType        string
 	ArgoDomainEff   string
 	CDNPort         int
@@ -82,33 +81,33 @@ func generate(p *genParams, dir string) error {
 		return err
 	}
 	g := &genOut{p: p, dir: dir, outbounds: map[string][]any{}}
-	for i, pr := range p.Protocols {
+	for _, pr := range p.Protocols {
 		if !pr.Enabled {
 			continue
 		}
-		if err := g.genOne(i, pr); err != nil {
+		if err := g.genOne(pr); err != nil {
 			return err
 		}
 	}
 	return g.writeGenExtras()
 }
 
-func (g *genOut) genOne(i int, pr genProto) error {
+func (g *genOut) genOne(pr genProto) error {
 	switch pr.Name {
 	case "xtls-reality":
-		return g.xtls(i, pr)
+		return g.xtls(pr)
 	case "hysteria2":
-		return g.hy2(i, pr)
+		return g.hy2(pr)
 	case "tuic":
-		return g.tuic(i, pr)
+		return g.tuic(pr)
 	case "vless-ws-tls":
-		return g.ws(i, pr)
+		return g.ws()
 	case "anytls-reality":
-		return g.anytls(i, pr)
+		return g.anytls(pr)
 	case "naive":
-		return g.naive(i, pr)
+		return g.naive(pr)
 	case "snell":
-		return g.snell(i, pr)
+		return g.snell(pr)
 	}
 	return fmt.Errorf("未知协议 %s", pr.Name)
 }
@@ -172,7 +171,7 @@ func (g *genOut) argoServer() string {
 	return "TRY_CLOUDFLARE_WS"
 }
 
-func (g *genOut) xtls(i int, pr genProto) error {
+func (g *genOut) xtls(pr genProto) error {
 	p := g.p
 	g.addInbound(map[string]any{
 		"type": "vless", "tag": "xtls-reality", "listen": "::", "listen_port": pr.Port,
@@ -205,7 +204,7 @@ func splitNonEmpty(s string) []string {
 	return out
 }
 
-func (g *genOut) hy2(i int, pr genProto) error {
+func (g *genOut) hy2(pr genProto) error {
 	p := g.p
 	in := map[string]any{
 		"type": "hysteria2", "tag": "hysteria2", "listen": "::", "listen_port": pr.Port,
@@ -279,7 +278,7 @@ func (g *genOut) hy2(i int, pr genProto) error {
 	return nil
 }
 
-func (g *genOut) tuic(i int, pr genProto) error {
+func (g *genOut) tuic(pr genProto) error {
 	p := g.p
 	g.addInbound(map[string]any{
 		"type": "tuic", "tag": "tuic", "listen": "::", "listen_port": pr.Port,
@@ -302,7 +301,7 @@ func (g *genOut) tuic(i int, pr genProto) error {
 	return nil
 }
 
-func (g *genOut) ws(i int, pr genProto) error {
+func (g *genOut) ws() error {
 	p := g.p
 	// ws 只留 Argo：入站听回环 18081，cloudflared 回源；连接地址默认 CDN 优选
 	// （SNI/Host=隧道域名），--cdn off 时地址即隧道域名
@@ -348,7 +347,7 @@ func (g *genOut) ws(i int, pr genProto) error {
 	return nil
 }
 
-func (g *genOut) anytls(i int, pr genProto) error {
+func (g *genOut) anytls(pr genProto) error {
 	p := g.p
 	g.addInbound(map[string]any{
 		"type": "anytls", "tag": "anytls-reality", "listen": "::", "listen_port": pr.Port,
@@ -383,7 +382,7 @@ func jqURI(s string) string {
 	return b.String()
 }
 
-func (g *genOut) naive(i int, pr genProto) error {
+func (g *genOut) naive(pr genProto) error {
 	p := g.p
 	g.addInbound(map[string]any{
 		"type": "naive", "tag": "naive", "listen": "::", "listen_port": pr.Port,
@@ -422,7 +421,7 @@ func (g *genOut) naive(i int, pr genProto) error {
 	return nil
 }
 
-func (g *genOut) snell(i int, pr genProto) error {
+func (g *genOut) snell(pr genProto) error {
 	p := g.p
 	g.addInbound(map[string]any{
 		"type": "snell", "tag": "snell", "listen": "::", "listen_port": pr.Port,
