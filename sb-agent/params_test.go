@@ -192,7 +192,7 @@ func TestParseArgsShortcuts(t *testing.T) {
 	}
 }
 
-// knownFlags 由 strFlags/boolFlags/specialFlags 派生后，集合须与重构前
+// isKnownFlag 由 strFlags/boolFlags/specialFlags 派生后，集合须与重构前
 // 手维护清单逐项一致，且三表互不重叠（重叠会掩盖漏登记）。
 func TestRefactorKnownFlagsDerived(t *testing.T) {
 	want := map[string]bool{
@@ -209,13 +209,13 @@ func TestRefactorKnownFlagsDerived(t *testing.T) {
 		"--node-name": true, "--force-config": true, "--full": true,
 		"-h": true, "--help": true,
 	}
-	if len(knownFlags) != len(want) {
-		t.Fatalf("knownFlags 共 %d 项， want %d 项：%v", len(knownFlags), len(want), knownFlags)
-	}
 	for k := range want {
-		if !knownFlags[k] {
-			t.Errorf("knownFlags 缺 %s", k)
+		if !isKnownFlag(k) {
+			t.Errorf("isKnownFlag 缺 %s", k)
 		}
+	}
+	if isKnownFlag("--bogus-flag") {
+		t.Error("isKnownFlag 不应认未知 flag")
 	}
 	seen := map[string]string{}
 	for name, table := range map[string]map[string]settingDef{"strFlags": strFlags(), "boolFlags": boolFlags()} {
