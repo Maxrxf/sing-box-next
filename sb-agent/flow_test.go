@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"encoding/base64"
 	"fmt"
 	"os"
@@ -20,7 +19,7 @@ import (
 func feedApp(t *testing.T, input string) *app {
 	t.Helper()
 	a := testApp(t)
-	a.in = bufio.NewReader(strings.NewReader(input))
+	a.in = newLineReader(strings.NewReader(input))
 	a.countryDetected, a.countryCode = true, "JP" // 不走网络探测
 	a.binPath = filepath.Join(a.configDir, "no-sing-box")
 	a.systemdDir = filepath.Join(a.configDir, "systemd")
@@ -1112,7 +1111,7 @@ func TestChangeParamsBatchApplyOnce(t *testing.T) {
 	if !a.generateConfig() {
 		t.Fatalf("initial generate failed: %s", a.errOut)
 	}
-	a.in = bufio.NewReader(strings.NewReader("2\nnew.example.com\n6\nsalamander\n0\n"))
+	a.in = newLineReader(strings.NewReader("2\nnew.example.com\n6\nsalamander\n0\n"))
 	if code := a.changeParams(); code != 0 {
 		t.Fatalf("batch apply code=%d out:\n%s err:\n%s", code, outStr(a), a.errOut)
 	}
