@@ -24,6 +24,7 @@ type genInfo struct {
 	SubscribeToken    string
 	DynamicSub        bool
 	ArgoFlag          bool
+	WarpEnabled       bool
 	SubscribeArgo     bool
 	AlpineNote        string
 }
@@ -213,7 +214,13 @@ func (g *genOut) assembleServerConfig() error {
 	root := jObj{
 		{"log", jObj{{"level", "warn"}, {"timestamp", true}}},
 		{"inbounds", inbounds},
-		{"outbounds", []any{jObj{{"type", "direct"}, {"tag", "direct"}}}},
+	}
+	if g.p.Warp != nil {
+		root = append(root, jPair{"endpoints", []any{warpEndpointObj(g.p.Warp)}})
+	}
+	root = append(root, jPair{"outbounds", []any{jObj{{"type", "direct"}, {"tag", "direct"}}}})
+	if g.p.Warp != nil {
+		root = append(root, jPair{"route", warpRouteObj()})
 	}
 	if g.p.StatsEnabled {
 		root = append(root, jPair{"experimental", jObj{
@@ -259,6 +266,11 @@ func (g *genOut) assembleInfo(linksText string) string {
 		fmt.Fprintf(&b, "Argo 隧道：开（类型：%s，域名：%s）\n", p.ArgoType, domain)
 	} else {
 		b.WriteString("Argo 隧道：关\n")
+	}
+	if in.WarpEnabled {
+		b.WriteString("WARP 出站：开（流媒体+AI 远程规则集分流走 WARP，其余直连；sb -d 第 15 项可关/重新注册）\n")
+	} else {
+		b.WriteString("WARP 出站：关（--warp true 或 sb -d 第 15 项开启）\n")
 	}
 	if p.StatsEnabled {
 		fmt.Fprintf(&b, "流量统计：开（sb -t 查看，sb -t reset 重置；本地 API 127.0.0.1:%d，纯本地不上报）\n", p.StatsPort)
