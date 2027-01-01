@@ -771,7 +771,7 @@ func downloadAgentBinary(agentURL, dest, wantAgentVer string) bool {
 			}
 		}()
 	}
-	a := &app{out: os.Stdout, errOut: os.Stderr, logFile: os.DevNull}
+	a := &app{runtimeState: runtimeState{out: os.Stdout, errOut: os.Stderr, logFile: os.DevNull}}
 	if !a.downloadBinarySHA(url, dest, verify, sha) {
 		return false
 	}
@@ -794,14 +794,14 @@ func downloadAgentBinary(agentURL, dest, wantAgentVer string) bool {
 // updateAgentCore 检查并（有新版时）更新；返回 (已更新, 错误说明)。
 // 全程持 .agent-update.lock 独占锁：守护周期检查与手动
 // update-agent 并发时后到者直接报忙，不双写替换二进制。
-func updateAgentCore(agentURL, configDir string) (bool, string) {
+func updateAgentCore(agentURL string, p paths) (bool, string) {
 	if err := validateHTTPSURL(agentURL); err != nil {
 		return false, fmt.Sprintf("agent 下载地址非法：%v", err)
 	}
-	if err := os.MkdirAll(configDir, 0o700); err != nil {
-		return false, fmt.Sprintf("创建配置目录失败 %s：%v", configDir, err)
+	if err := os.MkdirAll(p.configDir, 0o700); err != nil {
+		return false, fmt.Sprintf("创建配置目录失败 %s：%v", p.configDir, err)
 	}
-	lock, err := tryFlockFile(filepath.Join(configDir, ".agent-update.lock"), 0)
+	lock, err := tryFlockFile(p.agentUpdateLockFile(), 0)
 	if err != nil {
 		return false, "已有 agent 更新在进行（守护自动更新或另一个 sb update-agent），稍后重试"
 	}
@@ -814,7 +814,7 @@ func updateAgentCore(agentURL, configDir string) (bool, string) {
 	if versionCompare(remote, cur) <= 0 {
 		return false, fmt.Sprintf("已是最新版 %s（Release v%s）", scriptVersion, remote)
 	}
-	dest := filepath.Join(configDir, "sb-agent")
+	dest := p.agentFile()
 	if !downloadAgentBinary(agentURL, dest, wantAgent) {
 		return false, fmt.Sprintf("下载/校验新版 v%s 失败，现有二进制未动", remote)
 	}
@@ -836,7 +836,7 @@ func (a *app) doUpdateAgent() int {
 		return 1
 	}
 	a.infof("当前 %s（%s），检查 Release 最新版...", scriptVersion, version)
-	updated, msg := updateAgentCore(a.agentURL, a.configDir)
+	updated, msg := updateAgentCore(a.agentURL, a.paths)
 	if !updated {
 		if strings.HasPrefix(msg, "已是最新版") {
 			a.logf("%s", msg)
@@ -877,9 +877,9 @@ func startDaemonRestart() error {
 // 拉起 detached 重启命令再退出本进程，由 init 用新二进制拉起。
 // 重启命令拉起失败则不退出：旧进程继续跑，下周期检查会重试
 // （运行版仍低于远端，不会被误判已最新）。
-func daemonAutoUpdate() {
+func (d *daemon) daemonAutoUpdate() {
 	agentURL := normalizeAgentURL(envOr("SB_AGENT_URL", defaultAgentURL))
-	updated, msg := updateAgentCore(agentURL, cfg.configDir)
+	updated, msg := updateAgentCore(agentURL, d.paths)
 	if !updated {
 		log.Printf("agent 自动更新检查：%s", msg)
 		return
