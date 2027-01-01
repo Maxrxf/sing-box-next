@@ -42,6 +42,28 @@ jobs:
           go vet -tags nethttpomithttp2 -gcflags=-l .
           go test -tags nethttpomithttp2 -gcflags=-l .
 
+      - name: race test
+        working-directory: sb-agent
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -tags nethttpomithttp2 -gcflags=-l -count=1 .
+
+      - name: fuzz 短跑（每目标 30s）
+        working-directory: sb-agent
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go test -tags nethttpomithttp2 -gcflags=-l -run '^$' -fuzz '^FuzzVArgoJSON$' -fuzztime=30s .
+          go test -tags nethttpomithttp2 -gcflags=-l -run '^$' -fuzz '^FuzzConfigDirSafe$' -fuzztime=30s .
+
+      - name: staticcheck
+        working-directory: sb-agent
+        env:
+          CGO_ENABLED: "0"
+        # 固定版本：@latest 已要求 go>=1.26（会触发工具链切换下载），
+        # v0.6.1 与 go.mod 的 go 1.24 匹配且可复现
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.6.1 -tags nethttpomithttp2 .
+
       - name: 双架构静态构建
         working-directory: sb-agent
         env:
