@@ -149,7 +149,7 @@ func (a *app) parseArgs(args []string) (string, string) {
 	}
 	// 简单字符串 flag 表（值原样赋值）；bool flag 表（只收 true|false）
 	strFlags := map[string]*string{
-		"--sni": &a.sni, "--vless-domain": &a.vlessDomain, "--hy2-hopping": &a.hy2Hopping,
+		"--sni": &a.sni, "--hy2-hopping": &a.hy2Hopping,
 		"--port-map": &a.portMap, "--hy2-obfs": &a.hy2Obfs, "--hy2-up": &a.hy2Up, "--hy2-down": &a.hy2Down,
 		"--hy2-realm-url": &a.hy2RealmURL, "--hy2-realm-token": &a.hy2RealmToken,
 		"--hy2-realm-id": &a.hy2RealmID, "--hy2-realm-stun": &a.hy2RealmSTUN,
@@ -341,7 +341,7 @@ func (a *app) showNodes() int {
 		} else {
 			a.println("订阅链接：无（Argo 未开启；sb -d 开启 Argo 后自动带上）")
 		}
-		if a.argo == "true" && a.vlessDomain == "" && a.cdn != "off" {
+		if a.argo == "true" && a.cdn != "off" {
 			a.parseCDN()
 			wsDomain := ""
 			if a.argoAuth != "" && strings.Contains(a.argoAuth, `"TunnelSecret"`) {
@@ -385,16 +385,11 @@ func (a *app) regenerateAndRestart() {
 	a.showNodes()
 }
 
-var argoGuideCDN bool
-
-func (a *app) argoGuideSelect(allowCDN bool) bool {
+func (a *app) argoGuideSelect() bool {
 	def := "3"
-	argoGuideCDN = false
 	switch {
-	case a.argo == "false" && (a.cdn == "" || a.cdn == "off"):
+	case a.argo == "false":
 		def = "4"
-	case a.cdn != "" && a.cdn != "off" && a.vlessDomain != "" && allowCDN:
-		def = "5"
 	case a.argoAuth != "":
 		if vArgoJSON(a.argoAuth) {
 			def = "1"
@@ -408,13 +403,7 @@ func (a *app) argoGuideSelect(allowCDN bool) bool {
 	a.printf("     需在 Cloudflare 面板把固定域名 ingress 路由指向 http://127.0.0.1:%d（sb-agent 分流口）\n", agentPort)
 	a.println("  3. 临时隧道（兜底：零配置，trycloudflare 随机域名，重启会变，守护自动刷新链接）")
 	a.println("  4. 关闭 Argo（ws 与订阅无隧道）")
-	if allowCDN {
-		a.println("  5. CDN 优选（要自己的 CF 域名 + Origin Rule，不用 Argo）")
-	}
 	validator := func(s string) bool { return s >= "1" && s <= "4" && len(s) == 1 }
-	if allowCDN {
-		validator = func(s string) bool { return s >= "1" && s <= "5" && len(s) == 1 }
-	}
 	if !a.askInput(fmt.Sprintf("请选择 [%s]: ", def), def, validator) {
 		return false
 	}
@@ -461,8 +450,6 @@ func (a *app) argoGuideSelect(allowCDN bool) bool {
 		a.setArgoTemp()
 	case "4":
 		a.argo = "false"
-	case "5":
-		argoGuideCDN = true
 	}
 	return true
 }
@@ -494,8 +481,6 @@ func (a *app) changeParams() int {
 	a.parseCDN() // 序号归一化为域名显示
 	var cdnLabel string
 	switch {
-	case a.vlessDomain != "" && a.cdn != "" && a.cdn != "off":
-		cdnLabel = a.cdn + "（自有域名 " + a.vlessDomain + "）"
 	case a.cdn == "off":
 		cdnLabel = "关（Argo ws 连接地址=隧道域名）"
 	case a.cdn == "":
@@ -571,31 +556,20 @@ func (a *app) changeParams() int {
 	case "4":
 		a.println(" 0. 关闭优选（Argo ws 连接地址回隧道域名）")
 		a.println(" 1. 更换优选地址（Argo ws 连接地址，SNI/Host=隧道域名）")
-		a.println(" 2. 自有域名 CDN（橙色云朵 + Origin Rule 回源）")
-		if !a.askInput("选择: ", "1", vChoice('2')) {
+		if !a.askInput("选择: ", "1", vChoice('1')) {
 			return 0
 		}
 		switch inputVal {
 		case "0":
-			a.cdn, a.cdnHost, a.vlessDomain = "off", "", ""
+			a.cdn, a.cdnHost = "off", ""
 		case "1":
 			a.listCDN()
 			if !a.askCDNChoice() {
 				return 0
 			}
-			a.vlessDomain = ""
-		case "2":
-			a.listCDN()
-			if !a.askCDNChoice() {
-				return 0
-			}
-			if !a.askInput(fmt.Sprintf("你的 Cloudflare 域名（必填）[%s]: ", a.vlessDomain), a.vlessDomain, vDomain) {
-				return 0
-			}
-			a.vlessDomain = inputVal
 		}
 	case "5":
-		if !a.argoGuideSelect(false) {
+		if !a.argoGuideSelect() {
 			return 0
 		}
 	case "6":
@@ -736,17 +710,17 @@ func (a *app) changeProtocols() int {
 	if a.argo == "" {
 		a.argo = "true"
 	}
-	if hasProto(newProtos, "vless-ws-tls") && a.cdn == "" && a.argo != "true" {
-		if !a.askInput("vless-ws-tls 需要 CDN 或 Argo 才能用，开启 Argo 临时隧道吗 [Y/n]: ", "y", vYN) {
+	if hasProto(newProtos, "vless-ws-tls") && a.argo != "true" {
+		if !a.askInput("vless-ws-tls 只走 Argo 隧道，开启 Argo 临时隧道吗 [Y/n]: ", "y", vYN) {
 			return 0
 		}
 		if inputVal == "Y" || inputVal == "y" {
 			a.setArgoTemp()
 		} else if newProtos == "vless-ws-tls" {
-			a.println("只选 vless-ws-tls 又不开 CDN/Argo 没法生成，已取消。")
+			a.println("只选 vless-ws-tls 又不开 Argo 没法生成，已取消。")
 			return 1
 		} else {
-			a.println("注意：vless-ws-tls 将被跳过（不开 CDN/Argo 时不生成）。")
+			a.println("注意：vless-ws-tls 将被跳过（不开 Argo 时不生成）。")
 		}
 	}
 	a.protocols = newProtos
@@ -875,7 +849,7 @@ func (a *app) fastInstall(preloaded bool) {
 	a.println("极速安装：全选 7 协议 + CF443系端口 + Argo（默认临时隧道，WS 靠它连通），其余全用默认值。")
 	a.protocols = defaultProtocols()
 	a.ports, a.portMap = "", ""
-	a.cdn, a.cdnHost, a.vlessDomain = "", "", ""
+	a.cdn, a.cdnHost = "", ""
 	if a.argo == "false" {
 		a.println("参数记忆里 Argo 是关的，极速安装沿用关闭（ws 将被跳过；想开用 sb -d 或重跑 install --argo true）。")
 	} else if a.argoAuth != "" {
@@ -949,30 +923,11 @@ func (a *app) customInstall() {
 	a.println("")
 	a.printf("[步骤 %d] Argo 隧道（ws 回源 + 订阅对外访问；有域名建议固定隧道）\n", step)
 	for {
-		if hasWS {
-			if !a.argoGuideSelect(true) {
-				return
-			}
-		} else {
+		if !hasWS {
 			a.println("（未选 vless-ws-tls，Argo 只给订阅对外访问用）")
-			if !a.argoGuideSelect(false) {
-				return
-			}
 		}
-		if argoGuideCDN {
-			a.argo = "false"
-			if !a.askInput("你的 Cloudflare 域名（必填，橙色云朵 + SSL Full）: ", a.vlessDomain, vDomain) {
-				return
-			}
-			a.vlessDomain = inputVal
-			a.listCDN()
-			if !a.askCDNChoice() {
-				return
-			}
-			break
-		}
-		if a.argo != "true" && a.vlessDomain == "" {
-			a.cdn = "" // 关 Argo 时优选无处附着，清掉避免生成无域名 CDN 入站
+		if !a.argoGuideSelect() {
+			return
 		}
 		if a.argo != "true" && a.protocols == "vless-ws-tls" {
 			a.println("只选了 vless-ws-tls，关闭 Argo 没法装，请重新选。")
@@ -1085,8 +1040,6 @@ func (a *app) customInstall() {
 		a.println("Argo：关（ws 与订阅无隧道，sb -d 可开启）")
 	}
 	switch {
-	case a.vlessDomain != "" && a.cdn != "" && a.cdn != "off":
-		a.printf("CDN 优选：%s（自有域名 %s，需 Origin Rule 回源到 WS 端口）\n", a.cdn, a.vlessDomain)
 	case a.cdn == "off":
 		a.println("CDN 优选：关（Argo ws 连接地址=隧道域名）")
 	case a.argo == "true":
@@ -1180,7 +1133,7 @@ func (a *app) portMapWizard() int {
 	for idx, proto := range protos {
 		internal := internals[idx]
 		if proto == "vless-ws-tls" {
-			a.printf("%s 走 CDN/Argo，不占 NAT 映射位（空位）\n", proto)
+			a.printf("%s 走 Argo，不占 NAT 映射位（空位）\n", proto)
 			maps = append(maps, "")
 		} else if v, ok := seen[internal]; ok {
 			a.printf("%s 内网 %s 与前面协议共用，外网端口同为 %s\n", proto, internal, strOr(v, "同号"))
@@ -1224,7 +1177,7 @@ func (a *app) portMapWizard() int {
 	a.printf("  bash %s generate-config --protocols %s%s --port-map %s\n", a.prog, protoStr, layoutFlag, mapStr)
 	a.println("安装命令：")
 	a.printf("  bash %s install --protocols %s%s --port-map %s\n", a.prog, protoStr, layoutFlag, mapStr)
-	a.println("说明：内网监听端口不变，订阅链接使用外网端口；CDN/Argo 链接不受映射影响。")
+	a.println("说明：内网监听端口不变，订阅链接使用外网端口；Argo 链接不受映射影响。")
 	a.println("注意：--port-map 按上面的协议顺序对齐，共用内网端口的协议共用外网端口；之后改协议子集要重跑本工具，别直接套用旧映射。")
 	return 0
 }
