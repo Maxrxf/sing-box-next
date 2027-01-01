@@ -255,8 +255,18 @@ func requestHost(r *http.Request) string {
 	return ""
 }
 
+// isLoopbackHost 回环/未指定 Host：本机自测访问订阅时把节点
+// 地址渲染成 127.0.0.1/localhost/::1 只会让客户端连自己，保持原样。
+func isLoopbackHost(host string) bool {
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && (ip.IsLoopback() || ip.IsUnspecified())
+}
+
 // dynamicHost：需要按 Host 渲染时返回目标地址，否则空。
-// Host 为空、等于当前服务器 IP、trycloudflare 临时域名、或固定隧道
+// Host 为空、回环、等于当前服务器 IP、trycloudflare 临时域名、或固定隧道
 // 域名时保持原样（隧道域名访问时节点仍走公网 IP，ws 链接本来就是
 // 隧道域名；把直连节点地址换成隧道域名会让直连协议连到 Cloudflare）。
 func (d *daemon) dynamicHost(r *http.Request) string {
@@ -268,7 +278,7 @@ func (d *daemon) dynamicHost(r *http.Request) string {
 		return ""
 	}
 	host := requestHost(r)
-	if host == "" || host == strings.ToLower(serverIP) {
+	if host == "" || isLoopbackHost(host) || host == strings.ToLower(serverIP) {
 		return ""
 	}
 	if host == "trycloudflare.com" || strings.HasSuffix(host, ".trycloudflare.com") {
@@ -590,9 +600,27 @@ func (l *rateLimiter) allow() bool {
 // 变量形式便于测试调小。订阅文件几十 KB 经隧道 30 秒绰绰有余。
 var dispatchWriteTimeout = 30 * time.Second
 
+// isWSUpgrade 真 WebSocket 升级请求才进 ws 反代：同 path 的普通
+// 请求曾绕过限流直接占 wsSem 槽（洪泛可占满 64 槽挤掉真连接），
+// 现在落回限流+404 路径。
+func isWSUpgrade(r *http.Request) bool {
+	if r.Method != http.MethodGet || r.Header.Get("Sec-WebSocket-Key") == "" ||
+		!strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		return false
+	}
+	for _, v := range r.Header.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (d *daemon) dispatchHandler(w http.ResponseWriter, r *http.Request) {
 	if d.wsProxy {
-		if p := d.currentWSPath(); p != "" && r.URL.Path == p {
+		if p := d.currentWSPath(); p != "" && r.URL.Path == p && isWSUpgrade(r) {
 			select {
 			case d.wsSem <- struct{}{}:
 				defer func() { <-d.wsSem }()
@@ -665,18 +693,18 @@ func newStatsState() *statsState {
 // 调用方应落盘一次，即使本轮采样数值无变化）。
 // 损坏文件不静默清零：先改名备份为 .stats-state.json.corrupt
 // （已有备份则加时间戳，不覆盖旧备份）并记日志，再从零累计。
-func (d *daemon) loadStatsStateEx() (*statsState, bool) {
+// 读失败（非不存在）返回 error：完好文件读不到时绝不拿零状态
+// 覆盖落盘（采样数值变化会绕过 dirty 判定照样写）。
+func (d *daemon) loadStatsStateEx() (*statsState, bool, error) {
 	data, err := os.ReadFile(d.statsStateFile())
 	if err != nil {
 		if !os.IsNotExist(err) {
-			// 读不到的完好文件不覆盖清零：dirty=false 不落盘
-			log.Printf("流量统计状态读取失败（%v），本轮不落盘", err)
-			return newStatsState(), false
+			return nil, false, fmt.Errorf("流量统计状态读取失败（未覆盖原文件）：%w", err)
 		}
-		return newStatsState(), true
+		return newStatsState(), true, nil
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
-		return newStatsState(), true
+		return newStatsState(), true, nil
 	}
 	st := newStatsState()
 	if err := json.Unmarshal(data, st); err != nil {
@@ -689,7 +717,7 @@ func (d *daemon) loadStatsStateEx() (*statsState, bool) {
 		} else {
 			log.Printf("流量统计状态损坏（%v），已备份到 %s 并从零累计", err, backup)
 		}
-		return newStatsState(), true
+		return newStatsState(), true, nil
 	}
 	dirty := false
 	if st.Proto == nil {
@@ -728,7 +756,7 @@ func (d *daemon) loadStatsStateEx() (*statsState, bool) {
 		st.Since = time.Now().Format("2006-01-02 15:04:05")
 		dirty = true
 	}
-	return st, dirty
+	return st, dirty, nil
 }
 
 func (d *daemon) saveStatsState(st *statsState) error {
@@ -782,6 +810,40 @@ const statsResponseLimit = 8 << 20
 type listenSocket struct {
 	inode string
 	uid   int
+}
+
+// procAddrRelevant /proc local 地址（十六进制，每 4 字节字内
+// 字节序颠倒）是否为回环或通配：我们只连 127.0.0.1，同端口绑
+// 在具体非回环地址上的无关监听不接这个请求，不应误杀属主判定；
+// 通配（0.0.0.0/::）能接回环请求，仍须核属主。
+func procAddrRelevant(addr []byte) bool {
+	if len(addr) != 8 && len(addr) != 32 {
+		return false
+	}
+	var buf [16]byte
+	n := len(addr) / 2
+	for w := 0; w < n; w += 4 {
+		for i := 0; i < 4; i++ {
+			hi, lo := addr[(w+3-i)*2], addr[(w+3-i)*2+1]
+			v := 0
+			for _, c := range [2]byte{hi, lo} {
+				v <<= 4
+				switch {
+				case c >= '0' && c <= '9':
+					v += int(c - '0')
+				case c >= 'A' && c <= 'F':
+					v += int(c-'A') + 10
+				case c >= 'a' && c <= 'f':
+					v += int(c-'a') + 10
+				default:
+					return false
+				}
+			}
+			buf[w+i] = byte(v)
+		}
+	}
+	ip := net.IP(buf[:n])
+	return ip.IsLoopback() || ip.IsUnspecified()
 }
 
 // parseListenSockets 解析 /proc/net/tcp{,6} 内容，取指定端口的
@@ -844,7 +906,8 @@ func parseListenSockets(data []byte, port int) []listenSocket {
 			continue
 		}
 		colon := bytes.LastIndexByte(f[1], ':')
-		if colon < 0 || parseHexPort(f[1][colon+1:]) != port {
+		if colon < 0 || parseHexPort(f[1][colon+1:]) != port ||
+			!procAddrRelevant(f[1][:colon]) {
 			continue
 		}
 		out = append(out, listenSocket{inode: string(f[9]), uid: parseUID(f[7])})
@@ -1222,7 +1285,10 @@ func (d *daemon) statsSampleOnce() error {
 	if err != nil {
 		return err
 	}
-	st, dirty := d.loadStatsStateEx()
+	st, dirty, err := d.loadStatsStateEx()
+	if err != nil {
+		return err // 状态读失败不落盘覆盖，下周期重试
+	}
 	if !sampleStats(st, data) && !dirty {
 		return nil // 无变化跳过落盘（空闲时每 5 秒不再写盘）
 	}
@@ -1235,16 +1301,21 @@ func (d *daemon) statsReset() error {
 		return fmt.Errorf("统计状态锁：%w", err)
 	}
 	defer unlockFlock(lock)
+	// 读不到当前总量就不能清零：拿零基线落盘，下轮采样会把
+	// sing-box 本次启动总量整段计回，清零假成功。报错且不覆盖
+	// 原状态，调用方（sb -t reset）据此报失败。
+	data, err := fetchConnections(d.statsPort, d.readStateFile(d.statsSecretFile()))
+	if err != nil {
+		return fmt.Errorf("统计清零需读当前总量（sing-box 未运行或统计 API 不可达，未清零）：%w", err)
+	}
 	st := newStatsState()
-	if data, err := fetchConnections(d.statsPort, d.readStateFile(d.statsSecretFile())); err == nil {
-		st.OffsetUp = -data.UploadTotal
-		st.OffsetDown = -data.DownloadTotal
-		st.LastUp = data.UploadTotal
-		st.LastDown = data.DownloadTotal
-		for _, conn := range data.Connections {
-			st.Conns[conn.ID] = &connState{
-				Tag: connTag(conn.Metadata.Type), Up: conn.Upload, Down: conn.Download,
-			}
+	st.OffsetUp = -data.UploadTotal
+	st.OffsetDown = -data.DownloadTotal
+	st.LastUp = data.UploadTotal
+	st.LastDown = data.DownloadTotal
+	for _, conn := range data.Connections {
+		st.Conns[conn.ID] = &connState{
+			Tag: connTag(conn.Metadata.Type), Up: conn.Upload, Down: conn.Download,
 		}
 	}
 	return d.saveStatsState(st)
