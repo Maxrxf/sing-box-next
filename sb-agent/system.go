@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -317,23 +318,14 @@ func (a *app) detectArch() {
 	}
 }
 
-// isAlpineOSRelease (?m)^ID="?alpine"?$：任一行恰为四种形态之一
-func isAlpineOSRelease(data []byte) bool {
-	for _, line := range strings.Split(string(data), "\n") {
-		switch line {
-		case "ID=alpine", `ID="alpine"`, `ID="alpine`, `ID=alpine"`:
-			return true
-		}
-	}
-	return false
-}
+var alpineIDRe = regexp.MustCompile(`(?m)^ID="?alpine"?$`)
 
 func (a *app) isAlpine() bool {
 	if a.pkg != "" {
 		return a.pkg == "apk"
 	}
 	data, _ := os.ReadFile("/etc/os-release")
-	return isAlpineOSRelease(data)
+	return alpineIDRe.Match(data)
 }
 func isMusl() bool {
 	matches, _ := filepath.Glob("/lib/ld-musl-*.so.1")
@@ -382,20 +374,24 @@ var sysctlPairs = []struct{ key, val string }{
 	{"net.core.wmem_max", "16777216"}, {"fs.file-max", "1000000"},
 }
 
-// sysctlLineIs ^\s*key=val$（单行）；sysctlContentHas 为 (?m) 版
-// （\s* 可跨空行，等价于某行去行首空白后恰为 key=val）。
-func sysctlLineIs(line, key, val string) bool {
-	return trimLeftWS(line) == key+"="+val
-}
-
-func sysctlContentHas(content, key, val string) bool {
-	for _, line := range strings.Split(content, "\n") {
-		if sysctlLineIs(line, key, val) {
-			return true
+// sysctlKeyRes/sysctlPairRes 与 sysctlPairs 一一对应，包级预编译：
+// key 版判某行是否设置该键，pair 版判整文件是否已有目标值。
+var (
+	sysctlKeyRes = func() []*regexp.Regexp {
+		res := make([]*regexp.Regexp, len(sysctlPairs))
+		for i, kv := range sysctlPairs {
+			res[i] = regexp.MustCompile(`^\s*` + regexp.QuoteMeta(kv.key) + `=`)
 		}
-	}
-	return false
-}
+		return res
+	}()
+	sysctlPairRes = func() []*regexp.Regexp {
+		res := make([]*regexp.Regexp, len(sysctlPairs))
+		for i, kv := range sysctlPairs {
+			res[i] = regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(kv.key) + `=` + regexp.QuoteMeta(kv.val) + `$`)
+		}
+		return res
+	}()
+)
 
 func (a *app) stateRecorded(prefix string) bool {
 	data, err := os.ReadFile(a.installStateFile())
@@ -434,11 +430,11 @@ func (a *app) recordSysctlState() bool {
 	ok := true
 	data, _ := os.ReadFile(a.sysctlConf)
 	lines := strings.Split(string(data), "\n")
-	for _, kv := range sysctlPairs {
+	for i, kv := range sysctlPairs {
 		key := kv.key
 		val, found := "", false
 		for _, line := range lines {
-			if strings.HasPrefix(trimLeftWS(line), key+"=") {
+			if sysctlKeyRes[i].MatchString(line) {
 				val = strings.Join(strings.Fields(strings.SplitN(line, "=", 2)[1]), "")
 				found = true
 			}
@@ -452,23 +448,10 @@ func (a *app) recordSysctlState() bool {
 	return ok
 }
 
-// ufwPrefixRuleExists (?m)^port/proto\s+ALLOW（\s 含换行，ALLOW 可在
+// ufwPrefixRuleExists (?m)^prefix\s+ALLOW（\s 含换行，ALLOW 可在
 // 下一行）；v6 行形态 port/proto (v6)\s+ALLOW，ufw 未开 IPv6 时无。
 func ufwPrefixRuleExists(out, prefix string) bool {
-	for from := 0; from <= len(out); {
-		if strings.HasPrefix(out[from:], prefix) {
-			j := skipWS(out, from+len(prefix))
-			if j > from+len(prefix) && strings.HasPrefix(out[j:], "ALLOW") {
-				return true
-			}
-		}
-		i := strings.IndexByte(out[from:], '\n')
-		if i < 0 {
-			return false
-		}
-		from += i + 1
-	}
-	return false
+	return regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(prefix) + `\s+ALLOW`).MatchString(out)
 }
 
 func fwRuleExists(backend, proto, port string) bool {
@@ -505,8 +488,8 @@ func (a *app) optimizeSystem() bool {
 	// 逐项判缺失（注释行不算已设置）：曾以 qdisc 子串短路整组，
 	// 只有 qdisc 或注释行时其余 5 项全被跳过。
 	var add strings.Builder
-	for _, kv := range sysctlPairs {
-		if !sysctlContentHas(content, kv.key, kv.val) {
+	for i, kv := range sysctlPairs {
+		if !sysctlPairRes[i].MatchString(content) {
 			fmt.Fprintf(&add, "%s=%s\n", kv.key, kv.val)
 		}
 	}
@@ -851,9 +834,11 @@ func (a *app) certFatal(what string, err error) {
 	a.fatalf(fmt.Sprintf("确认 %s/cert 可写，删掉 %s/cert 下残缺的 cert.pem/key.pem/cert_200.pem 后重跑 generate-config", a.configDir, a.configDir), "%s：%v", what, err)
 }
 
+var sniSafeRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]*$`)
+
 func (a *app) certSNI() string {
 	sni := strOr(a.sni, defaultSNI)
-	if !headCharsetOK(sni, ".-", -1) {
+	if !sniSafeRe.MatchString(sni) {
 		a.certFatal("SNI 含非法字符，拒绝签进证书", fmt.Errorf("%q", sni))
 	}
 	return sni
@@ -1093,7 +1078,7 @@ func agentVersionOf(path string) string {
 	// 含 sb-agent+版本号的无关输出不认，防降级基准被污染。
 	out := cmdOutTimeout(10*time.Second, path, "--version")
 	if line, _, _ := strings.Cut(out, "\n"); strings.HasPrefix(strings.TrimSpace(line), "sb-agent ") {
-		if v := scanVersionNum(line); v != "" {
+		if v := versionNumRe.FindString(line); v != "" {
 			ver = "v" + v
 		}
 	}
