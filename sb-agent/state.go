@@ -16,21 +16,6 @@ import (
 // 参数记忆与状态反推：last-args 读写、从 config.json 反推协议/端口/凭证（config-as-state）。
 
 // ---------- 参数记忆 / 状态反推 ----------
-// lastArgFields：last-args 键 -> 字段指针单表（只存不可反推项，与
-// saveLastArgs 写入的键一一对应；端口/凭证等从 conf/config.json 反推。
-// PROTOCOLS 存生成意图：ws 因 Argo 关被跳过时 config 里没有它，靠意图
-// 区分"选了但跳过"与"子集没选"，derive 以 config 为准、仅按意图补 ws）。
-func (a *app) lastArgFields() map[string]*string {
-	return map[string]*string{
-		"PROTOCOLS": &a.protocolIntent,
-		"SERVER_IP": &a.serverIP, "HY2_HOPPING": &a.hy2Hopping, "PORT_MAP": &a.portMap,
-		"HY2_UP": &a.hy2Up, "HY2_DOWN": &a.hy2Down,
-		"CDN": &a.cdn, "CDN_PORT": &a.cdnPort, "ARGO": &a.argo, "ARGO_DOMAIN": &a.argoDomain,
-		"ARGO_AUTH": &a.argoAuth, "NODE_NAME": &a.nodeName,
-		"CLIENT_TEMPLATE": &a.clientTemplate, "AGENT_URL": &a.agentURL, "SUBSCRIBE": &a.subscribe,
-		"SUBSCRIBE_ARGO": &a.subscribeArgo, "DYNAMIC_SUB": &a.dynamicSub, "AUTO_UPDATE": &a.autoUpdate, "WARP": &a.warp,
-	}
-}
 
 // parseShellValue 解析 last-args 的 shell 赋值右值（单引号转义/双引号/裸值）
 func parseShellValue(v string) string {
@@ -69,22 +54,18 @@ func parseShellValue(v string) string {
 // load 之后应用（parseArgs），不受影响。
 func (a *app) resetLastArgState() {
 	fresh := newApp()
-	a.protocolIntent, a.serverIP, a.hy2Hopping, a.portMap = "", fresh.serverIP, fresh.hy2Hopping, fresh.portMap
-	a.hy2Up, a.hy2Down = fresh.hy2Up, fresh.hy2Down
-	a.cdn, a.cdnPort, a.cdnHost = fresh.cdn, fresh.cdnPort, ""
-	a.argo, a.argoDomain, a.argoAuth = fresh.argo, fresh.argoDomain, fresh.argoAuth
-	a.nodeName, a.nodeManual, a.nodeForceAuto = fresh.nodeName, false, false
-	a.clientTemplate, a.agentURL = fresh.clientTemplate, fresh.agentURL
-	a.subscribe, a.subscribeArgo = fresh.subscribe, fresh.subscribeArgo
-	a.dynamicSub, a.autoUpdate, a.warp = fresh.dynamicSub, fresh.autoUpdate, fresh.warp
-	a.warpForce = false
+	for _, d := range settingDefs { // last-args 字段整表清回环境/默认值
+		if d.lastArg != "" {
+			d.set(a, d.get(fresh))
+		}
+	}
+	a.cdnHost = ""
+	a.nodeManual, a.nodeForceAuto, a.warpForce, a.cliPortsSet = false, false, false, false
 	a.serverIPOver = fresh.serverIPOver
 	a.protocols, a.savedProtocols = defaultProtocols(), ""
 	a.portMapCanon, a.portMapAligned, a.loadedPortMap = false, "", ""
-	a.cliPortsSet = false
 	a.argoEnabled, a.argoTunnel, a.subscribeEnabled = false, false, false
-	a.argoType, a.argoRuns, a.argoDomainEff = "", "", ""
-	a.templateSource = ""
+	a.argoType, a.argoRuns, a.argoDomainEff, a.templateSource = "", "", "", ""
 }
 
 // clearDerivedState derive 前清掉 config/token 文件反推字段：删掉某协议
@@ -93,23 +74,13 @@ func (a *app) resetLastArgState() {
 // last-args 字段不在此清（derive 要用它们对齐），由 resetLastArgState 管。
 func (a *app) clearDerivedState() {
 	fresh := newApp()
-	a.configCorrupt, a.configCorruptErr = false, ""
-	a.derivedShortIDs = map[string]string{}
-	a.derivedObfsPass, a.derivedWsPath = "", ""
-	a.derivedAnyTLSPad = nil
+	a.genCtx = genCtx{derivedShortIDs: map[string]string{}} // 反推凭证/生成上下文整组清零
+	for _, d := range settingDefs {                         // config 反推覆盖的设置清回环境/默认值
+		if d.derived {
+			d.set(a, d.get(fresh))
+		}
+	}
 	a.protocols, a.savedProtocols, a.ports = defaultProtocols(), "", ""
-	a.uuidOverride, a.realityPriv, a.realityPub = "", "", ""
-	a.sni = fresh.sni
-	a.hy2Obfs = fresh.hy2Obfs // hy2Up/Down 属 last-args 字段，由 resetLastArgState 管，derive 无值时保留
-	a.hy2Realm, a.hy2RealmURL = fresh.hy2Realm, fresh.hy2RealmURL
-	a.hy2RealmToken, a.hy2RealmID, a.hy2RealmSTUN = fresh.hy2RealmToken, fresh.hy2RealmID, fresh.hy2RealmSTUN
-	a.stats = fresh.stats
-	a.subscribeToken, a.statsSecret = "", ""
-	a.protosArr, a.portsArr, a.mapArr, a.effPorts = nil, nil, nil, nil
-	a.genSNI, a.genServerIP, a.genUUID, a.genObfsPass = "", "", "", ""
-	a.genPriv, a.genPub, a.genCert, a.genKey, a.genCert200 = "", "", "", "", ""
-	a.pinB64, a.pinHex, a.genNodeName, a.genNodeEnc = "", "", "", ""
-	a.wsEnabled, a.genTmp = false, ""
 }
 
 // enforceRealmIDNotUUID realm_id 等于节点 UUID 时强制轮换为独立随机：
@@ -122,35 +93,13 @@ func (a *app) enforceRealmIDNotUUID() {
 	}
 }
 
-// validLastArgValue last-args 字段级校验：防带空格/注入字符值二阶进服务定义。
-func validLastArgValue(key, v string) bool {
-	if v == "" {
-		return true
-	}
-	switch key {
-	case "NODE_NAME", "ARGO_AUTH": // 节点名可含空格；Argo 凭据 Json 可含空格（消费侧再验）
-		return true
-	case "SUBSCRIBE", "SUBSCRIBE_ARGO", "DYNAMIC_SUB", "AUTO_UPDATE", "ARGO", "WARP":
-		return v == "true" || v == "false"
-	case "HY2_UP", "HY2_DOWN":
-		n, err := strconv.Atoi(v)
-		return err == nil && n >= 0 && n <= 100000
-	case "SERVER_IP":
-		return net.ParseIP(strings.Trim(v, "[]")) != nil
-	case "AGENT_URL", "CLIENT_TEMPLATE":
-		return !strings.ContainsAny(v, " \t'\"") && (strings.HasPrefix(v, "https://") || !strings.Contains(v, "://"))
-	default:
-		return !strings.ContainsAny(v, " \t'\"\\$`")
-	}
-}
-
 func (a *app) loadLastArgsFile(path string) {
 	a.resetLastArgState() // 先清菜单残留，文件缺项不复活旧值
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return
 	}
-	fields := a.lastArgFields()
+	fields := lastArgFields()
 	vals := map[string]string{}
 	hasArgo := false
 	for _, line := range strings.Split(string(data), "\n") {
@@ -176,15 +125,15 @@ func (a *app) loadLastArgsFile(path string) {
 		}
 	}
 	for k, v := range vals {
-		if p, ok := fields[k]; ok {
-			*p = v
+		if d, ok := fields[k]; ok {
+			d.set(a, v)
 		}
 	}
 	if !hasArgo {
-		a.argo = ""
+		a.argo = triUnset
 	}
-	if a.argo == "" && a.argoAuth != "" {
-		a.argo = "true"
+	if a.argo == triUnset && a.argoAuth != "" {
+		a.argo = triTrue
 	}
 	if a.protocolIntent != "" && !validProtocolList(a.protocolIntent) {
 		a.warnf("last-args PROTOCOLS 非法（%s），已忽略，协议以 config 为准", a.protocolIntent)
@@ -205,12 +154,12 @@ func (a *app) loadLastArgsFile(path string) {
 }
 
 func (a *app) ensureDirs() {
-	for _, d := range []string{"conf", "sub", "cert", "log"} {
-		os.MkdirAll(filepath.Join(a.configDir, d), 0o700)
-		os.Chmod(filepath.Join(a.configDir, d), 0o700)
+	for _, d := range []string{a.confDir(), a.subDir(), a.certDir(), a.logDir()} {
+		os.MkdirAll(d, 0o700)
+		os.Chmod(d, 0o700)
 	}
 	// 日志可能含 ws path（UUID）等，已有日志收紧到仅 root（目录上方已 700）
-	if logs, _ := filepath.Glob(filepath.Join(a.configDir, "log/*.log")); logs != nil {
+	if logs, _ := filepath.Glob(a.logGlob()); logs != nil {
 		for _, l := range logs {
 			os.Chmod(l, 0o600)
 		}
@@ -221,6 +170,304 @@ func (a *app) ensureDirs() {
 // config 存在但损坏时置 configCorrupt 标记（不静默当新装），generate 检查后报错。
 // 协议以 config 实装为准；仅当 last-args PROTOCOLS 意图比 config 多一个
 // vless-ws-tls（Argo 关被跳过）时按意图补回 ws，子集安装不复活协议/端口。
+//
+// 解析用带 json tag 的结构体，未知字段天然容忍（手工 inbound 字段、
+// sing-box 新字段都不报错）；字段类型不符时 flex* 类型按旧 map 断言
+// 语义降级为零值/跳过，不把整个 config 判损坏（损坏判定只留给
+// JSON 本身坏、inbounds 空/无已知协议、重复 tag、listen_port 非法）。
+// 协议专属反推走 protoDefs.derive 钩子，通用反推（uuid/psk、
+// reality 私钥/ShortID）留在主循环——reality 块出现在任何已知
+// tag 上都读回，与旧实现一致。
+
+// flexString 只认 JSON 字符串，其余类型降级为空串。
+type flexString string
+
+func (s *flexString) UnmarshalJSON(data []byte) error {
+	var v string
+	if json.Unmarshal(data, &v) == nil {
+		*s = flexString(v)
+	}
+	return nil
+}
+
+// flexFloat 只认 JSON 数字；ok 区分缺失/类型不符与数字 0。
+type flexFloat struct {
+	v  float64
+	ok bool
+}
+
+func (f *flexFloat) UnmarshalJSON(data []byte) error {
+	var v *float64 // null 不算数字（旧断言失败同义），不能当 0
+	if json.Unmarshal(data, &v) == nil && v != nil {
+		f.v, f.ok = *v, true
+	}
+	return nil
+}
+
+// flexStringList 只认 JSON 数组，保留其中字符串元素（非字符串跳过）。
+type flexStringList []string
+
+func (l *flexStringList) UnmarshalJSON(data []byte) error {
+	var raw []json.RawMessage
+	if json.Unmarshal(data, &raw) != nil {
+		return nil
+	}
+	for _, e := range raw {
+		var s *string // null 不是字符串元素，跳过（旧断言失败同义）
+		if json.Unmarshal(e, &s) == nil && s != nil {
+			*l = append(*l, *s)
+		}
+	}
+	return nil
+}
+
+// flexShortID reality short_id 两种形态：字符串或字符串数组（取首个）。
+type flexShortID string
+
+func (s *flexShortID) UnmarshalJSON(data []byte) error {
+	var v string
+	if json.Unmarshal(data, &v) == nil {
+		*s = flexShortID(v)
+		return nil
+	}
+	var arr []json.RawMessage
+	if json.Unmarshal(data, &arr) == nil && len(arr) > 0 {
+		if json.Unmarshal(arr[0], &v) == nil {
+			*s = flexShortID(v)
+		}
+	}
+	return nil
+}
+
+// cfgUser/cfgTLS/cfgInbound 只声明反推要读的字段；元素/子对象
+// 不是 JSON 对象时整段降级零值（旧 map 断言失败同义）。
+type cfgUser struct {
+	UUID     flexString `json:"uuid"`
+	Password flexString `json:"password"`
+	Username flexString `json:"username"`
+}
+
+func (u *cfgUser) UnmarshalJSON(data []byte) error {
+	type plain cfgUser
+	var v plain
+	if json.Unmarshal(data, &v) == nil {
+		*u = cfgUser(v)
+	}
+	return nil
+}
+
+type cfgReality struct {
+	PrivateKey flexString  `json:"private_key"`
+	ShortID    flexShortID `json:"short_id"`
+}
+
+func (r *cfgReality) UnmarshalJSON(data []byte) error {
+	type plain cfgReality
+	var v plain
+	if json.Unmarshal(data, &v) == nil {
+		*r = cfgReality(v)
+	}
+	return nil
+}
+
+type cfgTLS struct {
+	ServerName flexString  `json:"server_name"`
+	Reality    *cfgReality `json:"reality"`
+}
+
+func (t *cfgTLS) UnmarshalJSON(data []byte) error {
+	type plain cfgTLS
+	var v plain
+	if json.Unmarshal(data, &v) == nil {
+		*t = cfgTLS(v)
+	}
+	return nil
+}
+
+// flexUsers users 非数组时降级为空（tag 等其余字段不受影响）。
+type flexUsers []cfgUser
+
+func (u *flexUsers) UnmarshalJSON(data []byte) error {
+	var v []cfgUser
+	if json.Unmarshal(data, &v) == nil {
+		*u = v
+	}
+	return nil
+}
+
+type cfgTransport struct {
+	Path flexString `json:"path"`
+}
+
+func (t *cfgTransport) UnmarshalJSON(data []byte) error {
+	type plain cfgTransport
+	var v plain
+	if json.Unmarshal(data, &v) == nil {
+		*t = cfgTransport(v)
+	}
+	return nil
+}
+
+type cfgObfs struct {
+	Type     flexString `json:"type"`
+	Password flexString `json:"password"`
+}
+
+func (o *cfgObfs) UnmarshalJSON(data []byte) error {
+	type plain cfgObfs
+	var v plain
+	if json.Unmarshal(data, &v) == nil {
+		*o = cfgObfs(v)
+	}
+	return nil
+}
+
+type cfgRealm struct {
+	ServerURL   flexString     `json:"server_url"`
+	Token       flexString     `json:"token"`
+	RealmID     flexString     `json:"realm_id"`
+	STUNServers flexStringList `json:"stun_servers"`
+}
+
+func (r *cfgRealm) UnmarshalJSON(data []byte) error {
+	type plain cfgRealm
+	var v plain
+	if json.Unmarshal(data, &v) == nil {
+		*r = cfgRealm(v)
+	}
+	return nil
+}
+
+type cfgInbound struct {
+	Tag           flexString     `json:"tag"`
+	ListenPort    flexFloat      `json:"listen_port"`
+	Users         flexUsers      `json:"users"`
+	PSK           flexString     `json:"psk"`
+	TLS           *cfgTLS        `json:"tls"`
+	PaddingScheme flexStringList `json:"padding_scheme"`
+	Transport     *cfgTransport  `json:"transport"`
+	Obfs          *cfgObfs       `json:"obfs"`
+	UpMbps        flexFloat      `json:"up_mbps"`
+	DownMbps      flexFloat      `json:"down_mbps"`
+	Realm         *cfgRealm      `json:"realm"`
+}
+
+func (in *cfgInbound) UnmarshalJSON(data []byte) error {
+	type plain cfgInbound
+	var v plain
+	if json.Unmarshal(data, &v) == nil {
+		*in = cfgInbound(v)
+	}
+	return nil
+}
+
+// cfgRoot inbounds/experimental 非预期形态时降级为空（旧断言失败同义：
+// inbounds 空判损坏、experimental 缺失判 stats 关）。
+type cfgRoot struct {
+	Inbounds     []cfgInbound `json:"inbounds"`
+	Experimental *struct {
+		ClashAPI json.RawMessage `json:"clash_api"`
+	} `json:"experimental"`
+}
+
+func (r *cfgRoot) UnmarshalJSON(data []byte) error {
+	type plain cfgRoot
+	var v plain
+	if err := json.Unmarshal(data, &v); err != nil {
+		// 字段类型不符（如 inbounds 是字符串）不算 JSON 损坏，
+		// 逐字段宽容重读；JSON 本身坏由调用方 probe 先行把关。
+		var raw map[string]json.RawMessage
+		if json.Unmarshal(data, &raw) != nil {
+			return nil
+		}
+		if b, ok := raw["inbounds"]; ok {
+			_ = json.Unmarshal(b, &v.Inbounds)
+		}
+		if b, ok := raw["experimental"]; ok {
+			_ = json.Unmarshal(b, &v.Experimental)
+		}
+	}
+	*r = cfgRoot(v)
+	return nil
+}
+
+// deriveState 一次反推的中间量；deferred 是须等全部 inbound 扫完
+// 才跑的钩子（如 naive 从证书 SAN 补 SNI，不能抢在 reality 类之前）。
+type deriveState struct {
+	uuid, sni, priv    string
+	obfs, up, down     string
+	realmURL, realmTok string
+	realmID, realmSTUN string
+	hasHy2             bool
+	deferred           []func()
+}
+
+// deriveSNI reality 类/hy2/tuic 的 SNI 读回（首个非空为准）。
+func deriveSNI(_ *app, st *deriveState, in *cfgInbound) {
+	if st.sni == "" && in.TLS != nil {
+		st.sni = string(in.TLS.ServerName)
+	}
+}
+
+// deriveAnyTLS SNI + padding_scheme 存量方案读回复用，不轮换。
+func deriveAnyTLS(a *app, st *deriveState, in *cfgInbound) {
+	deriveSNI(a, st, in)
+	if validAnyTLSPaddingScheme(in.PaddingScheme) {
+		a.derivedAnyTLSPad = in.PaddingScheme
+	}
+}
+
+// deriveWS ws path 读回（旧 path 含旧 UUID 式复用，不断现有链）。
+func deriveWS(a *app, _ *deriveState, in *cfgInbound) {
+	if in.Transport != nil && validWsPath(string(in.Transport.Path)) {
+		a.derivedWsPath = string(in.Transport.Path)
+	}
+}
+
+// deriveNaive naive 服务端 tls 无 server_name：SNI 在 cert_200 SAN
+// （签发时写入），全部 inbound 扫完仍无 SNI 才补（deferred）。
+func deriveNaive(a *app, st *deriveState, _ *cfgInbound) {
+	st.deferred = append(st.deferred, func() {
+		if st.sni != "" {
+			return
+		}
+		for _, name := range []string{a.cert200File(), a.certFile()} {
+			if c := parseCertFile(name); c != nil && len(c.DNSNames) > 0 {
+				st.sni = c.DNSNames[0]
+				break
+			}
+		}
+	})
+}
+
+// deriveHy2 混淆/带宽/realm 读回；应用（写回 a.hy2*）在主循环后
+// 统一做（带宽缺失时还要查客户端配置，见 deriveStateFromConfig）。
+func deriveHy2(a *app, st *deriveState, in *cfgInbound) {
+	deriveSNI(a, st, in)
+	st.hasHy2 = true
+	if in.Obfs != nil {
+		st.obfs = string(in.Obfs.Type)
+		a.derivedObfsPass = string(in.Obfs.Password)
+	}
+	if st.obfs == "" {
+		st.obfs = "none"
+	}
+	// 存量入站带宽是旧服务端语义（up=服务端上行=客户端下行），
+	// 读回时互换为客户端语义；新版入站不再写带宽。
+	if in.DownMbps.ok {
+		st.up = strconv.Itoa(int(in.DownMbps.v))
+	}
+	if in.UpMbps.ok {
+		st.down = strconv.Itoa(int(in.UpMbps.v))
+	}
+	if in.Realm != nil {
+		st.realmURL = string(in.Realm.ServerURL)
+		st.realmTok = string(in.Realm.Token)
+		st.realmID = string(in.Realm.RealmID)
+		st.realmSTUN = strings.Join(in.Realm.STUNServers, ",")
+	}
+}
+
 func (a *app) deriveStateFromConfig() {
 	a.clearDerivedState() // 先清旧反推值，删协议再加回不复活旧私钥/token
 	data, err := os.ReadFile(a.configFile())
@@ -230,26 +477,28 @@ func (a *app) deriveStateFromConfig() {
 		}
 		return
 	}
-	var root map[string]any
-	if err := json.Unmarshal(data, &root); err != nil {
+	// 先按旧实现探一遍顶层形态：JSON 坏/顶层非对象判损坏，
+	// 错误文案与旧 map 解析逐字一致；字段级类型不符不算损坏，
+	// 由下面结构体 flex 降级。
+	var probe map[string]any
+	if err := json.Unmarshal(data, &probe); err != nil {
 		a.configCorrupt, a.configCorruptErr = true, "JSON 解析失败: "+err.Error()
 		return
 	}
-	inbounds, _ := root["inbounds"].([]any)
-	if len(inbounds) == 0 {
+	var root cfgRoot
+	_ = json.Unmarshal(data, &root) // flex 降级不报错；未知字段容忍
+	if len(root.Inbounds) == 0 {
 		a.configCorrupt, a.configCorruptErr = true, "inbounds 为空或缺失"
 		return
 	}
 	var tags, ports []string
-	uuid, sni, priv := "", "", ""
-	obfs, up, down := "", "", ""
-	realmURL, realmTok, realmID, realmSTUN := "", "", "", ""
-	hasHy2 := false
+	st := &deriveState{}
 	seenTag := map[string]bool{}
-	for _, iv := range inbounds {
-		in, _ := iv.(map[string]any)
-		tag, _ := in["tag"].(string)
-		if !isSupported(tag) {
+	for i := range root.Inbounds {
+		in := &root.Inbounds[i]
+		tag := string(in.Tag)
+		def, ok := protoByName(tag)
+		if !ok {
 			// 手工加的 inbound 不是损坏：跳过不管理（重新生成会覆盖掉，
 			// 先警告让用户知道）；只有 JSON 坏/无已知 inbound 才判损坏中止
 			a.warnf("config 含未知 inbound tag %q，已跳过（手工 inbound 不受管理，重新生成配置时会被覆盖）", tag)
@@ -261,7 +510,7 @@ func (a *app) deriveStateFromConfig() {
 		}
 		seenTag[tag] = true
 		tags = append(tags, tag)
-		lp, _ := in["listen_port"].(float64)
+		lp := in.ListenPort.v
 		if tag == "vless-ws-tls" && int(lp) == argoOriginPort {
 			ports = append(ports, "")
 		} else if int(lp) < 1 || int(lp) > 65535 {
@@ -270,104 +519,41 @@ func (a *app) deriveStateFromConfig() {
 		} else {
 			ports = append(ports, strconv.Itoa(int(lp)))
 		}
-		if uuid == "" {
-			if users, ok := in["users"].([]any); ok {
-				for _, uv := range users {
-					u, _ := uv.(map[string]any)
-					for _, k := range []string{"uuid", "password", "username"} {
-						if s, ok := u[k].(string); ok && s != "" {
-							uuid = s
-							break
-						}
-					}
-					if uuid != "" {
+		if st.uuid == "" {
+			for _, u := range in.Users {
+				for _, s := range []flexString{u.UUID, u.Password, u.Username} {
+					if s != "" {
+						st.uuid = string(s)
 						break
 					}
 				}
+				if st.uuid != "" {
+					break
+				}
 			}
-			if uuid == "" {
-				// 纯 snell 无 users，UUID 即 psk
-				uuid, _ = in["psk"].(string)
+			if st.uuid == "" {
+				st.uuid = string(in.PSK) // 纯 snell 无 users，UUID 即 psk
 			}
 		}
-		tls, _ := in["tls"].(map[string]any)
-		if sni == "" && (tag == "xtls-reality" || tag == "anytls-reality" || tag == "hysteria2" || tag == "tuic") {
-			sni, _ = tls["server_name"].(string)
+		if def.derive != nil {
+			def.derive(a, st, in)
 		}
-		if r, ok := tls["reality"].(map[string]any); ok {
-			if priv == "" {
-				priv, _ = r["private_key"].(string)
+		if in.TLS != nil && in.TLS.Reality != nil {
+			if st.priv == "" {
+				st.priv = string(in.TLS.Reality.PrivateKey)
 			}
 			// ShortID 各协议独立读回（xtls/anytls 不共用）
-			switch sid := r["short_id"].(type) {
-			case []any:
-				if len(sid) > 0 {
-					if str, ok := sid[0].(string); ok && validShortID(str) {
-						a.derivedShortIDs[tag] = str
-					}
-				}
-			case string:
-				if validShortID(sid) {
-					a.derivedShortIDs[tag] = sid
-				}
-			}
-		}
-		if tag == "anytls-reality" {
-			if raw, ok := in["padding_scheme"].([]any); ok {
-				var scheme []string
-				for _, v := range raw {
-					if s, ok := v.(string); ok {
-						scheme = append(scheme, s)
-					}
-				}
-				if validAnyTLSPaddingScheme(scheme) {
-					a.derivedAnyTLSPad = scheme // 存量方案复用，不每次轮换
-				}
-			}
-		}
-		if tag == "vless-ws-tls" {
-			if tr, ok := in["transport"].(map[string]any); ok {
-				if path, ok := tr["path"].(string); ok && validWsPath(path) {
-					a.derivedWsPath = path // 旧 path（含旧 UUID 式）复用，不断现有链
-				}
-			}
-		}
-		if tag == "hysteria2" {
-			hasHy2 = true
-			if o, ok := in["obfs"].(map[string]any); ok {
-				obfs, _ = o["type"].(string)
-				a.derivedObfsPass, _ = o["password"].(string)
-			}
-			if obfs == "" {
-				obfs = "none"
-			}
-			// 存量入站带宽是旧服务端语义（up=服务端上行=客户端下行），
-			// 读回时互换为客户端语义；新版入站不再写带宽。
-			if v, ok := in["down_mbps"].(float64); ok {
-				up = strconv.Itoa(int(v))
-			}
-			if v, ok := in["up_mbps"].(float64); ok {
-				down = strconv.Itoa(int(v))
-			}
-			if r, ok := in["realm"].(map[string]any); ok {
-				realmURL, _ = r["server_url"].(string)
-				realmTok, _ = r["token"].(string)
-				realmID, _ = r["realm_id"].(string)
-				if st, ok := r["stun_servers"].([]any); ok {
-					var ss []string
-					for _, s := range st {
-						if str, ok := s.(string); ok {
-							ss = append(ss, str)
-						}
-					}
-					realmSTUN = strings.Join(ss, ",")
-				}
+			if sid := string(in.TLS.Reality.ShortID); validShortID(sid) {
+				a.derivedShortIDs[tag] = sid
 			}
 		}
 	}
 	if len(tags) == 0 {
 		a.configCorrupt, a.configCorruptErr = true, "inbounds 无已知协议（全为未知 tag）"
 		return
+	}
+	for _, fn := range st.deferred {
+		fn()
 	}
 	origTags := strings.Join(tags, ",")
 	// 存量 config 入站顺序可能是旧协议序（v7.15 重排序前）或字母输入序：
@@ -411,57 +597,44 @@ func (a *app) deriveStateFromConfig() {
 		}
 	}
 	a.portMapAligned, a.portMapCanon, a.loadedPortMap = final, true, a.portMap
-	if uuid != "" {
-		a.uuidOverride = uuid
+	if st.uuid != "" {
+		a.uuidOverride = st.uuid
 	}
-	if sni == "" && seenTag["naive"] {
-		// naive 服务端 tls 无 server_name：SNI 在 cert_200 SAN（签发时写入）
-		for _, name := range []string{"cert/cert_200.pem", "cert/cert.pem"} {
-			if c := parseCertFile(filepath.Join(a.configDir, name)); c != nil && len(c.DNSNames) > 0 {
-				sni = c.DNSNames[0]
-				break
-			}
+	if st.sni != "" {
+		a.sni = st.sni
+	}
+	if st.priv != "" {
+		a.realityPriv = st.priv
+		a.realityPub = realityPubFromPriv(st.priv) // 恒由私钥推导，不读 sub/sing-box.json
+	}
+	if st.hasHy2 {
+		if st.obfs != "" {
+			a.hy2Obfs = st.obfs
 		}
-	}
-	if sni != "" {
-		a.sni = sni
-	}
-	if priv != "" {
-		a.realityPriv = priv
-		a.realityPub = realityPubFromPriv(priv) // 恒由私钥推导，不读 sub/sing-box.json
-	}
-	if hasHy2 {
-		if obfs != "" {
-			a.hy2Obfs = obfs
-		}
-		if up == "" && down == "" {
+		if st.up == "" && st.down == "" {
 			// 新版入站无带宽：从客户端配置 outbound 读回（客户端语义直读），
 			// 再没有则保留 last-args 已加载值，不清零。
-			up, down = a.derivedHy2ClientBW()
+			st.up, st.down = a.derivedHy2ClientBW()
 		}
-		if up != "" || down != "" {
-			a.hy2Up, a.hy2Down = up, down
+		if st.up != "" || st.down != "" {
+			a.hy2Up, a.hy2Down = st.up, st.down
 		}
-		if realmURL != "" {
-			a.hy2Realm = "true"
-			a.hy2RealmURL, a.hy2RealmToken, a.hy2RealmID, a.hy2RealmSTUN = realmURL, realmTok, realmID, realmSTUN
+		if st.realmURL != "" {
+			a.hy2Realm = triTrue
+			a.hy2RealmURL, a.hy2RealmToken, a.hy2RealmID, a.hy2RealmSTUN = st.realmURL, st.realmTok, st.realmID, st.realmSTUN
 		} else {
-			a.hy2Realm = "false"
+			a.hy2Realm = triFalse
 		}
 	}
-	if exp, ok := root["experimental"].(map[string]any); ok {
-		if _, ok := exp["clash_api"]; ok {
-			a.stats = "true"
-		} else {
-			a.stats = "false"
-		}
+	if root.Experimental != nil && root.Experimental.ClashAPI != nil {
+		a.stats = triTrue
 	} else {
-		a.stats = "false"
+		a.stats = triFalse
 	}
-	if b, err := os.ReadFile(filepath.Join(a.configDir, ".subscribe-token")); err == nil && len(b) > 0 {
+	if b, err := os.ReadFile(a.subscribeTokenFile()); err == nil && len(b) > 0 {
 		a.subscribeToken = strings.TrimSpace(string(b))
 	}
-	if b, err := os.ReadFile(filepath.Join(a.configDir, ".stats-secret")); err == nil && len(b) > 0 {
+	if b, err := os.ReadFile(a.statsSecretFile()); err == nil && len(b) > 0 {
 		a.statsSecret = strings.TrimSpace(string(b))
 	}
 	a.enforceRealmIDNotUUID() // 存量 realm_id==UUID 强制轮换
@@ -485,39 +658,8 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// lastArgRow saveLastArgs 的一行（always=空也写，带默认值）。
-type lastArgRow struct {
-	key, val string
-	always   bool
-}
-
-// lastArgRows 落盘行表：键集须与 lastArgFields 一一对应（cli_test 守）。
-func (a *app) lastArgRows(sip, intent string) []lastArgRow {
-	return []lastArgRow{
-		{"PROTOCOLS", intent, false},
-		{"SERVER_IP", sip, false},
-		{"HY2_HOPPING", a.hy2Hopping, false},
-		{"HY2_UP", a.hy2Up, false},
-		{"HY2_DOWN", a.hy2Down, false},
-		{"PORT_MAP", a.portMap, false},
-		{"CDN", a.cdn, false},
-		{"CDN_PORT", a.cdnPort, false},
-		{"SUBSCRIBE", strOr(a.subscribe, "true"), true},
-		{"SUBSCRIBE_ARGO", strOr(a.subscribeArgo, "true"), true},
-		{"DYNAMIC_SUB", strOr(a.dynamicSub, "false"), true},
-		{"AUTO_UPDATE", strOr(a.autoUpdate, "false"), true},
-		{"WARP", strOr(a.warp, "false"), true},
-		{"ARGO", strOr(a.argo, "false"), true},
-		{"ARGO_DOMAIN", a.argoDomain, false},
-		{"ARGO_AUTH", a.argoAuth, false},
-		{"NODE_NAME", a.nodeName, false},
-		{"AGENT_URL", a.agentURL, false},
-		{"CLIENT_TEMPLATE", a.clientTemplate, false},
-	}
-}
-
 func (a *app) saveLastArgs() {
-	os.MkdirAll(filepath.Join(a.configDir, "conf"), 0o755)
+	os.MkdirAll(a.confDir(), 0o755)
 	var b strings.Builder
 	b.WriteString("# sing-box 最小状态（自动生成；端口/凭证等从 conf/config.json 反推，PROTOCOLS 存生成意图，此文件只存不可反推项，含 Argo 凭据勿外传）\n")
 	sip := a.serverIP
@@ -551,7 +693,7 @@ func (a *app) saveLastArgs() {
 		}
 		fmt.Fprintf(&b, "%s=%s\n", r.key, shellQuote(r.val))
 	}
-	dst := filepath.Join(a.configDir, "conf/last-args.conf")
+	dst := a.lastArgsFile()
 	if err := writeFileAtomicSys(dst, []byte(b.String()), 0o600); err != nil {
 		a.warnf("保存 last-args 失败: %v", err)
 	}
@@ -567,29 +709,46 @@ func strOr(s, def string) string {
 	return s
 }
 
+// cfgOutboundBW 客户端配置 outbound 里只读 hy2 带宽三字段；
+// 元素非对象降级零值跳过（旧 map 断言同义）。
+type cfgOutboundBW struct {
+	Type     flexString `json:"type"`
+	UpMbps   flexFloat  `json:"up_mbps"`
+	DownMbps flexFloat  `json:"down_mbps"`
+}
+
+func (o *cfgOutboundBW) UnmarshalJSON(data []byte) error {
+	type plain cfgOutboundBW
+	var v plain
+	if json.Unmarshal(data, &v) == nil {
+		*o = cfgOutboundBW(v)
+	}
+	return nil
+}
+
 // derivedHy2ClientBW 从客户端配置 sub/sing-box.json 的 hy2 outbound
 // 读回带宽上报（客户端语义：up=客户端上行、down=客户端下行）。
 func (a *app) derivedHy2ClientBW() (string, string) {
-	data, err := os.ReadFile(filepath.Join(a.configDir, "sub/sing-box.json"))
+	data, err := os.ReadFile(a.clientConfigFile())
 	if err != nil {
 		return "", ""
 	}
-	var root map[string]any
+	var root struct {
+		Outbounds []cfgOutboundBW `json:"outbounds"`
+	}
 	if json.Unmarshal(data, &root) != nil {
 		return "", ""
 	}
-	outs, _ := root["outbounds"].([]any)
-	for _, o := range outs {
-		m, _ := o.(map[string]any)
-		if m["type"] != "hysteria2" {
+	for _, o := range root.Outbounds {
+		if o.Type != "hysteria2" {
 			continue
 		}
 		var up, down string
-		if v, ok := m["up_mbps"].(float64); ok && v > 0 {
-			up = strconv.Itoa(int(v))
+		if o.UpMbps.ok && o.UpMbps.v > 0 {
+			up = strconv.Itoa(int(o.UpMbps.v))
 		}
-		if v, ok := m["down_mbps"].(float64); ok && v > 0 {
-			down = strconv.Itoa(int(v))
+		if o.DownMbps.ok && o.DownMbps.v > 0 {
+			down = strconv.Itoa(int(o.DownMbps.v))
 		}
 		return up, down
 	}
@@ -597,7 +756,7 @@ func (a *app) derivedHy2ClientBW() (string, string) {
 }
 
 func (a *app) loadLastArgs() {
-	f := filepath.Join(a.configDir, "conf/last-args.conf")
+	f := a.lastArgsFile()
 	if _, err := os.Stat(f); err == nil {
 		a.loadLastArgsFile(f)
 		a.infof("已沿用上次参数 %s（--fresh 可忽略）", f)
@@ -610,7 +769,7 @@ func (a *app) loadLastArgs() {
 // loadLastArgsIfExists 只读场景（sb -n / sb -t）：有 last-args 就加载，
 // 返回是否存在；状态反推由调用方按需 deriveStateFromConfig。
 func (a *app) loadLastArgsIfExists() bool {
-	f := filepath.Join(a.configDir, "conf/last-args.conf")
+	f := a.lastArgsFile()
 	if _, err := os.Stat(f); err != nil {
 		a.resetLastArgState() // 文件没了菜单旧值也不复活，调用方 derive 以 config 为准
 		return false
@@ -664,7 +823,7 @@ WARP 出站默认关（--warp true 或 sb -d 第 15 项开启；agent 内置注�
 `, scriptVersion, a.prog, a.prog, a.prog, a.prog, a.prog, a.configDir, a.configDir)
 }
 
-func (a *app) setArgoTemp() { a.argo, a.argoDomain, a.argoAuth = "true", "", "" }
+func (a *app) setArgoTemp() { a.argo, a.argoDomain, a.argoAuth = triTrue, "", "" }
 
 // trimTokenFields token 尾随换行一致性：守护 readStateFile 是 TrimSpace 后
 // 比对，CLI 从文件反推时若带上尾随换行，sb -n 拼出的订阅链接会带换行、
@@ -683,22 +842,22 @@ func (a *app) trimTokenFields() {
 //     .argo-domain 临时模式下由 watcher 刷新替换旧域名，保留作替换源，
 //     Token 模式 ws 临时域名同理保留。
 //
-// a.argo 未表态（""）时不动文件。
+// a.argo 未表态（triUnset）时不动文件。
 func (a *app) clearStaleArgoFiles() {
 	remove := func(names ...string) {
 		for _, name := range names {
-			os.Remove(filepath.Join(a.configDir, name))
+			os.Remove(name)
 		}
 	}
 	switch {
-	case a.argo == "":
+	case a.argo == triUnset:
 		// 未表态：不猜模式，不删
-	case a.argo != "true":
-		remove(".argo-domain", "tunnel.json", "tunnel.yml")
+	case !a.argo.or(false):
+		remove(a.argoDomainFile(), a.tunnelJSONFile(), a.tunnelYMLFile())
 	case a.isArgoJSONAuth():
-		remove(".argo-domain")
+		remove(a.argoDomainFile())
 	default: // Token 固定或临时隧道
-		remove("tunnel.json", "tunnel.yml")
+		remove(a.tunnelJSONFile(), a.tunnelYMLFile())
 	}
 }
 
@@ -707,10 +866,12 @@ func (a *app) clearStaleArgoFiles() {
 // （含带缓冲的 stdin reader，换掉会丢已缓冲输入）。
 func (a *app) resetAppAfterUninstall() {
 	fresh := newApp()
-	fresh.configDir, fresh.sysctlConf, fresh.binPath = a.configDir, a.sysctlConf, a.binPath
-	fresh.logFile, fresh.sbPath, fresh.systemdDir = a.logFile, a.sbPath, a.systemdDir
-	fresh.initdDir, fresh.runDir, fresh.prog = a.initdDir, a.runDir, a.prog
-	fresh.in, fresh.out, fresh.errOut = a.in, a.out, a.errOut
+	fresh.paths = a.paths
+	fresh.runtimeState = runtimeState{ // 只保留主机路径与 IO 句柄，其余整组 fresh
+		sysctlConf: a.sysctlConf, binPath: a.binPath, logFile: a.logFile,
+		sbPath: a.sbPath, systemdDir: a.systemdDir, initdDir: a.initdDir,
+		runDir: a.runDir, prog: a.prog, in: a.in, out: a.out, errOut: a.errOut,
+	}
 	*a = *fresh
 }
 
@@ -727,18 +888,19 @@ func (a *app) confirmStatsReset() bool {
 func (a *app) setNodeName(v string, manual bool) {
 	a.nodeName, a.nodeManual, a.nodeForceAuto = v, manual, !manual
 }
-func onOff(v string) string {
-	if v == "true" {
+func onOff(v triState) string {
+	if v.or(false) {
 		return "开"
 	}
 	return "关"
 }
 func (a *app) askSNI() bool {
 	def := strOr(a.sni, defaultSNI)
-	if !a.askInput(fmt.Sprintf("SNI [%s]: ", def), def, vNonempty) {
+	sniIn, ok := a.askInput(fmt.Sprintf("SNI [%s]: ", def), def, vNonempty)
+	if !ok {
 		return false
 	}
-	a.sni = inputVal
+	a.sni = sniIn
 	return true
 }
 func (a *app) askCDNChoice() bool {
@@ -746,42 +908,25 @@ func (a *app) askCDNChoice() bool {
 	if def == "" || def == "off" {
 		def = "1"
 	}
-	if !a.askInput(fmt.Sprintf("优选序号 1-%d 或域名/IP[:端口] [%s]: ", len(cdnDomains), def), def, vNonempty) {
+	cdnIn, ok := a.askInput(fmt.Sprintf("优选序号 1-%d 或域名/IP[:端口] [%s]: ", len(cdnDomains), def), def, vNonempty)
+	if !ok {
 		return false
 	}
-	a.cdn = inputVal
+	a.cdn = cdnIn
 	return true
 }
 func (a *app) askRealmCreds() bool {
-	if !a.askInput(fmt.Sprintf("realm server URL [%s]: ", a.hy2RealmURL), a.hy2RealmURL, vNonempty) {
+	realmURL, ok := a.askInput(fmt.Sprintf("realm server URL [%s]: ", a.hy2RealmURL), a.hy2RealmURL, vNonempty)
+	if !ok {
 		return false
 	}
-	a.hy2RealmURL = inputVal
-	if !a.askInput(fmt.Sprintf("realm token [%s]: ", a.hy2RealmToken), a.hy2RealmToken, vNonempty) {
+	a.hy2RealmURL = realmURL
+	realmToken, ok := a.askInput(fmt.Sprintf("realm token [%s]: ", a.hy2RealmToken), a.hy2RealmToken, vNonempty)
+	if !ok {
 		return false
 	}
-	a.hy2RealmToken = inputVal
+	a.hy2RealmToken = realmToken
 	return true
-}
-
-// strFlags 简单字符串 flag 表（值原样赋值）。
-func (a *app) strFlags() map[string]*string {
-	return map[string]*string{
-		"--sni": &a.sni, "--hy2-hopping": &a.hy2Hopping,
-		"--port-map": &a.portMap, "--hy2-obfs": &a.hy2Obfs, "--hy2-up": &a.hy2Up, "--hy2-down": &a.hy2Down,
-		"--hy2-realm-url": &a.hy2RealmURL, "--hy2-realm-token": &a.hy2RealmToken,
-		"--hy2-realm-id": &a.hy2RealmID, "--hy2-realm-stun": &a.hy2RealmSTUN,
-		"--cdn": &a.cdn, "--cdn-port": &a.cdnPort, "--argo-domain": &a.argoDomain,
-		"--argo-auth": &a.argoAuth, "--uuid": &a.uuidOverride, "--subscribe": &a.subscribe,
-		"--agent-bin": &a.agentBinFlag,
-	}
-}
-
-// boolFlags bool flag 表（只收 true|false）。
-func (a *app) boolFlags() map[string]*string {
-	return map[string]*string{
-		"--stats": &a.stats, "--subscribe-argo": &a.subscribeArgo, "--dynamic-sub": &a.dynamicSub, "--auto-update": &a.autoUpdate, "--warp": &a.warp,
-	}
 }
 
 // specialFlags parseArgs 的 switch 单独处理的 flag（可选值/特殊赋值/无值开关）。
@@ -797,11 +942,10 @@ var specialFlags = []string{
 // 由 strFlags/boolFlags/specialFlags 三表派生，不再单独维护清单。
 var knownFlags = func() map[string]bool {
 	m := map[string]bool{}
-	a := &app{}
-	for k := range a.strFlags() {
+	for k := range strFlags() {
 		m[k] = true
 	}
-	for k := range a.boolFlags() {
+	for k := range boolFlags() {
 		m[k] = true
 	}
 	for _, k := range specialFlags {
@@ -855,9 +999,9 @@ func (a *app) parseArgs(args []string) (string, string) {
 			a.ports, a.nodeName = "", ""
 			a.nodeManual, a.nodeForceAuto = false, true
 			a.clientTemplate, a.agentURL, a.subscribeToken = "", "", ""
-			a.subscribeArgo, a.dynamicSub, a.autoUpdate, a.stats, a.statsSecret = "true", "false", "false", "true", ""
-			a.warp = "false"
-			a.hy2Realm, a.hy2RealmID = "false", ""
+			a.subscribeArgo, a.dynamicSub, a.autoUpdate, a.stats, a.statsSecret = triTrue, triFalse, triFalse, triTrue, ""
+			a.warp = triFalse
+			a.hy2Realm, a.hy2RealmID = triFalse, ""
 			a.setArgoTemp()
 		} else {
 			a.loadLastArgs()
@@ -870,28 +1014,25 @@ func (a *app) parseArgs(args []string) (string, string) {
 	need := func(arg string, i int) string {
 		v, ok := flagValue(rest, i)
 		if !ok {
-			a.errf("%s 缺少值（后面没有参数或紧跟另一个参数），已中止，未改动任何配置", arg)
-			a.fixf("给 %s 补上值后重跑；sb --help 看用法", arg)
-			os.Exit(1)
+			a.fatalf(fmt.Sprintf("给 %s 补上值后重跑；sb --help 看用法", arg), "%s 缺少值（后面没有参数或紧跟另一个参数），已中止，未改动任何配置", arg)
 		}
 		return v
 	}
-	strFlags := a.strFlags()
-	boolFlags := a.boolFlags()
+	strFlagDefs := strFlags()
+	boolFlagDefs := boolFlags()
 	for i := 0; i < len(rest); i++ {
 		arg := rest[i]
-		if p, ok := strFlags[arg]; ok {
-			*p = need(arg, i)
+		if d, ok := strFlagDefs[arg]; ok {
+			d.set(a, need(arg, i))
 			i++
 			continue
 		}
-		if p, ok := boolFlags[arg]; ok {
+		if d, ok := boolFlagDefs[arg]; ok {
 			v := need(arg, i)
 			if v != "true" && v != "false" {
-				a.errf("%s 只支持 true|false，当前：%s", arg, v)
-				os.Exit(1)
+				a.fatalf("", "%s 只支持 true|false，当前：%s", arg, v)
 			}
-			*p = v
+			d.set(a, v)
 			i++
 			continue
 		}
@@ -903,9 +1044,7 @@ func (a *app) parseArgs(args []string) (string, string) {
 			raw := need(arg, i)
 			protos, ok := lettersToProtocols(raw)
 			if !ok {
-				a.errf("--protocols 只接受字母（a=全选，b-h 组合如 bcdf），当前：%s", raw)
-				a.fixf("字母对照：%s", protoLetterHint)
-				os.Exit(1)
+				a.fatalf(fmt.Sprintf("字母对照：%s", protoLetterHint), "--protocols 只接受字母（a=全选，b-h 组合如 bcdf），当前：%s", raw)
 			}
 			a.protocols = protos
 			i++
@@ -918,12 +1057,11 @@ func (a *app) parseArgs(args []string) (string, string) {
 			v := need(arg, i)
 			switch {
 			case v == "true" || v == "false":
-				a.hy2Realm = v
+				a.hy2Realm = triState(v)
 			case strings.HasPrefix(v, "http://") || strings.HasPrefix(v, "https://"):
-				a.hy2Realm, a.hy2RealmURL = "true", v
+				a.hy2Realm, a.hy2RealmURL = triTrue, v
 			default:
-				a.errf("--hy2-realm 只支持 true|false 或 realm server URL，当前：%s", v)
-				os.Exit(1)
+				a.fatalf("", "--hy2-realm 只支持 true|false 或 realm server URL，当前：%s", v)
 			}
 			i++
 		case arg == "--cdn-list":
@@ -932,15 +1070,15 @@ func (a *app) parseArgs(args []string) (string, string) {
 		case arg == "--argo":
 			// 可选值：紧跟 true|false 才消费，否则无值=开（不报错）
 			if i+1 < len(rest) && (rest[i+1] == "true" || rest[i+1] == "false") {
-				a.argo = rest[i+1]
+				a.argo = triState(rest[i+1])
 				i++
 			} else {
-				a.argo = "true"
+				a.argo = triTrue
 			}
 		case arg == "--argo=true" || arg == "--argo=false":
-			a.argo = strings.TrimPrefix(arg, "--argo=")
+			a.argo = triState(strings.TrimPrefix(arg, "--argo="))
 		case arg == "--no-argo":
-			a.argo = "false"
+			a.argo = triFalse
 		case arg == "--argo-temp":
 			a.setArgoTemp()
 		case arg == "--agent-url":
@@ -973,9 +1111,7 @@ func (a *app) parseArgs(args []string) (string, string) {
 			os.Exit(0)
 		default:
 			if cmd == "install" || cmd == "generate-config" || cmd == "fast" {
-				a.errf("未知参数：%s（参数打错字不会静默用默认值，已中止）", arg)
-				a.fixf("核对参数拼写后重跑；sb --help 看用法")
-				os.Exit(1)
+				a.fatalf("核对参数拼写后重跑；sb --help 看用法", "未知参数：%s（参数打错字不会静默用默认值，已中止）", arg)
 			}
 			a.warnf("未知参数：%s", arg)
 		}
