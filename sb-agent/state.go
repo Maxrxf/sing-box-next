@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -689,7 +690,6 @@ func shellQuote(s string) string {
 }
 
 func (a *app) saveLastArgs() bool {
-	os.MkdirAll(a.confDir(), 0o755)
 	var b strings.Builder
 	b.WriteString("# sing-box 最小状态（自动生成；端口/凭证等从 conf/config.json 反推，PROTOCOLS 存生成意图，此文件只存不可反推项，含 Argo 凭据勿外传）\n")
 	sip := a.serverIP
@@ -712,29 +712,30 @@ func (a *app) saveLastArgs() bool {
 	}
 	// 所有值一律 shellQuote（load 的 parseShellValue 兼容带引号/裸值旧格式）；
 	// always=空也写（带默认值）。含控制字符的值拒绝落盘（防换行注入伪造行）。
-	ok := true
 	rows := a.lastArgRows(sip, intent)
 	for _, r := range rows {
 		if r.val == "" && !r.always {
 			continue
 		}
 		if hasControl(r.val) {
-			a.warnf("last-args %s 含控制字符，拒绝保存该项", r.key)
-			ok = false
-			continue
+			a.warnf("last-args %s 含控制字符，拒绝保存（全有全无，不写部分状态）", r.key)
+			return false
 		}
 		fmt.Fprintf(&b, "%s=%s\n", r.key, shellQuote(r.val))
 	}
-	dst := a.lastArgsFile()
-	if err := writeFileAtomicSys(dst, []byte(b.String()), 0o600); err != nil {
+	if err := os.MkdirAll(a.confDir(), 0o755); err != nil {
 		a.warnf("保存 last-args 失败: %v", err)
-		ok = false
+		return false
+	}
+	if err := writeFileAtomicSys(a.lastArgsFile(), []byte(b.String()), 0o600); err != nil {
+		a.warnf("保存 last-args 失败: %v", err)
+		return false
 	}
 	if intent != "" {
 		a.protocolIntent = intent
 		a.portMapAligned, a.loadedPortMap = intent, a.portMap
 	}
-	return ok
+	return true
 }
 func strOr(s, def string) string {
 	if s == "" {
@@ -811,9 +812,14 @@ func (a *app) loadLastArgsIfExists() bool {
 	return true
 }
 
+func mustRand(b []byte) {
+	if _, err := io.ReadFull(rand.Reader, b); err != nil {
+		panic("crypto/rand 失败，拒绝生成弱凭证: " + err.Error())
+	}
+}
 func randHex(n int) string {
 	b := make([]byte, n)
-	rand.Read(b)
+	mustRand(b)
 	return hex.EncodeToString(b)
 }
 func randUUID() string {
@@ -821,7 +827,7 @@ func randUUID() string {
 		return strings.TrimSpace(string(b))
 	}
 	raw := make([]byte, 16)
-	rand.Read(raw)
+	mustRand(raw)
 	raw[6] = (raw[6] & 0x0f) | 0x40
 	raw[8] = (raw[8] & 0x3f) | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", raw[0:4], raw[4:6], raw[6:8], raw[8:10], raw[10:16])
