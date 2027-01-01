@@ -15,22 +15,25 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
 
-const scriptVersion = "v7.14"
+const scriptVersion = "v7.15"
 const fallbackVersion = "1.14.11"
 const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
 const defaultAgentURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sb-agent-linux-{arch}"
 
-var protoNames = []string{"xtls-reality", "hysteria2", "tuic", "vless-ws-tls", "anytls-reality", "naive", "snell"}
+var protoNames = []string{"xtls-reality", "hysteria2", "anytls-reality", "tuic", "naive", "snell", "vless-ws-tls"}
 var protoLetters = []string{"b", "c", "d", "e", "f", "g", "h"}
-var protoTransports = []string{"tcp", "udp", "udp", "tcp", "tcp", "both", "tcp"}
-var protoCFPorts = []int{443, 443, 8443, 2096, 8443, 2083, 2053}
+var protoTransports = []string{"tcp", "udp", "tcp", "udp", "both", "tcp", "tcp"}
 
-const cf443Label = "CF443系默认（xtls/hy2 443、tuic/anytls 8443、naive 2083、snell 2053；ws 走 Argo 回环不占公网端口）"
+// ws 末尾 2096 仅端口列表占位（实际 Argo 回环 18081，不监听公网）
+var protoCFPorts = []int{443, 443, 8443, 8443, 2053, 2083, 2096}
+
+const cf443Label = "CF443系默认（xtls/hy2 443、anytls/tuic 8443、naive 2053、snell 2083；ws 走 Argo 回环不占公网端口）"
 
 var cdnDomains = []string{"openai.com", "staticdelivery.nexusmods.com", "www.shopify.com", "cdn.204910.best", "xin.usfox.qzz.io", "saas.sin.fan", "nrt.xxxxxxxx.nyc.mn", "cf.877771.xyz", "nrtcfdns.zone.id", "cloudflare-ip.mofashi.ltd", "cfyx.aliyun.20237737.xyz"}
 
@@ -49,20 +52,21 @@ const (
 )
 
 type app struct {
-	configDir  string
-	sysctlConf string
-	binPath    string
-	logFile    string
-	sbPath     string
-	systemdDir string
-	initdDir   string
-	runDir     string
-	prog       string
-	in         *bufio.Reader
-	inputErrs  int  // 连续输入错误计数，达 5 退出，正确输入重置
-	nodesFull  bool // sb -n --full 显示参数明细
-	out        io.Writer
-	errOut     io.Writer
+	configDir    string
+	sysctlConf   string
+	binPath      string
+	logFile      string
+	sbPath       string
+	systemdDir   string
+	initdDir     string
+	runDir       string
+	prog         string
+	in           *bufio.Reader
+	inputErrs    int  // 连续输入错误计数，达 5 退出，正确输入重置
+	nodesFull    bool // sb -n --full 显示参数明细
+	portMapCanon bool // PORT_MAP 已按当前协议序重排（防 derive 重复重排）
+	out          io.Writer
+	errOut       io.Writer
 	// 参数（命令行 > last-args > 环境 > 默认）
 	protocols      string
 	savedProtocols string
@@ -328,7 +332,7 @@ func isSupported(name string) bool { return protoIndex(name) >= 0 }
 // 协议选择输入只接受字母：a=全选，b-h 组合如 bcdf。
 // 全名/别名不再解析（展示文案仍保留全名+字母保可读性）；
 // 内部 a.protocols 仍存全名逗号串（配置反推/生成用）。
-const protoLetterHint = "a=全选 b=xtls-reality c=hysteria2 d=tuic e=vless-ws-tls f=anytls-reality g=naive h=snell"
+const protoLetterHint = "a=全选 b=xtls-reality c=hysteria2 d=anytls-reality e=tuic f=naive g=snell h=vless-ws-tls"
 
 func lettersToProtocols(input string) (string, bool) {
 	input = strings.TrimSpace(input)
@@ -338,7 +342,7 @@ func lettersToProtocols(input string) (string, bool) {
 	if input == "a" {
 		return defaultProtocols(), true
 	}
-	var out []string
+	var idx []int
 	seen := map[byte]bool{}
 	for i := 0; i < len(input); i++ {
 		ch := input[i]
@@ -346,7 +350,12 @@ func lettersToProtocols(input string) (string, bool) {
 			return "", false
 		}
 		seen[ch] = true
-		out = append(out, protoNames[ch-'b'])
+		idx = append(idx, int(ch-'b'))
+	}
+	sort.Ints(idx) // 归一化为协议表顺序，节点/端口列表顺序与输入顺序无关
+	out := make([]string, len(idx))
+	for i, j := range idx {
+		out[i] = protoNames[j]
 	}
 	return strings.Join(out, ","), true
 }
@@ -777,6 +786,7 @@ func parseShellValue(v string) string {
 }
 
 func (a *app) loadLastArgsFile(path string) {
+	a.portMapCanon = false // PORT_MAP 从文件重读，恢复文件内对齐顺序待 derive 重排
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return
@@ -912,10 +922,37 @@ func (a *app) deriveStateFromConfig() {
 			}
 		}
 	}
-	dProtos := strings.Join(tags, ",")
-	if dProtos == "" {
+	if len(tags) == 0 {
 		return
 	}
+	// 存量 config 入站顺序可能是旧协议序（v7.15 重排序前）或字母输入序：
+	// 按协议名归一化为当前表顺序，端口随协议走；last-args PORT_MAP 与
+	// 旧顺序对齐，同步按名重排，存量端口/映射不变、节点顺序变新序。
+	order := make([]int, len(tags))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(x, y int) bool {
+		ix, iy := protoIndex(tags[order[x]]), protoIndex(tags[order[y]])
+		if ix < 0 {
+			ix = len(protoNames)
+		}
+		if iy < 0 {
+			iy = len(protoNames)
+		}
+		return ix < iy
+	})
+	cTags := make([]string, len(tags))
+	cPorts := make([]string, len(tags))
+	for i, j := range order {
+		cTags[i], cPorts[i] = tags[j], ports[j]
+	}
+	if a.portMap != "" && !a.portMapCanon {
+		a.portMap = trimJoined(strings.Split(remapPortsFor(strings.Join(tags, ","), a.portMap, strings.Join(cTags, ",")), ","))
+		a.portMapCanon = true
+	}
+	tags, ports = cTags, cPorts
+	dProtos := strings.Join(tags, ",")
 	wsKept := hasProto(a.savedProtocols, "vless-ws-tls") && !hasProto(dProtos, "vless-ws-tls")
 	if !wsKept {
 		a.protocols = dProtos
