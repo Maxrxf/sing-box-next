@@ -58,7 +58,7 @@ import (
 //     计数清零。固定隧道（域名非 trycloudflare.com）不自愈；cloudflared
 //     metrics 无响应（隧道被手动停/进程不在）时不自愈，避免违背 sb -a。
 
-const agentVersion = "sb-agent v2.0.31"
+const agentVersion = "sb-agent v2.0.32"
 
 // daemon 守护进程全部状态：flag 参数（paths 内嵌 configDir 与
 // 全部固定路径）+ 运行时缓存/限流/待办。单进程单实例，main 构造
@@ -87,10 +87,6 @@ type daemon struct {
 	wsPathMu     sync.Mutex // ws path 缓存（currentWSPath）
 	wsPathCached string
 	wsPathAt     time.Time
-
-	serverFieldReMu sync.Mutex // 动态订阅 server 字段正则缓存
-	serverFieldReIP string
-	serverFieldRe   *regexp.Regexp
 
 	limiter     *rateLimiter  // 非 ws 路径令牌桶
 	dispatchSem chan struct{} // 非 ws 并发上限
