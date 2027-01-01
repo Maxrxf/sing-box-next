@@ -4,10 +4,13 @@ package main
 // 产物 links.txt、info.txt、config.json、sing-box.json、subscription.b64。
 
 import (
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -47,8 +50,9 @@ type genParams struct {
 	ArgoType        string
 	ArgoDomainEff   string
 	CDNPort         int
-	CDNPreferred    string // Argo ws 连接地址优选（SNI/Host 仍隧道域名）；空=地址即隧道域名
-	WsPath          string // ws path（/xxx-vless，独立随机串不含 UUID；空=生成时随机）
+	CDNPreferred    string   // Argo ws 连接地址优选（SNI/Host 仍隧道域名）；空=地址即隧道域名
+	AnyTLSPadding   []string // anytls padding_scheme（存量读回复用，空/非法=随机生成温和方案）
+	WsPath          string   // ws path（/xxx-vless，独立随机串不含 UUID；空=生成时随机）
 	// 阶段 4：模板注入 / info 全文 / 服务端 config 组装
 	TemplateFile string
 	StatsEnabled bool
@@ -361,13 +365,130 @@ func (g *genOut) ws() error {
 	return nil
 }
 
+// ---- anytls padding_scheme ----
+// sing-box 默认方案：
+//   stop=8 / 0=30-30 / 1=100-400 /
+//   2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000 /
+//   3=9-9,500-1000 / 4..7=500-1000
+// 随机化只在默认骨架上温和扰动各范围边界（约 ±10-20%，均值基本不变，
+// 不激进放大流量），stop 与 checkpoint 结构保持默认倾向；每台新装
+// 方案不同，避免全网同一公开分布。存量方案由 derive 读回复用，不轮换。
+
+func randInt(lo, hi int) int { // 闭区间 [lo,hi]，crypto/rand
+	if hi <= lo {
+		return lo
+	}
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return (lo + hi) / 2
+	}
+	return lo + int(binary.BigEndian.Uint32(b[:])%uint32(hi-lo+1))
+}
+
+// padRange 以默认 [defLo,defHi] 为中心温和扰动：边界各 ±pct%，且保证 lo<hi、
+// 宽度不塌缩到默认宽度的 40% 以下（固定值方案 defLo==defHi 时给小宽度）。
+func padRange(defLo, defHi, pct int) string {
+	if defLo == defHi { // 固定值行：整体小幅平移 + 小宽度展开
+		d := defLo * pct / 100
+		if d < 1 {
+			d = 1
+		}
+		lo := defLo + randInt(-d, d)
+		return fmt.Sprintf("%d-%d", lo, lo+randInt(0, d))
+	}
+	jitter := func(v int) int {
+		d := v * pct / 100
+		if d < 1 {
+			d = 1
+		}
+		return randInt(v-d, v+d)
+	}
+	lo, hi := jitter(defLo), jitter(defHi)
+	minW := (defHi - defLo) * 2 / 5
+	if minW < 2 {
+		minW = 2
+	}
+	if hi-lo < minW {
+		hi = lo + minW
+	}
+	return fmt.Sprintf("%d-%d", lo, hi)
+}
+
+func randomAnyTLSPaddingScheme() []string {
+	big := func() string { return padRange(500, 1000, 10) } // 450-550 .. 900-1100
+	return []string{
+		"stop=8",
+		"0=" + padRange(30, 30, 15),
+		"1=" + padRange(100, 400, 20),
+		"2=" + padRange(400, 500, 10) + ",c," + big() + ",c," + big() + ",c," + big() + ",c," + big(),
+		"3=" + padRange(9, 9, 15) + "," + big(),
+		"4=" + big(),
+		"5=" + big(),
+		"6=" + big(),
+		"7=" + big(),
+	}
+}
+
+// validAnyTLSPaddingScheme 存量方案复用前校验：格式须为 stop=N 与
+// idx=min-max[,c|min-max...] 行，数值有界、idx 不重复。非法/空视为无方案。
+func validAnyTLSPaddingScheme(scheme []string) bool {
+	if len(scheme) == 0 || len(scheme) > 64 {
+		return false
+	}
+	seen := map[int]bool{}
+	rules := 0
+	for _, line := range scheme {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok || v == "" {
+			return false
+		}
+		if k == "stop" {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 || n > 64 {
+				return false
+			}
+			continue
+		}
+		idx, err := strconv.Atoi(k)
+		if err != nil || idx < 0 || idx > 63 || seen[idx] {
+			return false
+		}
+		seen[idx] = true
+		rules++
+		for _, item := range strings.Split(v, ",") {
+			if item == "c" {
+				continue
+			}
+			loS, hiS, ok := strings.Cut(item, "-")
+			if !ok {
+				return false
+			}
+			lo, err1 := strconv.Atoi(loS)
+			hi, err2 := strconv.Atoi(hiS)
+			if err1 != nil || err2 != nil || lo < 0 || hi < lo || hi > 65535 {
+				return false
+			}
+		}
+	}
+	return rules > 0
+}
+
 func (g *genOut) anytls(pr genProto) error {
 	p := g.p
+	// padding_scheme：存量读回复用（旧客户端不断链），新装/无方案随机生成。
+	// 只写入站：sing-box anytls 出站无此字段（写了客户端 check 直接报错），
+	// 方案由服务端在 AnyTLS 协议内下发给客户端同步（cmdUpdatePaddingScheme），
+	// 客户端（含链接导入）自动采用同一方案，无需在出站/链接里携带。
+	scheme := p.AnyTLSPadding
+	if !validAnyTLSPaddingScheme(scheme) {
+		scheme = randomAnyTLSPaddingScheme()
+	}
 	g.addInbound(map[string]any{
 		"type": "anytls", "tag": "anytls-reality", "listen": "::", "listen_port": pr.Port,
-		"tcp_fast_open": true,
-		"users":         []any{map[string]any{"password": p.UUID}},
-		"tls":           realityTLS(p.SNI, p.Priv, pr.ShortID, true),
+		"tcp_fast_open":  true,
+		"users":          []any{map[string]any{"password": p.UUID}},
+		"padding_scheme": scheme,
+		"tls":            realityTLS(p.SNI, p.Priv, pr.ShortID, true),
 	})
 	g.addOutbound("anytls-reality", map[string]any{
 		"type": "anytls", "tag": p.NodeName + "-anytls-reality", "server": p.ServerIP,
