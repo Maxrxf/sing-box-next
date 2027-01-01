@@ -259,25 +259,23 @@ func warpHTTPClientsObj() []any {
 }
 
 // warpRouteObj 组 route 段：远程 geosite 规则集命中走 warp，final 直连。
+// sing-box 1.14 起 tag 接受数组，一次定义多个共享选项的规则集，
+// url 中 {tag} 占位符逐个替换；update_interval 省略即默认 1d。
 func warpRouteObj() jObj {
 	tags := make([]any, 0, len(warpRuleSets))
-	sets := make([]any, 0, len(warpRuleSets))
 	for _, name := range warpRuleSets {
-		tag := "geosite-" + name
-		tags = append(tags, tag)
-		sets = append(sets, jObj{
-			{"type", "remote"},
-			{"tag", tag},
-			{"url", "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/" + tag + ".srs"},
-			{"update_interval", "24h0m0s"},
-		})
+		tags = append(tags, "geosite-"+name)
 	}
 	return jObj{
 		{"rules", []any{
 			jObj{{"action", "sniff"}},
 			jObj{{"rule_set", tags}, {"outbound", "warp"}},
 		}},
-		{"rule_set", sets},
+		{"rule_set", []any{jObj{
+			{"type", "remote"},
+			{"tag", tags},
+			{"url", "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/{tag}.srs"},
+		}}},
 		{"default_http_client", "rule-set-direct"},
 		{"final", "direct"},
 	}
