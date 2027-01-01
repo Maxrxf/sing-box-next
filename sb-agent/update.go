@@ -7,13 +7,21 @@ package main
 // 复验失败回滚，并重启守护服务。
 // 手动 sb update-agent 立即更新；守护周期检查默认关，sb -d 第 14 项
 // 或 --auto-update true 开启后每 24h 检查并自动更新。
+//
+// 下载源一律 https-only（与引导脚本一致）：agentURL、
+// SB_AGENT_VERSION_URL、SB_GH_MIRROR 为 http 或非法 URL 时拒绝并
+// 报错/忽略镜像，不走明文。自定义 agentURL 按同目录布局推导
+// VERSION 与 SHA256SUMS，SHA256SUMS 条目名取 URL 文件名本身
+// （{arch} 替换后），不要求必须叫 sb-agent-linux-{arch}。
 
 import (
 	"fmt"
 	"io"
 	"log"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -22,29 +30,82 @@ import (
 
 const defaultVersionURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/VERSION"
 
-// agentVersionURL 版本文件 URL：SB_AGENT_VERSION_URL 覆盖；否则由 agent
-// 下载 URL 推导（.../sb-agent-linux-{arch} -> .../VERSION），自定义 URL
-// 推导不出时回退默认仓库。
+// validateHTTPSURL 下载源校验：只接受 https、须有 host、拒绝
+// userinfo/fragment/空格控制字符。{arch} 占位符在校验前替换为
+// amd64 探形（花括号本身不是合法 URL 字符）。
+func validateHTTPSURL(raw string) error {
+	if raw == "" {
+		return fmt.Errorf("URL 为空")
+	}
+	if strings.ContainsAny(raw, " \t\r\n") || hasControl(raw) {
+		return fmt.Errorf("URL 含空格/控制字符：%q", raw)
+	}
+	probe := strings.ReplaceAll(raw, "{arch}", "amd64")
+	u, err := url.Parse(probe)
+	if err != nil {
+		return fmt.Errorf("URL 解析失败 %q：%v", raw, err)
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("下载地址须为 https://（拒绝明文下载）：%s", raw)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("URL 缺 host：%s", raw)
+	}
+	if u.User != nil {
+		return fmt.Errorf("URL 不得带 userinfo 凭证：%s", u.Redacted())
+	}
+	if u.Fragment != "" {
+		return fmt.Errorf("URL 不得带 fragment：%s", raw)
+	}
+	return nil
+}
+
+// siblingURL 同目录文件 URL：把 agentURL 路径最后一段换成 name
+// （query 丢弃）。推导不出（无文件名段）返回空。
+func siblingURL(agentURL, name string) string {
+	probe := strings.ReplaceAll(agentURL, "{arch}", "amd64")
+	u, err := url.Parse(probe)
+	if err != nil || u.Host == "" || path.Base(u.Path) == "." || path.Base(u.Path) == "/" {
+		return ""
+	}
+	u.Path = path.Join(path.Dir(u.Path), name)
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
+// agentVersionURL 版本文件 URL：SB_AGENT_VERSION_URL 覆盖；否则取
+// agent 下载 URL 同目录的 VERSION（自定义源按自家布局查版本，不
+// 拿上游版本号校验自定义二进制）；推导不出时回退默认仓库。
 func agentVersionURL(agentURL string) string {
 	if v := os.Getenv("SB_AGENT_VERSION_URL"); v != "" {
 		return v
 	}
-	if strings.Contains(agentURL, "sb-agent-linux-{arch}") {
-		return strings.Replace(agentURL, "sb-agent-linux-{arch}", "VERSION", 1)
+	if v := siblingURL(agentURL, "VERSION"); v != "" {
+		return v
 	}
 	return defaultVersionURL
 }
 
-// mirrorURLs 直连 + GitHub 镜像 fallback（downloadBinary 与版本检查共用）
-func mirrorURLs(url string) []string {
-	urls := []string{url}
+// mirrorURLs 直连 + GitHub 镜像 fallback（downloadBinarySHA 与版本
+// 检查共用）。镜像须 https：SB_GH_MIRROR 为 http/非法时忽略镜像
+// 并日志上报，只走直连（不降明文）。
+func mirrorURLs(rawURL string) []string {
+	urls := []string{rawURL}
 	mirror := envOr("SB_GH_MIRROR", "https://gh-proxy.com/")
 	if mirror == "none" || mirror == "off" || mirror == "-" {
 		mirror = ""
 	}
-	if mirror != "" && (strings.HasPrefix(url, "https://github.com/") ||
-		strings.HasPrefix(url, "https://raw.githubusercontent.com/")) {
-		urls = append(urls, strings.TrimSuffix(mirror, "/")+"/"+url)
+	if mirror == "" {
+		return urls
+	}
+	if err := validateHTTPSURL(mirror); err != nil {
+		log.Printf("SB_GH_MIRROR 非法已忽略（只走直连）：%v；镜像须为 https:// 前缀或 none/off 禁用", err)
+		return urls
+	}
+	if strings.HasPrefix(rawURL, "https://github.com/") ||
+		strings.HasPrefix(rawURL, "https://raw.githubusercontent.com/") {
+		urls = append(urls, strings.TrimSuffix(mirror, "/")+"/"+rawURL)
 	}
 	return urls
 }
@@ -67,8 +128,12 @@ func parseVersionFile(body string) (string, string) {
 }
 
 func fetchRemoteVersion(agentURL string) (string, string, error) {
+	versionURL := agentVersionURL(agentURL)
+	if err := validateHTTPSURL(versionURL); err != nil {
+		return "", "", fmt.Errorf("版本文件地址非法：%w", err)
+	}
 	var lastErr error
-	for _, u := range mirrorURLs(agentVersionURL(agentURL)) {
+	for _, u := range mirrorURLs(versionURL) {
 		client := secureHTTPClient(30 * time.Second)
 		resp, err := client.Get(u)
 		if err != nil {
@@ -111,16 +176,30 @@ func parseSHA256SUMS(body, name string) string {
 	return ""
 }
 
-// fetchAgentSHA 从 agent 下载 URL 同目录的 SHA256SUMS 取对应架构哈希；
-// 推导不出或拉不到返回空，调用方 fail-closed 拒绝下载/更新（不降级）。
+// agentSHAEntry 自定义 agentURL 的 SHA256SUMS 位置与条目名：
+// sums 在同目录，条目名是 {arch} 替换后的 URL 文件名。文件名
+// 为空/推导不出返回 ok=false，调用方报具体原因而非误导查网络。
+func agentSHAEntry(agentURL, arch string) (sumsURL, entry string, ok bool) {
+	resolved := strings.ReplaceAll(agentURL, "{arch}", arch)
+	u, err := url.Parse(resolved)
+	if err != nil || u.Host == "" {
+		return "", "", false
+	}
+	entry = path.Base(u.Path)
+	if entry == "." || entry == "/" || entry == "" {
+		return "", "", false
+	}
+	sumsURL = siblingURL(agentURL, "SHA256SUMS")
+	return sumsURL, entry, sumsURL != ""
+}
+
+// fetchAgentSHA 从 agent 下载 URL 同目录的 SHA256SUMS 取对应文件
+// 哈希；取不到返回空并日志说明具体环节，调用方 fail-closed 拒绝
+// 下载/更新（不降级）。
 func fetchAgentSHA(agentURL, arch string) string {
-	sumsURL := ""
-	switch {
-	case strings.Contains(agentURL, "sb-agent-linux-{arch}"):
-		sumsURL = strings.Replace(agentURL, "sb-agent-linux-{arch}", "SHA256SUMS", 1)
-	case strings.Contains(agentURL, "sb-agent-linux-"+arch):
-		sumsURL = strings.Replace(agentURL, "sb-agent-linux-"+arch, "SHA256SUMS", 1)
-	default:
+	sumsURL, entry, ok := agentSHAEntry(agentURL, arch)
+	if !ok {
+		log.Printf("agent 下载 URL 无法推导 SHA256SUMS 位置/条目名（须形如 https://host/目录/文件名，支持 {arch} 占位符）：%s", agentURL)
 		return ""
 	}
 	for _, u := range mirrorURLs(sumsURL) {
@@ -134,9 +213,10 @@ func fetchAgentSHA(agentURL, arch string) string {
 		if resp.StatusCode != 200 {
 			continue
 		}
-		if sha := parseSHA256SUMS(string(body), "sb-agent-linux-"+arch); sha != "" {
+		if sha := parseSHA256SUMS(string(body), entry); sha != "" {
 			return sha
 		}
+		log.Printf("SHA256SUMS（%s）里没有条目 %s，自定义 agent-url 须在同目录发布含该文件名的 SHA256SUMS", u, entry)
 	}
 	return ""
 }
@@ -144,33 +224,55 @@ func fetchAgentSHA(agentURL, arch string) string {
 // downloadAgentBinary 下载并原子替换 dest；SHA256SUMS 哈希取不到即
 // fail-closed 拒绝（守护自动更新同样永不降级）。替换前备份旧二进制，
 // 替换后复验 --version 失败则回滚旧版。失败不动/恢复现有 dest。
+// dest 已有更高 agent 版本时拒绝降级覆盖。
 func downloadAgentBinary(agentURL, dest, wantAgentVer string) bool {
 	arch := agentArch()
 	if arch == "" || agentURL == "" {
 		return false
 	}
+	if err := validateHTTPSURL(agentURL); err != nil {
+		log.Printf("agent 更新拒绝：%v", err)
+		return false
+	}
 	sha := fetchAgentSHA(agentURL, arch)
 	if !isSHA256Hex(sha) {
-		log.Printf("agent 更新拒绝：未取得 SHA256SUMS 校验和（%s），fail-closed 不下载未验证二进制；检查网络/GitHub 可达性后重试", agentURL)
+		log.Printf("agent 更新拒绝：未取得 SHA256SUMS 校验和（%s），fail-closed 不下载未验证二进制；检查网络/GitHub 可达性与同目录 SHA256SUMS 后重试", agentURL)
 		return false
 	}
 	url := strings.ReplaceAll(agentURL, "{arch}", arch)
+	destVer := agentVersionOf(dest)
 	verify := func(p string) bool {
 		out := cmdOut(p, "--version")
 		if !strings.Contains(out, "sb-agent") {
 			return false
 		}
-		return wantAgentVer == "" || strings.Contains(out, wantAgentVer)
+		if wantAgentVer != "" && !strings.Contains(out, wantAgentVer) {
+			return false
+		}
+		// 降级防护：下载到的版本低于现有 dest 不覆盖
+		if destVer != "" {
+			if got := versionNumRe.FindString(out); got == "" ||
+				versionCompare(got, strings.TrimPrefix(destVer, "v")) < 0 {
+				log.Printf("agent 更新拒绝降级：下载版 %s 低于现有 %s（%s），现有二进制未动", got, destVer, dest)
+				return false
+			}
+		}
+		return true
 	}
 	// 备份旧二进制（同目录随机名），供替换后复验失败回滚
 	backup := ""
+	keepBackup := false
 	if st, err := os.Stat(dest); err == nil && st.Mode().IsRegular() {
 		backup = atomicTmpPath(dest + ".bak")
 		if err := copyFileAtomicSys(dest, backup, 0o755); err != nil {
 			log.Printf("agent 更新中止：备份旧二进制失败 %s：%v", dest, err)
 			return false
 		}
-		defer os.Remove(backup)
+		defer func() {
+			if !keepBackup {
+				os.Remove(backup)
+			}
+		}()
 	}
 	a := &app{out: os.Stdout, errOut: os.Stderr, logFile: os.DevNull}
 	if !a.downloadBinarySHA(url, dest, verify, sha) {
@@ -180,9 +282,9 @@ func downloadAgentBinary(agentURL, dest, wantAgentVer string) bool {
 		log.Printf("agent 更新后复验 --version 失败，回滚旧二进制")
 		if backup != "" {
 			if err := os.Rename(backup, dest); err != nil {
-				log.Printf("agent 回滚失败（旧版备份在 %s）：%v，请手动 mv 回 %s", backup, err, dest)
-				// 保留备份文件供手动恢复：取消 defer 删除靠改名标记
-				os.Rename(backup, dest+".bak.rollback")
+				// 保留备份供手动恢复，defer 不得删掉唯一旧版副本
+				keepBackup = true
+				log.Printf("agent 回滚失败（旧版备份保留在 %s）：%v，请手动 mv 回 %s", backup, err, dest)
 			}
 		} else {
 			os.Remove(dest)
@@ -192,8 +294,21 @@ func downloadAgentBinary(agentURL, dest, wantAgentVer string) bool {
 	return true
 }
 
-// updateAgentCore 检查并（有新版时）更新；返回 (已更新, 错误说明)
+// updateAgentCore 检查并（有新版时）更新；返回 (已更新, 错误说明)。
+// 全程持 .agent-update.lock 独占锁：守护周期检查与手动
+// update-agent 并发时后到者直接报忙，不双写替换二进制。
 func updateAgentCore(agentURL, configDir string) (bool, string) {
+	if err := validateHTTPSURL(agentURL); err != nil {
+		return false, fmt.Sprintf("agent 下载地址非法：%v", err)
+	}
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		return false, fmt.Sprintf("创建配置目录失败 %s：%v", configDir, err)
+	}
+	lock, err := tryFlockFile(filepath.Join(configDir, ".agent-update.lock"), 0)
+	if err != nil {
+		return false, "已有 agent 更新在进行（守护自动更新或另一个 sb update-agent），稍后重试"
+	}
+	defer unlockFlock(lock)
 	remote, wantAgent, err := fetchRemoteVersion(agentURL)
 	if err != nil {
 		return false, fmt.Sprintf("查最新版失败：%v", err)
@@ -218,6 +333,11 @@ func (a *app) doUpdateAgent() int {
 		a.fixf("去掉 --agent-url - 恢复默认仓库地址，或手动下载新版二进制覆盖 %s/sb-agent", a.configDir)
 		return 1
 	}
+	if err := validateHTTPSURL(a.agentURL); err != nil {
+		a.errf("agent 下载地址非法：%v", err)
+		a.fixf("改用 https:// 地址（--agent-url https://.../sb-agent-linux-{arch}，同目录须有 VERSION 与 SHA256SUMS），或去掉 --agent-url 恢复默认仓库")
+		return 1
+	}
 	a.infof("当前 %s（%s），检查仓库最新版...", scriptVersion, version)
 	updated, msg := updateAgentCore(a.agentURL, a.configDir)
 	if !updated {
@@ -239,10 +359,27 @@ func (a *app) doUpdateAgent() int {
 	return 0
 }
 
+// startDaemonRestart 拉起 detached 重启命令（sleep 1 后重启本
+// 服务，避开自杀竞态）；Start 失败返回错误，调用方不得假装已
+// 重启而退出（systemd Restart=on-failure 对 exit 0 不拉起）。
+func startDaemonRestart() error {
+	restart := "systemctl restart sing-box-agent"
+	if _, err := os.Stat("/etc/init.d/sing-box-agent"); err == nil {
+		restart = "rc-service sing-box-agent restart"
+	}
+	cmd := exec.Command("sh", "-c", "sleep 1; "+restart)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("拉起守护重启命令失败（%s）：%w", restart, err)
+	}
+	return nil
+}
+
 // daemonAutoUpdate 守护周期检查（开启时每 24h）：仅当远端版本高于
 // 当前（updateAgentCore 内 versionCompare 把关，永不降版本）且
 // SHA256SUMS 哈希校验通过（fail-closed，永不降级）才替换；替换后
 // 拉起 detached 重启命令再退出本进程，由 init 用新二进制拉起。
+// 重启命令拉起失败则不退出：旧进程继续跑，下周期检查会重试
+// （运行版仍低于远端，不会被误判已最新）。
 func daemonAutoUpdate() {
 	agentURL := envOr("SB_AGENT_URL", defaultAgentURL)
 	updated, msg := updateAgentCore(agentURL, cfg.configDir)
@@ -251,11 +388,9 @@ func daemonAutoUpdate() {
 		return
 	}
 	log.Printf("agent 自动更新：%s，重启守护进程", msg)
-	restart := "systemctl restart sing-box-agent"
-	if _, err := os.Stat("/etc/init.d/sing-box-agent"); err == nil {
-		restart = "rc-service sing-box-agent restart"
+	if err := startDaemonRestart(); err != nil {
+		log.Printf("agent 自动更新已替换二进制但%v；本进程继续运行旧版，下周期重试重启，也可手动重启 sing-box-agent 服务", err)
+		return
 	}
-	cmd := exec.Command("sh", "-c", "sleep 1; "+restart)
-	cmd.Start()
 	os.Exit(0)
 }
