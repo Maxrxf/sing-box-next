@@ -382,7 +382,7 @@ func (a *app) generateConfig() {
 		Hy2Hopping: a.hy2Hopping, Hy2Realm: a.hy2Realm == "true",
 		Hy2RealmURL: a.hy2RealmURL, Hy2RealmToken: a.hy2RealmToken,
 		Hy2RealmID: a.hy2RealmID, Hy2RealmSTUN: a.hy2RealmSTUN,
-		ArgoEnabled: a.argoEnabled, ArgoType: a.argoType, ArgoDomainEff: a.argoDomainEff,
+		ArgoType: a.argoType, ArgoDomainEff: a.argoDomainEff,
 		CDNPreferred: cdnPreferred,
 		TemplateFile: filepath.Join(a.genTmp, "client-template.json"),
 		StatsEnabled: a.stats == "true", StatsSecret: a.statsSecret, StatsPort: statsPort,
