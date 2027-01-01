@@ -229,6 +229,8 @@ func warpEndpointObj(w *warpAccount) jObj {
 		{"address", host},
 		{"port", port},
 		{"public_key", w.PeerPublicKey},
+		// allowed_ips 双栈全路由：1.15 起省略默认双栈，但 1.14
+		// check 报 missing allowed ips，必须显式写。
 		{"allowed_ips", []any{"0.0.0.0/0", "::/0"}},
 	}
 	if len(w.Reserved) > 0 {
