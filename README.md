@@ -1,6 +1,6 @@
 # sing-box-next
 
-sing-box 七协议安装脚本 v7.39（GPL-3.0）。
+sing-box 七协议安装脚本 v7.40（GPL-3.0）。
 
 只保留七个协议（共用一个 UUID）：xtls-reality（Vision）、hysteria2（gecko 混淆）、anytls-reality（padding_scheme 新装随机温和方案、存量复用）、tuic、naive、snell、vless-ws-tls（只 Argo + CDN 优选地址，默认优选 openai.com，SNI/Host 为隧道域名；优选失效把连接地址改回隧道域名，sb -d 第 4 项可换优选或关闭）。
 
@@ -58,7 +58,7 @@ bash sing-box-install-optimized.sh install --protocols bcdf  # 非交互选协�
 源码在 `sb-agent/`，零第三方依赖，静态编译：
 
 ```bash
-cd sb-agent && CGO_ENABLED=0 go build -trimpath -tags nethttpomithttp2 -gcflags='std=-l' -gcflags='internal/runtime/maps=' -gcflags='net/http=' -gcflags='crypto/tls=' -gcflags='bytes=' -gcflags='strings=' -gcflags='sync=' -gcflags='encoding/json=' -ldflags="-s -w -buildid=" -o sb-agent .
+cd sb-agent && CGO_ENABLED=0 go build -trimpath -tags nethttpomithttp2 -gcflags='std=-l' -gcflags='sb-agent=-l' -gcflags='internal/runtime/maps=' -gcflags='net/http=' -gcflags='crypto/tls=' -gcflags='bytes=' -gcflags='strings=' -gcflags='sync=' -gcflags='encoding/json=' -ldflags="-s -w -buildid=" -o sb-agent .
 ```
 
 发布：二进制由 GitHub Actions 工作流（`.github/workflows/release.yml`）构建，
