@@ -18,10 +18,14 @@ type jPair struct {
 }
 type jObj []jPair
 
+// maxJSONDepth 递归深度上限：配置/模板正常深度远小于此，
+// 防恶意/损坏的深嵌套 JSON 把递归解析/输出打爆栈。
+const maxJSONDepth = 128
+
 func parseOrdered(data []byte) (any, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
-	v, err := parseValue(dec)
+	v, err := parseValueDepth(dec, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -31,7 +35,10 @@ func parseOrdered(data []byte) (any, error) {
 	return v, nil
 }
 
-func parseValue(dec *json.Decoder) (any, error) {
+func parseValueDepth(dec *json.Decoder, depth int) (any, error) {
+	if depth > maxJSONDepth {
+		return nil, fmt.Errorf("JSON 嵌套超过 %d 层，拒绝解析", maxJSONDepth)
+	}
 	t, err := dec.Token()
 	if err != nil {
 		return nil, err
@@ -46,11 +53,15 @@ func parseValue(dec *json.Decoder) (any, error) {
 				if err != nil {
 					return nil, err
 				}
-				val, err := parseValue(dec)
+				key, ok := kt.(string)
+				if !ok {
+					return nil, fmt.Errorf("JSON 对象键不是字符串：%v", kt)
+				}
+				val, err := parseValueDepth(dec, depth+1)
 				if err != nil {
 					return nil, err
 				}
-				obj = append(obj, jPair{kt.(string), val})
+				obj = append(obj, jPair{key, val})
 			}
 			if _, err := dec.Token(); err != nil {
 				return nil, err
@@ -59,7 +70,7 @@ func parseValue(dec *json.Decoder) (any, error) {
 		case '[':
 			arr := []any{}
 			for dec.More() {
-				val, err := parseValue(dec)
+				val, err := parseValueDepth(dec, depth+1)
 				if err != nil {
 					return nil, err
 				}
@@ -116,6 +127,12 @@ func writeJSONString(b *strings.Builder, s string) {
 }
 
 func writeOrdered(b *strings.Builder, v any, depth int) {
+	if depth > maxJSONDepth {
+		// 正常输入经 parseOrdered 已限深、toOrdered 构造深度有限；
+		// 这里只是防栈溢出的最后防线，超深子树写 null 不再递归。
+		b.WriteString("null")
+		return
+	}
 	ind := strings.Repeat("  ", depth)
 	ind1 := strings.Repeat("  ", depth+1)
 	switch t := v.(type) {
@@ -185,7 +202,12 @@ func marshalOrdered(v any) []byte {
 
 // toOrdered 把内存构造的 map/切片转有序 JSON（map 键排序，与旧
 // json.Marshal 落盘再 parseOrdered 的键序一致，产物逐字节不变）。
-func toOrdered(v any) any {
+func toOrdered(v any) any { return toOrderedDepth(v, 0) }
+
+func toOrderedDepth(v any, depth int) any {
+	if depth > maxJSONDepth {
+		return nil
+	}
 	switch t := v.(type) {
 	case map[string]any:
 		keys := make([]string, 0, len(t))
@@ -195,13 +217,13 @@ func toOrdered(v any) any {
 		sort.Strings(keys)
 		obj := make(jObj, 0, len(t))
 		for _, k := range keys {
-			obj = append(obj, jPair{k, toOrdered(t[k])})
+			obj = append(obj, jPair{k, toOrderedDepth(t[k], depth+1)})
 		}
 		return obj
 	case []any:
 		arr := make([]any, len(t))
 		for i, e := range t {
-			arr[i] = toOrdered(e)
+			arr[i] = toOrderedDepth(e, depth+1)
 		}
 		return arr
 	case []string:
