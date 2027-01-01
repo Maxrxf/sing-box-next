@@ -367,14 +367,7 @@ func (a *app) downloadBinary(url, dest string, verify func(string) bool) bool {
 			return err == nil && st.Size() > 0
 		}
 	}
-	mirror := envOr("SB_GH_MIRROR", "https://gh-proxy.com/")
-	if mirror == "none" || mirror == "off" || mirror == "-" {
-		mirror = ""
-	}
-	urls := []string{url}
-	if mirror != "" && (strings.HasPrefix(url, "https://github.com/") || strings.HasPrefix(url, "https://raw.githubusercontent.com/")) {
-		urls = append(urls, strings.TrimSuffix(mirror, "/")+"/"+url)
-	}
+	urls := mirrorURLs(url)
 	os.MkdirAll(filepath.Dir(dest), 0o755)
 	tmp := fmt.Sprintf("%s.tmp.%d", dest, os.Getpid())
 	for i, u := range urls {
@@ -809,38 +802,12 @@ func (a *app) removeServiceUnit(unit string) {
 	os.Remove(filepath.Join(a.systemdDir, unit+".service"))
 	cmdOK("systemctl", "daemon-reload")
 }
-func (a *app) legacyPIDRunning(name string) bool {
-	b, err := os.ReadFile(filepath.Join(a.configDir, name+".pid"))
-	if err != nil {
-		return false
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
-	return err == nil && pid > 0 && syscall.Kill(pid, 0) == nil
-}
-func (a *app) legacyPIDStop(name string) {
-	pidFile := filepath.Join(a.configDir, name+".pid")
-	b, _ := os.ReadFile(pidFile)
-	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-	if pid <= 0 || syscall.Kill(pid, 0) != nil {
-		os.Remove(pidFile)
-		return
-	}
-	syscall.Kill(pid, syscall.SIGTERM)
-	for i := 0; i < 25 && syscall.Kill(pid, 0) == nil; i++ {
-		time.Sleep(200 * time.Millisecond)
-	}
-	if syscall.Kill(pid, 0) == nil {
-		syscall.Kill(pid, syscall.SIGKILL)
-		time.Sleep(500 * time.Millisecond)
-	}
-	os.Remove(pidFile)
-}
 func (a *app) manualRunning(name string) bool {
 	svc := openrcSvcName(name)
-	if _, err := os.Stat(filepath.Join(a.initdDir, svc)); err == nil {
-		return cmdOK("rc-service", svc, "status")
+	if _, err := os.Stat(filepath.Join(a.initdDir, svc)); err != nil {
+		return false
 	}
-	return a.legacyPIDRunning(name)
+	return cmdOK("rc-service", svc, "status")
 }
 func (a *app) manualStart(name, label string) bool {
 	svc := openrcSvcName(name)
@@ -853,7 +820,6 @@ func (a *app) manualStart(name, label string) bool {
 		a.printf("%s 已在运行（pid %s）\n", label, a.manualPID(name))
 		return true
 	}
-	a.legacyPIDStop(name)
 	os.Remove(filepath.Join(a.configDir, "run-"+name+".sh"))
 	if cmdOK("rc-service", svc, "start") {
 		time.Sleep(time.Second)
@@ -872,7 +838,6 @@ func (a *app) manualStop(name, label string) {
 		cmdOK("rc-service", svc, "stop")
 		a.printf("%s 已停止（pid %s）\n", label, pid)
 	}
-	a.legacyPIDStop(name)
 }
 func (a *app) manualRestart(name, label string) bool {
 	a.manualStop(name, label)
@@ -970,31 +935,6 @@ func (a *app) agentNeeded() bool {
 		(a.argoType == "temp" && a.argoTunnel) ||
 		(a.argoType == "token" && a.argoEnabled)
 }
-func (a *app) cleanupLegacy() {
-	if a.legacyCleaned {
-		return
-	}
-	a.legacyCleaned = true
-	pairs := [][2]string{
-		{"subscribe", "sing-box-subscribe"}, {"stats", "sing-box-stats"},
-		{"argo-ws-temp-watch", "argo-ws-temp-watch"}, {"argo-sub-temp-watch", "argo-sub-temp-watch"},
-		{"argo-subscribe", "argo-subscribe"},
-	}
-	for _, p := range pairs {
-		if a.isAlpine() {
-			a.manualStop(p[0], "旧服务 "+p[0])
-			a.openrcRemove(p[0])
-		}
-		a.removeServiceUnit(p[1])
-		if !a.isAlpine() {
-			os.Remove(filepath.Join(a.configDir, "run-"+p[0]+".sh"))
-			os.Remove(filepath.Join(a.configDir, p[0]+".pid"))
-		}
-	}
-	for _, f := range []string{"subscribe-server.py", "stats-sampler.py", "argo-ws-temp-watch.sh", "argo-sub-temp-watch.sh"} {
-		os.Remove(filepath.Join(a.configDir, f))
-	}
-}
 func (a *app) tunnelRestartCmd(name string) string {
 	if a.isAlpine() {
 		return "rc-service," + openrcSvcName(name) + ",restart"
@@ -1026,8 +966,8 @@ func (a *app) setupAgentService() {
 	if serverIP == "" {
 		serverIP = a.serverIP
 	}
-	agentCmd := fmt.Sprintf("%s --config-dir %s --dispatch-port %d --subscribe-port %d --ws-origin 127.0.0.1:%d --metrics-port %d --stats-port %d --subscribe=%v --ws-proxy=%v --watch=%s --stats=%s --argo-restart-cmd=%s --server-ip=%s --dynamic-sub=%s --auto-update=%s",
-		a.agentBin, a.configDir, agentPort, subscribePort, argoOriginPort, metricsPortWS, statsPort,
+	agentCmd := fmt.Sprintf("%s --config-dir %s --dispatch-port %d --ws-origin 127.0.0.1:%d --metrics-port %d --stats-port %d --subscribe=%v --ws-proxy=%v --watch=%s --stats=%s --argo-restart-cmd=%s --server-ip=%s --dynamic-sub=%s --auto-update=%s",
+		a.agentBin, a.configDir, agentPort, argoOriginPort, metricsPortWS, statsPort,
 		a.subscribeEnabled, a.argoEnabled, watch, strOr(a.stats, "true"), restartCmd, serverIP, strOr(a.dynamicSub, "false"), strOr(a.autoUpdate, "false"))
 	a.registerService("agent", "sb-agent 守护进程", agentCmd)
 	if a.restartRegisteredService("agent", "sb-agent 守护进程", "sing-box-agent") && !a.isAlpine() {
@@ -1170,12 +1110,10 @@ func (a *app) installCloudflared() bool {
 func (a *app) setupSubscribeService() {
 	a.resolveAgentMode()
 	if !a.subscribeEnabled {
-		a.cleanupLegacy()
 		return
 	}
 	a.requireAgent()
 	a.ensureSubscribeToken()
-	a.cleanupLegacy()
 }
 func (a *app) setupStatsService() {
 	// 调用点恒为 setupArgo 后：隧道开时 setupArgo 已 setupAgentService（含
@@ -1184,9 +1122,7 @@ func (a *app) setupStatsService() {
 		return
 	}
 	a.resolveAgentMode()
-	if a.stats != "true" {
-		a.cleanupLegacy()
-	} else {
+	if a.stats == "true" {
 		a.requireAgent()
 		a.ensureStatsSecret()
 	}
@@ -1252,7 +1188,6 @@ func (a *app) stopCloudflaredService(name, label string) {
 func (a *app) setupArgo() {
 	a.resolveAgentMode()
 	if !a.argoTunnel {
-		a.cleanupLegacy()
 		a.stopCloudflaredService("argo", "Argo")
 		a.stopCloudflaredService("argo-ws", "ws 临时隧道")
 		return
@@ -1383,15 +1318,11 @@ func protoRows(proto map[string]*protoState) []protoRow {
 }
 
 func (a *app) showStats(action string) int {
-	lastArgs := filepath.Join(a.configDir, "conf/last-args.conf")
-	if _, err := os.Stat(lastArgs); err == nil {
-		save := a.loadMigrate
-		a.loadMigrate = false
-		a.loadLastArgsFile(lastArgs)
-		a.loadMigrate = save
-	} else if _, err := os.Stat(a.configFile()); err != nil {
-		a.println("sing-box 还没有安装，请先安装。")
-		return 1
+	if !a.loadLastArgsIfExists() {
+		if _, err := os.Stat(a.configFile()); err != nil {
+			a.println("sing-box 还没有安装，请先安装。")
+			return 1
+		}
 	}
 	// stats 开关以 config 反推为准（与 derive 一致）
 	a.deriveStateFromConfig()
