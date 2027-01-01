@@ -28,7 +28,7 @@ func testParams() genParams {
 		Hy2Up: 100, Hy2Down: 200, Hy2Hopping: "20000:30000",
 		Hy2RealmURL: "https://realm.hy2.io", Hy2RealmToken: "public",
 		Hy2RealmSTUN: "stun.l.google.com:19302",
-		ArgoEnabled:  true, ArgoType: "temp", CDNPort: 443,
+		ArgoType:     "temp", CDNPort: 443,
 	}
 }
 
@@ -95,7 +95,6 @@ func TestGenVariants(t *testing.T) {
 	p := testParams()
 	p.Hy2Obfs = "none"
 	p.PinB64, p.PinHex = "", ""
-	p.ArgoEnabled = false
 	p.Protocols[3].Enabled = false // ws 只走 Argo，关 Argo 即跳过
 	out := runGenParams(t, p)
 	links, _ := os.ReadFile(filepath.Join(out, "links.txt"))
