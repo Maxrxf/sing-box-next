@@ -248,8 +248,17 @@ func warpEndpointObj(w *warpAccount) jObj {
 	}
 }
 
+// warpHTTPClientsObj 组顶层 http_clients：规则集下载走 direct，
+// 避免经 warp 自身下载的环路（sing-box 1.14 起 download_detour 弃用，
+// 1.16 移除，改 http_clients + route.default_http_client）。
+func warpHTTPClientsObj() []any {
+	return []any{jObj{
+		{"tag", "rule-set-direct"},
+		{"detour", "direct"},
+	}}
+}
+
 // warpRouteObj 组 route 段：远程 geosite 规则集命中走 warp，final 直连。
-// 规则集下载走 direct，避免经 warp 自身下载的环路。
 func warpRouteObj() jObj {
 	tags := make([]any, 0, len(warpRuleSets))
 	sets := make([]any, 0, len(warpRuleSets))
@@ -260,7 +269,6 @@ func warpRouteObj() jObj {
 			{"type", "remote"},
 			{"tag", tag},
 			{"url", "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/" + tag + ".srs"},
-			{"download_detour", "direct"},
 			{"update_interval", "24h0m0s"},
 		})
 	}
@@ -270,6 +278,7 @@ func warpRouteObj() jObj {
 			jObj{{"rule_set", tags}, {"outbound", "warp"}},
 		}},
 		{"rule_set", sets},
+		{"default_http_client", "rule-set-direct"},
 		{"final", "direct"},
 	}
 }
