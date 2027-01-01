@@ -3,9 +3,17 @@ package main
 import (
 	"archive/tar"
 	"compress/gzip"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -71,23 +79,59 @@ func TestWriteFileAtomicSys(t *testing.T) {
 	}
 }
 
-// H5：openssl 失败被 runOpenssl 带回错误（不吞错）
-func TestRunOpensslErrorSurfaced(t *testing.T) {
-	if !lookPath("openssl") {
-		t.Skip("no openssl")
+// 证书 Go 原生生成：CN+唯一 SAN、总有效期恰 days 天、私钥解析
+// 认 PKCS#1/PKCS#8/EC（存量 openssl key 可继续签 cert_200）。
+func TestSelfSignedPEM(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := runOpenssl("req", "-x509", "-newkey", "rsa:2048",
-		"-keyout", "/nonexistent-dir-xyz/key.pem", "-out", "/nonexistent-dir-xyz/cert.pem",
-		"-days", "1", "-nodes", "-subj", "/CN=example.com"); err == nil {
-		t.Error("openssl to bad path should error")
+	pemBytes, err := selfSignedPEM("gateway.icloud.com", key, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, _ := pem.Decode(pemBytes)
+	c, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Subject.CommonName != "gateway.icloud.com" ||
+		len(c.DNSNames) != 1 || c.DNSNames[0] != "gateway.icloud.com" {
+		t.Errorf("CN/SAN wrong: %q %v", c.Subject.CommonName, c.DNSNames)
+	}
+	if got := c.NotAfter.Sub(c.NotBefore); got != 200*24*time.Hour {
+		t.Errorf("validity=%v want 200d", got)
+	}
+	if err := c.CheckSignatureFrom(c); err != nil {
+		t.Errorf("self signature: %v", err)
+	}
+	pkcs1 := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	if _, err := parsePrivateKeyPEM(pkcs1); err != nil {
+		t.Errorf("pkcs1: %v", err)
+	}
+	pkcs8der, _ := x509.MarshalPKCS8PrivateKey(key)
+	pkcs8 := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8der})
+	if _, err := parsePrivateKeyPEM(pkcs8); err != nil {
+		t.Errorf("pkcs8: %v", err)
+	}
+	ecKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	ecDer, _ := x509.MarshalECPrivateKey(ecKey)
+	ecPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: ecDer})
+	signer, err := parsePrivateKeyPEM(ecPEM)
+	if err != nil {
+		t.Fatalf("ec: %v", err)
+	}
+	if _, err := selfSignedPEM("example.com", signer, 1); err != nil {
+		t.Errorf("ec sign: %v", err)
+	}
+	if _, err := parsePrivateKeyPEM([]byte("not pem")); err == nil {
+		t.Error("garbage key should error")
 	}
 }
 
 // H5：ensureCert 生成配对证书；key 被换成不配对时重生成恢复配对
 func TestEnsureCertPairing(t *testing.T) {
-	if !lookPath("openssl") {
-		t.Skip("no openssl")
-	}
 	dir := t.TempDir()
 	a := &app{runtimeState: runtimeState{out: &strings.Builder{}, errOut: &strings.Builder{}, logFile: os.DevNull}, paths: paths{configDir: dir}}
 	cert, key := a.ensureCert()
@@ -99,11 +143,12 @@ func TestEnsureCertPairing(t *testing.T) {
 		t.Fatalf("cert200 pair mismatch: %v", err)
 	}
 	// 弄坏 key（换另一把）-> ensureCert 应重生成并恢复配对
-	other := filepath.Join(dir, "other-key.pem")
-	if err := runOpenssl("genrsa", "-out", other, "2048"); err != nil {
-		t.Skipf("genrsa: %v", err)
+	otherKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
 	}
-	data, _ := os.ReadFile(other)
+	data := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(otherKey)})
 	os.WriteFile(key, data, 0o600)
 	cert, key = a.ensureCert()
 	if _, err := tls.LoadX509KeyPair(cert, key); err != nil {
@@ -113,9 +158,6 @@ func TestEnsureCertPairing(t *testing.T) {
 
 // cert200 守护复用判据：ensureCert200 产物可复用，多 SAN 不可
 func TestCert200Reusable(t *testing.T) {
-	if !lookPath("openssl") {
-		t.Skip("no openssl")
-	}
 	dir := t.TempDir()
 	a := &app{runtimeState: runtimeState{out: &strings.Builder{}, errOut: &strings.Builder{}, logFile: os.DevNull}, paths: paths{configDir: dir}}
 	_, key := a.ensureCert()
@@ -129,11 +171,23 @@ func TestCert200Reusable(t *testing.T) {
 	}
 	// 多 SAN（守护重签取 SAN[0] 会签错域名）-> 不可复用，ensure 重签修复
 	multi := filepath.Join(dir, "multi.pem")
-	if err := runOpenssl("req", "-x509", "-new", "-key", key, "-out", multi,
-		"-days", "200", "-nodes", "-subj", "/CN="+sni,
-		"-addext", "subjectAltName=DNS:other.example.com,DNS:"+sni); err != nil {
-		t.Skipf("openssl multi SAN: %v", err)
+	keyData, _ := os.ReadFile(key)
+	signer, err := parsePrivateKeyPEM(keyData)
+	if err != nil {
+		t.Fatal(err)
 	}
+	now := time.Now().Add(-time.Minute).Truncate(time.Second)
+	tpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: sni},
+		DNSNames:     []string{"other.example.com", sni},
+		NotBefore:    now, NotAfter: now.Add(200 * 24 * time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, signer.Public(), signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(multi, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644)
 	if cert200Reusable(multi, key, sni) {
 		t.Error("multi-SAN cert200 should not be reusable")
 	}
