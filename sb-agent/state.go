@@ -6,11 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -598,9 +597,7 @@ func (a *app) deriveStateFromConfig() {
 	for i := range order {
 		order[i] = i
 	}
-	sort.SliceStable(order, func(x, y int) bool {
-		return protoIndex(tags[order[x]]) < protoIndex(tags[order[y]])
-	})
+	insertionSort(order, func(x, y int) bool { return protoIndex(tags[x]) < protoIndex(tags[y]) })
 	cTags := make([]string, len(tags))
 	cPorts := make([]string, len(tags))
 	for i, j := range order {
@@ -702,10 +699,10 @@ func (a *app) saveLastArgs() bool {
 	if sip == "" {
 		sip = a.genServerIP
 	}
-	if net.ParseIP(strings.Trim(sip, "[]")) == nil {
+	if ip, ok := parseIP(strings.Trim(sip, "[]")); !ok {
 		sip = "" // 占位符/非法 IP 不落盘，下次重新探测
 	} else {
-		sip = net.ParseIP(strings.Trim(sip, "[]")).String()
+		sip = ip.Unmap().String()
 	}
 	intent := a.protocolIntent
 	if len(a.protosArr) > 0 {
@@ -993,17 +990,9 @@ var specialFlags = []string{
 // （--uuid --sni x 里的 --sni 不是 uuid 的值）。扫 settingDefs
 // 与 specialFlags，不建常驻 map。
 func isKnownFlag(s string) bool {
-	for _, d := range settingDefs {
-		if d.flag == s && d.kind != kindNone {
-			return true
-		}
-	}
-	for _, k := range specialFlags {
-		if k == s {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(settingDefs, func(d settingDef) bool {
+		return d.flag == s && d.kind != kindNone
+	}) || slices.Contains(specialFlags, s)
 }
 
 // flagValue 取 rest[i] 这个 flag 的值；缺值返回 ok=false。
