@@ -223,3 +223,14 @@ func TestStartDaemonRestartErrorSurfaced(t *testing.T) {
 		t.Error("no sh in PATH should error")
 	}
 }
+
+func TestParseSHA256SUMS(t *testing.T) {
+	body := "aaaa" + strings.Repeat("a", 60) + "  sb-agent-linux-amd64\n" +
+		strings.Repeat("b", 64) + " *sb-agent-linux-arm64\n"
+	if got := parseSHA256SUMS(body, "sb-agent-linux-arm64"); got != strings.Repeat("b", 64) {
+		t.Errorf("arm64 sha = %q", got)
+	}
+	if got := parseSHA256SUMS(body, "nope"); got != "" {
+		t.Errorf("missing sha = %q, want empty", got)
+	}
+}
