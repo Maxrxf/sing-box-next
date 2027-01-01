@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-const scriptVersion = "v7.11"
+const scriptVersion = "v7.12"
 const fallbackVersion = "1.14.11"
 const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
 const defaultAgentURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sb-agent-linux-{arch}"
@@ -39,7 +39,6 @@ func defaultProtocols() string { return strings.Join(protoNames, ",") }
 const (
 	agentPort      = 18080
 	argoOriginPort = 18081
-	subscribePort  = 18082
 	metricsPortWS  = 18083
 	statsPort      = 19090
 	red            = "\033[0;31m"
@@ -89,7 +88,6 @@ type app struct {
 	nodeName       string
 	nodeManual     bool
 	nodeForceAuto  bool
-	nodeLegacy     bool
 	clientTemplate string
 	templateSource string
 	subscribe      string
@@ -106,7 +104,6 @@ type app struct {
 	agentURL       string
 	forceConfig    bool
 	cliPortsSet    bool
-	loadMigrate    bool
 	// 运行时
 	osID, osLike, pkg, arch string
 	argoEnabled, argoTunnel bool
@@ -114,7 +111,6 @@ type app struct {
 	argoType, argoRuns      string
 	argoDomainEff           string
 	agentResolved           bool
-	legacyCleaned           bool
 	agentMode               bool
 	agentBin                string
 	countryCode             string
@@ -150,19 +146,18 @@ func envOr(key, def string) string {
 
 func newApp() *app {
 	a := &app{
-		configDir:   envOr("CONFIG_DIR", "/etc/sing-box"),
-		sysctlConf:  envOr("SYSCTL_CONF", "/etc/sysctl.conf"),
-		binPath:     envOr("SB_BIN_PATH", "/usr/local/bin/sing-box"),
-		logFile:     envOr("SB_LOG_FILE", "/var/log/sing-box-install.log"),
-		sbPath:      envOr("SB_PATH", "/usr/bin/sb"),
-		systemdDir:  envOr("SB_SYSTEMD_DIR", "/etc/systemd/system"),
-		initdDir:    envOr("SB_INITD_DIR", "/etc/init.d"),
-		runDir:      envOr("SB_RUN_DIR", "/run"),
-		prog:        os.Args[0],
-		in:          bufio.NewReader(os.Stdin),
-		out:         os.Stdout,
-		errOut:      os.Stderr,
-		loadMigrate: true,
+		configDir:  envOr("CONFIG_DIR", "/etc/sing-box"),
+		sysctlConf: envOr("SYSCTL_CONF", "/etc/sysctl.conf"),
+		binPath:    envOr("SB_BIN_PATH", "/usr/local/bin/sing-box"),
+		logFile:    envOr("SB_LOG_FILE", "/var/log/sing-box-install.log"),
+		sbPath:     envOr("SB_PATH", "/usr/bin/sb"),
+		systemdDir: envOr("SB_SYSTEMD_DIR", "/etc/systemd/system"),
+		initdDir:   envOr("SB_INITD_DIR", "/etc/init.d"),
+		runDir:     envOr("SB_RUN_DIR", "/run"),
+		prog:       os.Args[0],
+		in:         bufio.NewReader(os.Stdin),
+		out:        os.Stdout,
+		errOut:     os.Stderr,
 	}
 	a.protocols = defaultProtocols()
 	a.subscribe = envOr("SUBSCRIBE", "true")
@@ -297,7 +292,6 @@ func vChoice(max byte) func(string) bool {
 }
 func v12(s string) bool  { return vChoice('2')(s) && s != "0" }
 func v123(s string) bool { return vChoice('3')(s) && s != "0" }
-func v01(s string) bool  { return vChoice('1')(s) }
 func vArgoJSON(s string) bool {
 	return strings.Contains(s, `"TunnelSecret"`) && strings.Contains(s, `"TunnelID"`)
 }
@@ -418,25 +412,6 @@ func portsFor(list string, table []int) string {
 	return strings.Join(out, ",")
 }
 func defaultPortsFor(list string) string { return portsFor(list, protoCFPorts) }
-func oldCFPortsFor(list string) string {
-	return portsFor(list, []int{443, 443, 8443, 2096, 2053, 2083, 23456})
-}
-func legacyPortsFor(list, base string, dual string) string {
-	b, _ := strconv.Atoi(base)
-	var out []string
-	for _, p := range strings.Split(list, ",") {
-		i := protoIndex(p)
-		if i < 0 {
-			i = 0
-		}
-		port := b + i
-		if p == "hysteria2" && dual == "true" {
-			port = b
-		}
-		out = append(out, strconv.Itoa(port))
-	}
-	return strings.Join(out, ",")
-}
 func remapPortsFor(oldList, oldPorts, newList string) string {
 	olds := strings.Split(oldList, ",")
 	ops := strings.Split(oldPorts, ",")
@@ -484,7 +459,7 @@ func portsListValid(list, protos string) bool {
 		if port == argoOriginPort && name != "vless-ws-tls" {
 			return false
 		}
-		if port == subscribePort || port == metricsPortWS {
+		if port == metricsPortWS {
 			return false
 		}
 		eff[i] = port
@@ -748,7 +723,7 @@ func (a *app) resolveNodeName() {
 	a.nodeName = stripFlagPrefix(a.nodeName)
 	if a.nodeForceAuto || a.nodeName == "" || a.nodeName == "sing-box" {
 		a.nodeName = hostnameClean()
-		a.nodeForceAuto, a.nodeLegacy = false, false
+		a.nodeForceAuto = false
 	}
 	a.detectCountry()
 	if a.countryCode != "" {
@@ -761,20 +736,15 @@ func (a *app) resolveNodeName() {
 }
 
 // ---------- 参数记忆 / 状态反推 ----------
-// lastArgFields：last-args 键 -> 字段指针单表，读取判定与赋值共用（旧键
-// PORT/DUAL_443/PORT_LAYOUT 只进 vals 供端口迁移，不赋值）。
+// lastArgFields：last-args 键 -> 字段指针单表（只存不可反推项，与
+// saveLastArgs 写入的键一一对应；协议/端口/凭证等从 conf/config.json 反推）。
 func (a *app) lastArgFields() map[string]*string {
 	return map[string]*string{
-		"PORTS": &a.ports, "PROTOCOLS": &a.protocols, "SNI": &a.sni, "SERVER_IP": &a.serverIP,
-		"HY2_HOPPING": &a.hy2Hopping, "HY2_OBFS": &a.hy2Obfs, "HY2_UP": &a.hy2Up, "HY2_DOWN": &a.hy2Down,
-		"HY2_REALM": &a.hy2Realm, "HY2_REALM_URL": &a.hy2RealmURL, "HY2_REALM_TOKEN": &a.hy2RealmToken,
-		"HY2_REALM_ID": &a.hy2RealmID, "HY2_REALM_STUN": &a.hy2RealmSTUN, "PORT_MAP": &a.portMap,
+		"SERVER_IP": &a.serverIP, "HY2_HOPPING": &a.hy2Hopping, "PORT_MAP": &a.portMap,
 		"CDN": &a.cdn, "CDN_PORT": &a.cdnPort, "ARGO": &a.argo, "ARGO_DOMAIN": &a.argoDomain,
 		"ARGO_AUTH": &a.argoAuth, "NODE_NAME": &a.nodeName,
 		"CLIENT_TEMPLATE": &a.clientTemplate, "AGENT_URL": &a.agentURL, "SUBSCRIBE": &a.subscribe,
 		"SUBSCRIBE_ARGO": &a.subscribeArgo, "DYNAMIC_SUB": &a.dynamicSub, "AUTO_UPDATE": &a.autoUpdate,
-		"SUBSCRIBE_TOKEN": &a.subscribeToken, "STATS": &a.stats, "STATS_SECRET": &a.statsSecret,
-		"UUID_CONFIRM": &a.uuidOverride, "REALITY_PRIVATE": &a.realityPriv, "REALITY_PUBLIC": &a.realityPub,
 	}
 }
 
@@ -822,7 +792,7 @@ func (a *app) loadLastArgsFile(path string) {
 		if m == nil {
 			continue
 		}
-		if _, ok := fields[m[1]]; !ok && m[1] != "PORT" && m[1] != "DUAL_443" && m[1] != "PORT_LAYOUT" {
+		if _, ok := fields[m[1]]; !ok {
 			continue
 		}
 		vals[m[1]] = parseShellValue(m[2])
@@ -842,65 +812,15 @@ func (a *app) loadLastArgsFile(path string) {
 		a.argo = "true"
 	}
 	a.savedProtocols = a.protocols
-	if a.nodeName == "" || a.nodeName == "sing-box" {
+	if a.nodeName == "sing-box" {
 		a.nodeName = ""
-		a.nodeLegacy = true
-	} else {
-		a.nodeLegacy = false
 	}
-	if a.loadMigrate && a.savedProtocols != "" {
-		layout, port, dual := vals["PORT_LAYOUT"], vals["PORT"], vals["DUAL_443"]
-		switch {
-		case a.ports == "" && layout == "cf":
-			a.ports = oldCFPortsFor(a.savedProtocols)
-			a.warnf("检测到旧版端口，已沿用旧端口（%s），客户端链接不变；想恢复 CF443系默认用 sb -d 选 1，手动指定用 --ports", a.ports)
-		case a.ports == "" && (layout == "legacy" || port != "" || dual == "true"):
-			if port == "" {
-				port = "443"
-			}
-			a.ports = legacyPortsFor(a.savedProtocols, port, dual)
-			a.warnf("检测到旧版端口，已沿用旧端口（%s），客户端链接不变；想恢复 CF443系默认用 sb -d 选 1，手动指定用 --ports", a.ports)
-		case a.ports != "" && a.ports == defaultPortsFor(a.savedProtocols):
-			a.ports = ""
-		case a.ports != "" && (layout == "random" || layout == "legacy" || layout == "cf"):
-			a.warnf("已沿用现有端口（%s），客户端链接不变；想恢复 CF443系默认用 sb -d 选 1，手动指定用 --ports", a.ports)
-		}
-	}
+
 }
 
 func (a *app) ensureDirs() {
 	for _, d := range []string{"conf", "sub", "cert", "log"} {
 		os.MkdirAll(filepath.Join(a.configDir, d), 0o755)
-	}
-}
-func (a *app) ensureLayout() {
-	if _, err := os.Stat(a.configDir); err != nil {
-		return
-	}
-	a.ensureDirs()
-	pairs := [][2]string{
-		{"config.json", "conf/config.json"}, {"client.json", "sub/sing-box.json"},
-		{"subscription-info.txt", "sub/subscription-info.txt"}, {"client-info.txt", "sub/subscription-info.txt"},
-		{"client-template.json", "conf/client-template.json"}, {"last-args.conf", "conf/last-args.conf"},
-		{"subscription.b64", "sub/subscription.b64"}, {"subscription.txt", "sub/subscription.txt"},
-		{"cert.pem", "cert/cert.pem"}, {"cert_200.pem", "cert/cert_200.pem"}, {"key.pem", "cert/key.pem"},
-		{"sing-box.log", "log/sing-box.log"}, {"argo.log", "log/argo.log"}, {"agent.log", "log/agent.log"},
-	}
-	for _, p := range pairs {
-		src := filepath.Join(a.configDir, p[0])
-		dst := filepath.Join(a.configDir, p[1])
-		if _, err := os.Stat(src); err == nil {
-			if _, err := os.Stat(dst); err != nil {
-				os.Rename(src, dst)
-			}
-		}
-	}
-	baks, _ := filepath.Glob(filepath.Join(a.configDir, "config.json.bak.*"))
-	for _, b := range baks {
-		dst := filepath.Join(a.configDir, "conf", filepath.Base(b))
-		if _, err := os.Stat(dst); err != nil {
-			os.Rename(b, dst)
-		}
 	}
 }
 
@@ -1119,6 +1039,17 @@ func (a *app) loadLastArgs() {
 		a.infof("已沿用上次参数 %s（--fresh 可忽略）", f)
 	}
 	a.deriveStateFromConfig()
+}
+
+// loadLastArgsIfExists 只读场景（sb -n / sb -t）：有 last-args 就加载，
+// 返回是否存在；状态反推由调用方按需 deriveStateFromConfig。
+func (a *app) loadLastArgsIfExists() bool {
+	f := filepath.Join(a.configDir, "conf/last-args.conf")
+	if _, err := os.Stat(f); err != nil {
+		return false
+	}
+	a.loadLastArgsFile(f)
+	return true
 }
 
 func randHex(n int) string {
