@@ -447,9 +447,9 @@ func (a *app) recordSysctlState() bool {
 	return ok
 }
 
-// ufwRuleExists (?m)^port/proto\s+ALLOW（\s 含换行，ALLOW 可在下一行）
-func ufwRuleExists(out, port, proto string) bool {
-	prefix := port + "/" + proto
+// ufwPrefixRuleExists (?m)^port/proto\s+ALLOW（\s 含换行，ALLOW 可在
+// 下一行）；v6 行形态 port/proto (v6)\s+ALLOW，ufw 未开 IPv6 时无。
+func ufwPrefixRuleExists(out, prefix string) bool {
 	for from := 0; from <= len(out); {
 		if strings.HasPrefix(out[from:], prefix) {
 			j := skipWS(out, from+len(prefix))
@@ -471,28 +471,24 @@ func fwRuleExists(backend, proto, port string) bool {
 	case "iptables", "ip6tables":
 		return lookPath(backend) && cmdOK(backend, "-C", "INPUT", "-p", proto, "--dport", port, "-j", "ACCEPT")
 	case "ufw":
-		if !lookPath("ufw") {
-			return false
-		}
-		return ufwRuleExists(cmdOut("ufw", "status"), port, proto)
+		return lookPath("ufw") && ufwPrefixRuleExists(cmdOut("ufw", "status"), port+"/"+proto)
 	case "firewalld":
 		return lookPath("firewall-cmd") && cmdOK("firewall-cmd", "--permanent", "--query-port="+port+"/"+proto)
 	}
 	return false
 }
-func (a *app) recordFWState(proto, port string) bool {
-	ok := true
-	for _, backend := range []string{"iptables", "ip6tables", "ufw", "firewalld"} {
-		if a.stateRecorded(fmt.Sprintf("fw|%s|%s|%s|", backend, proto, port)) {
-			continue
-		}
-		existed := 0
-		if fwRuleExists(backend, proto, port) {
-			existed = 1
-		}
-		ok = a.stateAppend(fmt.Sprintf("fw|%s|%s|%s|%d", backend, proto, port, existed)) && ok
+
+// recordFWBackend 只记录实际将触碰的后端（触碰前查 existed）：
+// 未用后端不入状态，卸载不会误删用户后来加的同名规则。
+func (a *app) recordFWBackend(backend, proto, port string) bool {
+	if a.stateRecorded(fmt.Sprintf("fw|%s|%s|%s|", backend, proto, port)) {
+		return true
 	}
-	return ok
+	existed := 0
+	if fwRuleExists(backend, proto, port) {
+		existed = 1
+	}
+	return a.stateAppend(fmt.Sprintf("fw|%s|%s|%s|%d", backend, proto, port, existed))
 }
 
 // optimizeSystem 返回落盘类子项是否全成（sysctl/limits 写失败、
@@ -564,39 +560,177 @@ func addIptablesRule(backend, proto, dport string) bool {
 	return cmdOK(backend, "-A", "INPUT", "-p", proto, "--dport", dport, "-j", "ACCEPT")
 }
 
-// openFirewall 返回该端口是否至少一个后端放行成功（且状态记录
-// 落盘）：全后端失败计子项失败，调用方聚合进退出码。
+// iptables 持久化文件目录（测试改指临时目录）。
+var fwRulesDir, fwSysconfigDir = "/etc/iptables", "/etc/sysconfig"
+
+func writeIptablesSave(backend, path string) bool {
+	out := cmdOut(backend + "-save")
+	return strings.Contains(out, "COMMIT") &&
+		writeFileAtomicSys(path, []byte(out), 0o644) == nil
+}
+
+// persistIptablesOne 单后端落盘：Alpine OpenRC 服务 save 并注册
+// boot；Debian rules.v4|v6 只在 /etc/iptables 目录已存在时写
+// （目录由 iptables-persistent 建，无目录写了也无人读）；RHEL
+// sysconfig 文件已存在才写并 enable 对应服务。
+func (a *app) persistIptablesOne(backend string) bool {
+	v6 := backend == "ip6tables"
+	if a.isAlpine() {
+		if _, err := os.Stat(filepath.Join(a.initdDir, backend)); err != nil {
+			return false
+		}
+		name := "rules-save"
+		if v6 {
+			name = "rules6-save"
+		}
+		saved := cmdOK("rc-service", backend, "save") ||
+			writeIptablesSave(backend, filepath.Join(fwRulesDir, name))
+		return saved && (rcInRunlevel(backend, "boot") ||
+			cmdOK("rc-update", "add", backend, "boot"))
+	}
+	name := "rules.v4"
+	if v6 {
+		name = "rules.v6"
+	}
+	if st, err := os.Stat(fwRulesDir); err == nil && st.IsDir() &&
+		writeIptablesSave(backend, filepath.Join(fwRulesDir, name)) {
+		return true
+	}
+	path := filepath.Join(fwSysconfigDir, backend)
+	if _, err := os.Stat(path); err == nil && writeIptablesSave(backend, path) {
+		return !lookPath("systemctl") || cmdOK("systemctl", "enable", backend)
+	}
+	return false
+}
+
+// persistIptables 运行时规则落盘、重启不丢：netfilter-persistent
+// 一把存双栈，其余逐后端。无机制/落盘失败明确警告不计失败
+// （运行时已放行、节点当前可用，计失败极简机每次生成恒报部分
+// 失败）；警告给出装机制后重跑的修复路径。
+func (a *app) persistIptables(backends []string) {
+	if len(backends) == 0 || !a.isAlpine() && lookPath("netfilter-persistent") &&
+		cmdOK("netfilter-persistent", "save") {
+		return
+	}
+	var failed []string
+	for _, b := range backends {
+		if !a.persistIptablesOne(b) {
+			failed = append(failed, b)
+		}
+	}
+	if len(failed) > 0 {
+		a.warnf("%s 规则未能持久化，重启后失效；装 iptables-persistent（Alpine: iptables-openrc 并 rc-update add iptables boot；RHEL: iptables-services）后重跑 generate-config", strings.Join(failed, "/"))
+	}
+}
+
+// stripPersistedFW 从持久化文件只删自有规则行，其余原样保留：
+// port 非空删恰为自插形态的 INPUT 放行行（-A INPUT -p tcp
+// [-m tcp] --dport 443 -j ACCEPT，带源/接口限定的同端口行不
+// 删）；port 空删自有标记的 hopping REDIRECT 行。文件不存在
+// 跳过，写失败返回 false。
+func stripPersistedFW(proto, port string) bool {
+	ok := true
+	files := []string{filepath.Join(fwRulesDir, "rules.v4"), filepath.Join(fwRulesDir, "rules.v6"),
+		filepath.Join(fwRulesDir, "rules-save"), filepath.Join(fwRulesDir, "rules6-save"),
+		filepath.Join(fwSysconfigDir, "iptables"), filepath.Join(fwSysconfigDir, "ip6tables")}
+	for _, f := range files {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		lines := strings.Split(string(data), "\n")
+		kept, changed := lines[:0], false
+		for _, l := range lines {
+			fields := strings.Fields(l)
+			own := false
+			if port == "" {
+				own = len(fields) > 2 && fields[0] == "-A" && fields[1] == "PREROUTING" &&
+					strings.Contains(l, "sing-box-hy2-hopping") && strings.Contains(l, "-j REDIRECT")
+			} else {
+				if len(fields) == 10 && fields[4] == "-m" && fields[5] == proto {
+					fields = append(fields[:4], fields[6:]...)
+				}
+				own = len(fields) == 8 && fields[0] == "-A" && fields[1] == "INPUT" &&
+					fields[2] == "-p" && fields[3] == proto && fields[4] == "--dport" &&
+					fields[5] == port && fields[6] == "-j" && fields[7] == "ACCEPT"
+			}
+			if own {
+				changed = true
+				continue
+			}
+			kept = append(kept, l)
+		}
+		if changed && writeFileAtomicSys(f, []byte(strings.Join(kept, "\n")), 0o644) != nil {
+			ok = false
+		}
+	}
+	return ok
+}
+
+// openFirewall 放行单端口。ufw/firewalld 成功即止（本身持久化、
+// firewalld 双栈；ufw 无 (v6) 行时只补 ip6tables，不双插 v4）；
+// 失败才直插 iptables/ip6tables 并落盘。无任何后端（ufw/
+// firewalld 未运行且无 iptables）无拦截证据，警告不计失败；
+// 有后端却全失败计失败。单栈失败另一栈成功只警告（v6 内核
+// 禁用机 ip6tables 恒失败不应拖垮整次生成）。
 func (a *app) openFirewall(port, proto string) bool {
-	ok := a.recordFWState(proto, port)
-	fwOK := false
+	activeFailed := false
 	if lookPath("ufw") && strings.Contains(cmdOut("ufw", "status"), "Status: active") {
+		ok := a.recordFWBackend("ufw", proto, port)
 		if cmdOK("ufw", "allow", port+"/"+proto) {
-			fwOK = true
-		} else {
-			a.warnf("ufw 放行 %s/%s 失败，改走 iptables/ip6tables 直插", port, proto)
+			if ufwPrefixRuleExists(cmdOut("ufw", "status"), port+"/"+proto+" (v6)") {
+				return ok
+			}
+			if !lookPath("ip6tables") {
+				a.warnf("ufw 未覆盖 IPv6（无 %s/%s (v6) 规则）且无 ip6tables 可补，IPv6 入站可能被拦；/etc/default/ufw 设 IPV6=yes 后 ufw reload", port, proto)
+				return ok
+			}
+			ok = a.recordFWBackend("ip6tables", proto, port) && ok
+			if addIptablesRule("ip6tables", proto, port) {
+				a.persistIptables([]string{"ip6tables"})
+			} else {
+				a.warnf("ip6tables 补放行 %s/%s 失败，IPv6 入站可能被拦", port, proto)
+			}
+			return ok
 		}
+		a.warnf("ufw 放行 %s/%s 失败，改走 iptables/ip6tables 直插", port, proto)
+		activeFailed = true
 	} else if lookPath("firewall-cmd") && strings.Contains(cmdOut("firewall-cmd", "--state"), "running") {
-		if cmdOK("firewall-cmd", "--permanent", "--add-port="+port+"/"+proto) && cmdOK("firewall-cmd", "--reload") {
-			fwOK = true
+		ok := a.recordFWBackend("firewalld", proto, port)
+		if cmdOK("firewall-cmd", "--permanent", "--add-port="+port+"/"+proto) {
+			if cmdOK("firewall-cmd", "--reload") {
+				return ok
+			}
+			// 永久规则已落盘，再直插 iptables 重启后成双份；如实报失败
+			a.warnf("firewalld 已永久放行 %s/%s 但 reload 失败，运行时未生效；手动 firewall-cmd --reload", port, proto)
+			return false
+		}
+		a.warnf("firewalld 放行 %s/%s 失败，改走 iptables/ip6tables 直插", port, proto)
+		activeFailed = true
+	}
+	ok, present := true, false
+	var opened []string
+	for _, b := range []string{"iptables", "ip6tables"} {
+		if !lookPath(b) {
+			continue
+		}
+		present = true
+		ok = a.recordFWBackend(b, proto, port) && ok
+		if addIptablesRule(b, proto, port) {
+			opened = append(opened, b)
 		} else {
-			a.warnf("firewalld 放行 %s/%s 失败（add-port/reload 任一失败），改走 iptables/ip6tables 直插", port, proto)
+			a.warnf("%s 放行 %s/%s 失败，入站可能被拦（手动：%s -I INPUT -p %s --dport %s -j ACCEPT）", b, port, proto, b, proto, port)
 		}
 	}
-	// iptables 与 ip6tables 同步放行（v6 入站不漏），逐后端查结果
-	v4 := addIptablesRule("iptables", proto, port)
-	v6 := addIptablesRule("ip6tables", proto, port)
-	for _, b := range []struct {
-		name string
-		ok   bool
-	}{{"iptables", v4}, {"ip6tables", v6}} {
-		if lookPath(b.name) && !b.ok {
-			a.warnf("%s 放行 %s/%s 失败，入站可能被拦（手动：%s -I INPUT -p %s --dport %s -j ACCEPT）", b.name, port, proto, b.name, proto, port)
+	if len(opened) == 0 {
+		if !present && !activeFailed {
+			a.warnf("未检测到本机防火墙后端（ufw/firewalld 未运行且无 iptables），未做本机放行；云安全组/上游防火墙如有拦截请手动放行 %s/%s", port, proto)
+			return true
 		}
-	}
-	if !fwOK && !v4 && !v6 {
 		a.warnf("端口 %s/%s 未能通过任何防火墙后端放行，节点可能连不通；确认云厂商安全组与本机防火墙后重跑 generate-config", port, proto)
 		return false
 	}
+	a.persistIptables(opened)
 	return ok
 }
 func (a *app) openProtocolFirewall(proto string, port int) bool {
@@ -643,6 +777,11 @@ func (a *app) clearHoppingRedirect() bool {
 			}
 		}
 	}
+	// 运行时删净后同步删持久化文件中的自有行，重启不复活；
+	// 删行失败保留状态文件供下次再清。
+	if cleared && !stripPersistedFW("", "") {
+		cleared = false
+	}
 	if cleared {
 		os.Remove(state)
 	} else {
@@ -658,7 +797,7 @@ func (a *app) setupHoppingRedirect(rng string, port int) bool {
 		return false
 	}
 	clearOK := a.clearHoppingRedirect()
-	ok := false
+	var opened []string
 	for _, cmd := range []string{"iptables", "ip6tables"} {
 		if !lookPath(cmd) {
 			continue
@@ -666,10 +805,11 @@ func (a *app) setupHoppingRedirect(rng string, port int) bool {
 		p := strconv.Itoa(port)
 		if cmdOK(cmd, "-t", "nat", "-C", "PREROUTING", "-p", "udp", "--dport", rng, "-m", "comment", "--comment", "sing-box-hy2-hopping", "-j", "REDIRECT", "--to-ports", p) ||
 			cmdOK(cmd, "-t", "nat", "-A", "PREROUTING", "-p", "udp", "--dport", rng, "-m", "comment", "--comment", "sing-box-hy2-hopping", "-j", "REDIRECT", "--to-ports", p) {
-			ok = true
+			opened = append(opened, cmd)
 		}
 	}
-	if ok {
+	if len(opened) > 0 {
+		a.persistIptables(opened)
 		a.ensureDirs()
 		if err := writeFileAtomicSys(a.hoppingStateFile(), []byte(fmt.Sprintf("%s %d\n", rng, port)), 0o644); err != nil {
 			a.warnf("端口跳跃状态文件写入失败：%v（规则已加，卸载/清理时可能漏删 nat 规则）", err)
@@ -679,7 +819,7 @@ func (a *app) setupHoppingRedirect(rng string, port int) bool {
 	} else {
 		a.warnf("端口跳跃重定向规则添加失败（无 iptables 或权限不足），跳跃端口将无法连通")
 	}
-	return ok && clearOK
+	return len(opened) > 0 && clearOK
 }
 
 // 证书：自签 cert.pem/cert_200.pem 生成、配对校验、pin 指纹。
@@ -1015,7 +1155,7 @@ func (a *app) resolveAgentMode() {
 		a.agentMode = true
 		return
 	}
-	if a.agentURL != "" {
+	if a.agentURL != "" && a.agentURL != "-" {
 		if err := validateHTTPSURL(a.agentURL); err != nil {
 			a.warnf("sb-agent 下载地址非法，已拒绝下载：%v", err)
 			a.fixf("改用 https:// 地址（--agent-url https://.../sb-agent-linux-{arch}），或 --agent-bin 指定本地二进制")
@@ -1066,7 +1206,7 @@ func (a *app) tunnelRestartCmd(name string) string {
 func (a *app) setupAgentService() bool {
 	a.resolveAgentMode()
 	if !a.agentNeeded() {
-		return a.removeAgentService()
+		return a.removeService("agent", "sb-agent 守护进程", "sing-box-agent")
 	}
 	a.requireAgent()
 	a.ensureSubscribeToken()
@@ -1128,12 +1268,18 @@ func (a *app) restartRegisteredService(key, label, unit string) bool {
 	if a.isAlpine() {
 		return a.manualRestart(key, label)
 	}
+	// 与 Alpine manualStart 同持久语义：重启同时确保开机自启，
+	// enable 失败不报假成功（进程活但重启后不会自启）。
+	ok := cmdOK("systemctl", "enable", unit)
+	if !ok {
+		a.warnf("%s 开机自启注册失败（systemctl enable %s），重启后不会自启", label, unit)
+	}
 	if cmdOK("systemctl", "restart", unit) || cmdOK("systemctl", "start", unit) {
 		for i := 0; i < 10 && !cmdOK("systemctl", "is-active", "--quiet", unit); i++ {
 			time.Sleep(100 * time.Millisecond)
 		}
 		if cmdOK("systemctl", "is-active", "--quiet", unit) {
-			return true
+			return ok
 		}
 	}
 	a.warnf("%s 启动失败，请用 systemctl status %s 查看", label, unit)
@@ -1148,9 +1294,6 @@ func (a *app) removeService(key, label, unit string) bool {
 		ok = a.openrcRemove(key) && ok
 	}
 	return a.removeServiceUnit(unit) && ok
-}
-func (a *app) removeAgentService() bool {
-	return a.removeService("agent", "sb-agent 守护进程", "sing-box-agent")
 }
 func (a *app) ensureSecretFile(name string, cur *string) {
 	if *cur == "" {
