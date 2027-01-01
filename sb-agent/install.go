@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -267,17 +266,21 @@ func (a *app) doUpdate() int {
 		a.logf("当前 sing-box v%s 不低于最新版 v%s，无需更新", installed, latest)
 	} else {
 		var bak string
-		if data, err := os.ReadFile(a.binPath); err == nil {
-			if f, err := os.CreateTemp("", "sing-box-bak-*"); err == nil {
-				// 备份写全才算数：写一半（磁盘满）当有效备份，
-				// 回退时会把截断二进制写回 binPath
-				if n, werr := f.Write(data); werr == nil && n == len(data) && f.Close() == nil {
-					bak = f.Name()
-				} else {
-					f.Close()
-					os.Remove(f.Name())
-					a.warnf("更新前二进制备份失败，本次更新无回退保障")
-				}
+		if data, err := os.ReadFile(a.binPath); err != nil {
+			if installed != "" {
+				a.warnf("更新前二进制备份失败（读 %s：%v），本次更新无回退保障", a.binPath, err)
+			}
+		} else if f, err := os.CreateTemp("", "sing-box-bak-*"); err != nil {
+			a.warnf("更新前二进制备份失败（建临时文件：%v），本次更新无回退保障", err)
+		} else {
+			// 备份写全才算数：写一半（磁盘满）当有效备份，
+			// 回退时会把截断二进制写回 binPath
+			if n, werr := f.Write(data); werr == nil && n == len(data) && f.Close() == nil {
+				bak = f.Name()
+			} else {
+				f.Close()
+				os.Remove(f.Name())
+				a.warnf("更新前二进制备份失败，本次更新无回退保障")
 			}
 		}
 		restoreBak := func(msg string) {
@@ -458,12 +461,12 @@ func (a *app) doUninstall() int {
 	}
 	switch a.pkg {
 	case "deb":
-		if err := exec.Command("apt-get", "remove", "-y", "sing-box").Run(); err != nil {
+		if err := runCmd("apt-get", "remove", "-y", "sing-box"); err != nil {
 			a.warnf("apt-get remove sing-box 失败：%v（二进制可能残留，请手动移除）", err)
 		}
 	case "rpm":
-		if exec.Command("dnf", "remove", "-y", "sing-box").Run() != nil {
-			if err := exec.Command("yum", "remove", "-y", "sing-box").Run(); err != nil {
+		if runCmd("dnf", "remove", "-y", "sing-box") != nil {
+			if err := runCmd("yum", "remove", "-y", "sing-box"); err != nil {
 				a.warnf("dnf/yum remove sing-box 失败：%v（二进制可能残留，请手动移除）", err)
 			}
 		}
