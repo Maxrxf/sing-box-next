@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -59,7 +60,7 @@ func FuzzConfigDirSafe(f *testing.F) {
 func TestReadLineCap(t *testing.T) {
 	a := testApp(t)
 	long := strings.Repeat("x", 200<<10)
-	a.in = newLineReader(strings.NewReader(long + "\nnext\n"))
+	a.in = bufio.NewReader(strings.NewReader(long + "\nnext\n"))
 	line, ok := a.readLine("")
 	if !ok || len(line) != 64<<10 {
 		t.Fatalf("cap: ok=%v len=%d", ok, len(line))
@@ -69,7 +70,7 @@ func TestReadLineCap(t *testing.T) {
 		t.Fatalf("next line: %q %v", line, ok)
 	}
 	// EOF 无换行残行
-	a.in = newLineReader(strings.NewReader("abc"))
+	a.in = bufio.NewReader(strings.NewReader("abc"))
 	if line, ok = a.readLine(""); !ok || line != "abc" {
 		t.Fatalf("eof partial: %q %v", line, ok)
 	}
