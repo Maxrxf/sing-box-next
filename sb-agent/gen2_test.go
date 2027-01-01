@@ -34,7 +34,7 @@ func TestGenExtras(t *testing.T) {
 	p.StatsEnabled, p.StatsSecret, p.StatsPort = true, "s3cret", 19090
 	p.Info = &genInfo{
 		ConfigDir: "/etc/sing-box", PortsLabel: "CF443系默认",
-		TemplateSource: "内嵌等价模板", ArgoTunnelEnabled: true,
+		TemplateSource: "内嵌 Maxrxf 模板", ArgoTunnelEnabled: true,
 		SubscribeFiles:   true,
 		PortMap:          "59876,59876,59877,,59877,59878,59879",
 		SubscribeEnabled: true, SubscribeToken: "tok123",
@@ -60,16 +60,16 @@ func TestGenExtras(t *testing.T) {
 	if err := json.Unmarshal(data, &client); err != nil {
 		t.Fatal(err)
 	}
-	// 8 节点出站 + auto/proxy/direct/block
-	if len(client.Outbounds) != 12 {
-		t.Errorf("outbounds = %d, want 12", len(client.Outbounds))
+	// Maxrxf 模板：8 节点出站 + Direct/Manual/Automatic/5 分组
+	if len(client.Outbounds) != 16 {
+		t.Errorf("outbounds = %d, want 16", len(client.Outbounds))
 	}
 	for _, o := range client.Outbounds {
-		if o.Tag == "auto" && len(o.Outbounds) != 8 {
-			t.Errorf("auto group = %v, want 8 nodes", o.Outbounds)
+		if o.Tag == "Automatic" && len(o.Outbounds) != 8 {
+			t.Errorf("Automatic group = %v, want 8 nodes", o.Outbounds)
 		}
-		if o.Tag == "proxy" && len(o.Outbounds) != 10 {
-			t.Errorf("proxy group = %v, want auto+direct+8", o.Outbounds)
+		if o.Tag == "Manual" && len(o.Outbounds) != 10 {
+			t.Errorf("Manual group = %v, want Direct+Automatic+8", o.Outbounds)
 		}
 	}
 
