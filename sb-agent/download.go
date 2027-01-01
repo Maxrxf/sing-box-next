@@ -11,11 +11,9 @@ import (
 	"log"
 	"net/url"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -65,8 +63,13 @@ func maxVersion(vs []string) string {
 	if len(vs) == 0 {
 		return ""
 	}
-	sort.Slice(vs, func(i, j int) bool { return versionCompare(vs[i], vs[j]) < 0 })
-	return vs[len(vs)-1]
+	max := vs[0]
+	for _, v := range vs[1:] {
+		if versionCompare(v, max) > 0 {
+			max = v
+		}
+	}
+	return max
 }
 
 // validVersionParts ^[0-9]+(\.[0-9]+){parts-1}(-[0-9A-Za-z.-]+)?$
@@ -415,20 +418,6 @@ func (a *app) httpDownload(url, dest string) bool {
 	}
 	return false
 }
-func verifyTarGz(p string) bool {
-	f, err := os.Open(p)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	gz, err := gzip.NewReader(f)
-	if err != nil {
-		return false
-	}
-	tr := tar.NewReader(gz)
-	_, err = tr.Next()
-	return err == nil
-}
 func verifyExecVersion(p string) bool {
 	return cmdOK(p, "--version")
 }
@@ -443,7 +432,9 @@ func (a *app) installSingboxTar(version, workDir string) bool {
 	}
 	base := fmt.Sprintf("sing-box-%s-linux-%s%s", version, a.arch, suffix)
 	tarPath := filepath.Join(workDir, base+".tar.gz")
-	if !a.downloadBinarySHA(fmt.Sprintf("https://github.com/SagerNet/sing-box/releases/download/v%s/%s.tar.gz", version, base), tarPath, verifyTarGz, githubAssetDigest("SagerNet/sing-box", "v"+version, base+".tar.gz")) {
+	// verify 传 nil（只验非空）：SHA 已把关完整性，tar 结构由
+	// extractSingboxTar 解包时验，坏包同样拒绝且不动现有二进制。
+	if !a.downloadBinarySHA(fmt.Sprintf("https://github.com/SagerNet/sing-box/releases/download/v%s/%s.tar.gz", version, base), tarPath, nil, githubAssetDigest("SagerNet/sing-box", "v"+version, base+".tar.gz")) {
 		return false
 	}
 	return a.extractSingboxTar(tarPath, base)
@@ -552,27 +543,37 @@ func (a *app) installSingbox(version string) bool {
 	defer os.RemoveAll(tmp)
 	rc := true
 	switch a.pkg {
-	case "deb":
-		debArch := a.arch
-		if a.arch == "armv7" {
-			debArch = "armhf"
-		} else if a.arch == "armv6" {
-			debArch = "armel"
+	case "deb", "rpm":
+		arch := a.arch
+		if a.pkg == "deb" {
+			if arch == "armv7" {
+				arch = "armhf"
+			} else if arch == "armv6" {
+				arch = "armel"
+			}
+		} else {
+			switch arch {
+			case "amd64":
+				arch = "x86_64"
+			case "arm64":
+				arch = "aarch64"
+			case "armv7":
+				arch = "armv7hl"
+			case "armv6":
+				arch = "armv6hl"
+			default:
+				arch = ""
+			}
 		}
-		deb := fmt.Sprintf("sing-box_%s_linux_%s.deb", version, debArch)
-		debPath := filepath.Join(tmp, deb)
-		if !a.downloadBinarySHA(fmt.Sprintf("https://github.com/SagerNet/sing-box/releases/download/v%s/%s", version, deb), debPath, nil, githubAssetDigest("SagerNet/sing-box", "v"+version, deb)) {
+		file := fmt.Sprintf("sing-box_%s_linux_%s.%s", version, arch, a.pkg)
+		filePath := filepath.Join(tmp, file)
+		if !a.downloadBinarySHA(fmt.Sprintf("https://github.com/SagerNet/sing-box/releases/download/v%s/%s", version, file), filePath, nil, githubAssetDigest("SagerNet/sing-box", "v"+version, file)) {
 			rc = false
-		} else if runCmd("dpkg", "-i", debPath) != nil && runCmd("apt-get", "install", "-f", "-y", "-qq") != nil {
-			rc = false
-		}
-	case "rpm":
-		rpmArch := map[string]string{"amd64": "x86_64", "arm64": "aarch64", "armv7": "armv7hl", "armv6": "armv6hl"}[a.arch]
-		rpm := fmt.Sprintf("sing-box_%s_linux_%s.rpm", version, rpmArch)
-		rpmPath := filepath.Join(tmp, rpm)
-		if !a.downloadBinarySHA(fmt.Sprintf("https://github.com/SagerNet/sing-box/releases/download/v%s/%s", version, rpm), rpmPath, nil, githubAssetDigest("SagerNet/sing-box", "v"+version, rpm)) {
-			rc = false
-		} else if runCmd("rpm", "-Uvh", rpmPath) != nil && runCmd("dnf", "install", "-y", rpmPath) != nil {
+		} else if a.pkg == "deb" {
+			if runCmd("dpkg", "-i", filePath) != nil && runCmd("apt-get", "install", "-f", "-y", "-qq") != nil {
+				rc = false
+			}
+		} else if runCmd("rpm", "-Uvh", filePath) != nil && runCmd("dnf", "install", "-y", filePath) != nil {
 			rc = false
 		}
 	default:
@@ -947,7 +948,7 @@ func updateAgentCore(agentURL string, p paths) (bool, string) {
 func (a *app) doUpdateAgent() int {
 	a.checkRoot()
 	a.loadLastArgs()
-	if a.agentURL == "" {
+	if a.agentURL == "" || a.agentURL == "-" {
 		a.errf("agent 下载 URL 已禁用（--agent-url -），无法自动更新")
 		a.fixf("去掉 --agent-url - 恢复默认 Release 地址，或手动下载新版二进制覆盖 %s/sb-agent", a.configDir)
 		return 1
@@ -978,38 +979,61 @@ func (a *app) doUpdateAgent() int {
 	return 0
 }
 
-// startDaemonRestart 拉起 detached 重启命令（sleep 1 后重启本
-// 服务，避开自杀竞态）；Start 失败返回错误，调用方不得假装已
-// 重启而退出（systemd Restart=on-failure 对 exit 0 不拉起）。
-func startDaemonRestart() error {
-	restart := "systemctl restart sing-box-agent"
-	if _, err := os.Stat("/etc/init.d/sing-box-agent"); err == nil {
-		restart = "rc-service sing-box-agent restart"
+// autoUpdateSource 每周期现读 last-args 解析自动更新源，优先级与
+// CLI loadLastArgs 一致：last-args AGENT_URL 在场即以它为准（自定义
+// 源不被上游默认覆盖），缺项才退回 SB_AGENT_URL 环境/默认 Release。
+// 禁用哨兵（AGENT_URL 或环境为 ""/"-"，即 --agent-url -）与
+// AUTO_UPDATE=false（服务定义 flag 是生成时烘焙的，last-args 后改
+// 禁用也须生效）返回 skip 原因，本周期不查不更。AGENT_URL 非法
+// （http/含控制字符）不在此回退上游：原样交 updateAgentCore 的
+// https 校验拒绝，自定义源意图不被上游覆盖。
+func (d *daemon) autoUpdateSource() (agentURL, skip string) {
+	agentURL = envOr("SB_AGENT_URL", defaultAgentURL)
+	autoOff := false
+	if data, err := os.ReadFile(d.lastArgsFile()); err == nil {
+		for len(data) > 0 {
+			var line []byte
+			line, data = nextLine(data)
+			switch key, raw, _ := parseLastArgsLine(string(line)); key {
+			case "AGENT_URL":
+				agentURL = parseShellValue(raw) // 重复行后胜，同 loadLastArgs
+			case "AUTO_UPDATE":
+				autoOff = parseShellValue(raw) == "false"
+			}
+		}
 	}
-	cmd := exec.Command("sh", "-c", "sleep 1; "+restart)
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("拉起守护重启命令失败（%s）：%w", restart, err)
+	if autoOff {
+		return "", "last-args AUTO_UPDATE=false 已禁用"
 	}
-	return nil
+	if agentURL == "" || agentURL == "-" {
+		return "", "agent 下载 URL 已禁用（--agent-url -）"
+	}
+	return normalizeAgentURL(agentURL), ""
 }
+
+// execSelf syscall.Exec 自替换的测试替身（生产恒 syscall.Exec）。
+var execSelf = syscall.Exec
 
 // daemonAutoUpdate 守护周期检查（开启时每 24h）：仅当远端版本高于
 // 当前（updateAgentCore 内 versionCompare 把关，永不降版本）且
 // SHA256SUMS 哈希校验通过（fail-closed，永不降级）才替换；替换后
-// 拉起 detached 重启命令再退出本进程，由 init 用新二进制拉起。
-// 重启命令拉起失败则不退出：旧进程继续跑，下周期检查会重试
-// （运行版仍低于远端，不会被误判已最新）。
+// syscall.Exec 同路径新二进制自替换（argv/env 原样保持，监听/锁
+// fd 均为 CLOEXEC，新进程可重绑 dispatch 口），不经 shell/init
+// 重启、无 exit 0 后无人拉起的窗口。Exec 失败则不退出：旧进程
+// 继续跑，下周期检查会重试（运行版仍低于远端，不误判已最新）。
 func (d *daemon) daemonAutoUpdate() {
-	agentURL := normalizeAgentURL(envOr("SB_AGENT_URL", defaultAgentURL))
+	agentURL, skip := d.autoUpdateSource()
+	if skip != "" {
+		log.Printf("agent 自动更新跳过：%s", skip)
+		return
+	}
 	updated, msg := updateAgentCore(agentURL, d.paths)
 	if !updated {
 		log.Printf("agent 自动更新检查：%s", msg)
 		return
 	}
-	log.Printf("agent 自动更新：%s，重启守护进程", msg)
-	if err := startDaemonRestart(); err != nil {
-		log.Printf("agent 自动更新已替换二进制但%v；本进程继续运行旧版，下周期重试重启，也可手动重启 sing-box-agent 服务", err)
-		return
+	log.Printf("agent 自动更新：%s，exec 新二进制自替换", msg)
+	if err := execSelf(d.agentFile(), os.Args, os.Environ()); err != nil {
+		log.Printf("agent 自动更新已替换二进制但 exec 自替换失败：%v；本进程继续运行旧版，下周期重试，也可手动重启 sing-box-agent 服务", err)
 	}
-	os.Exit(0)
 }
