@@ -100,14 +100,44 @@ func TestWarpInjectServerConfig(t *testing.T) {
 	if strings.Contains(s, "update_interval") || strings.Count(s, `"type": "remote"`) != 1 {
 		t.Fatalf("规则集应为 tag 数组单条定义且无 update_interval:\n%s", s)
 	}
-	// 关：不注入 warp/http_clients，ntp 常驻
+	// cache_file：WARP 开注入（持久化规则集），stats 关时无 clash_api，
+	// buffer_size 是 1.15 字段不写（服务端稳定版 1.14）
+	if !strings.Contains(s, `"cache_file"`) || !strings.Contains(s, `"path": "conf/cache.db"`) {
+		t.Fatalf("WARP 开应注入 cache_file conf/cache.db:\n%s", s)
+	}
+	if strings.Contains(s, "clash_api") || strings.Contains(s, "buffer_size") {
+		t.Fatalf("stats 关不应有 clash_api，buffer_size 不应生成:\n%s", s)
+	}
+	// WARP+stats 同开：experimental 合并 cache_file+clash_api，path 绝对
+	g3 := &genOut{p: &genParams{Warp: w, StatsEnabled: true, StatsSecret: "x", StatsPort: 19090,
+		Info: &genInfo{ConfigDir: "/etc/sing-box"}}, dir: dir}
+	if err := g3.assembleServerConfig(); err != nil {
+		t.Fatal(err)
+	}
+	data, _ = os.ReadFile(filepath.Join(dir, "config.json"))
+	s = string(data)
+	if strings.Count(s, `"experimental"`) != 1 || !strings.Contains(s, `"cache_file"`) ||
+		!strings.Contains(s, `"clash_api"`) || !strings.Contains(s, `"path": "/etc/sing-box/conf/cache.db"`) {
+		t.Fatalf("WARP+stats 应合并 experimental 且 path 绝对:\n%s", s)
+	}
+	// WARP 关 stats 开：只有 clash_api，无 cache_file
+	g4 := &genOut{p: &genParams{StatsEnabled: true, StatsSecret: "x", StatsPort: 19090}, dir: dir}
+	if err := g4.assembleServerConfig(); err != nil {
+		t.Fatal(err)
+	}
+	data, _ = os.ReadFile(filepath.Join(dir, "config.json"))
+	if strings.Contains(string(data), "cache_file") || !strings.Contains(string(data), `"clash_api"`) {
+		t.Fatal("WARP 关 stats 开应只有 clash_api")
+	}
+	// 关：不注入 warp/http_clients/cache_file，ntp 常驻
 	g2 := &genOut{p: &genParams{}, dir: dir}
 	if err := g2.assembleServerConfig(); err != nil {
 		t.Fatal(err)
 	}
 	data, _ = os.ReadFile(filepath.Join(dir, "config.json"))
-	if strings.Contains(string(data), "warp") || strings.Contains(string(data), "http_clients") {
-		t.Fatal("关闭时不应注入 warp/http_clients")
+	if strings.Contains(string(data), "warp") || strings.Contains(string(data), "http_clients") ||
+		strings.Contains(string(data), "cache_file") || strings.Contains(string(data), "experimental") {
+		t.Fatal("关闭时不应注入 warp/http_clients/cache_file/experimental")
 	}
 	if !strings.Contains(string(data), `"server": "time.apple.com"`) {
 		t.Fatal("ntp 应常驻服务端 config")
