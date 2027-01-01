@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -24,7 +23,7 @@ import (
 // app 核心：版本/默认地址常量、app 状态结构、日志与输出。
 // bash 只剩引导层（下载 agent 后 exec），sb 快捷指令直接指向 agent 二进制。
 
-const scriptVersion = "v7.30"
+const scriptVersion = "v7.31"
 const fallbackVersion = "1.14.11"
 const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
 
@@ -921,11 +920,19 @@ func (a *app) detectCountry() {
 func hostnameClean() string {
 	h, err := os.Hostname()
 	if err != nil || h == "" {
-		if out, e := exec.Command("uname", "-n").Output(); e == nil {
-			h = strings.TrimSpace(string(out))
+		if out := cmdOut("uname", "-n"); out != "" {
+			h = strings.TrimSpace(out)
 		}
 	}
-	h = strings.Join(strings.Fields(h), "")
+	h = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, strings.Join(strings.Fields(h), ""))
+	if r := []rune(h); len(r) > 64 {
+		h = string(r[:64]) // 超长主机名不拖到生成晚期才 fatal
+	}
 	if h == "" {
 		h = "sing-box"
 	}
