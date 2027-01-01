@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -15,9 +16,9 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"regexp"
 	"runtime"
 	"runtime/debug"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -56,7 +57,7 @@ import (
 //     计数清零。固定隧道（域名非 trycloudflare.com）不自愈；cloudflared
 //     metrics 无响应（隧道被手动停/进程不在）时不自愈，避免违背 sb -a。
 
-const agentVersion = "sb-agent v2.0.37"
+const agentVersion = "sb-agent v2.0.38"
 
 // daemon 守护进程全部状态：flag 参数（paths 内嵌 configDir 与
 // 全部固定路径）+ 运行时缓存/限流/待办。单进程单实例，main 构造
@@ -184,80 +185,41 @@ func tuneDaemonRuntime() {
 	}
 }
 
-// daemonUsage 守护参数表（手工解析替 flag 包，省 10KB；服务定义
-// 恒 --name value / --name=value 两形，bool 可裸写或 =true/false）。
+// daemonUsage 守护参数表（flag 包解析，服务定义恒
+// --name value / --name=value 两形，bool 可裸写或 =true/false）。
 const daemonUsage = "usage: sb-agent --config-dir DIR [--dispatch-port N] [--ws-origin HOST:PORT] " +
 	"[--metrics-port N] [--stats-port N] [--subscribe] [--ws-proxy] [--watch] [--stats] " +
 	"[--argo-restart-cmd CMD] [--server-ip IP] [--dynamic-sub] [--auto-update] " +
 	"[--tunnel-health-interval SEC] [--tunnel-heal-cooldown SEC] [--once] [--reset] [--version]"
 
 func (d *daemon) parseDaemonFlags(args []string, showVersion, once, reset *bool) error {
-	d.configDir, d.dispatchPort = "/etc/sing-box", agentPort
-	d.wsOrigin = fmt.Sprintf("127.0.0.1:%d", argoOriginPort)
-	d.metricsPort, d.statsPort = metricsPortWS, statsPort
-	d.subscribe, d.wsProxy = true, true
-	d.tunnelHealthSec, d.tunnelHealCooldown = 60, 300
-	strs := map[string]*string{
-		"config-dir": &d.configDir, "ws-origin": &d.wsOrigin,
-		"argo-restart-cmd": &d.argoRestartCmd, "server-ip": &d.serverIP,
-	}
-	ints := map[string]*int{
-		"dispatch-port": &d.dispatchPort, "metrics-port": &d.metricsPort,
-		"stats-port": &d.statsPort, "tunnel-health-interval": &d.tunnelHealthSec,
-		"tunnel-heal-cooldown": &d.tunnelHealCooldown,
-	}
-	bools := map[string]*bool{
-		"subscribe": &d.subscribe, "ws-proxy": &d.wsProxy, "watch": &d.watch,
-		"stats": &d.stats, "dynamic-sub": &d.dynamicSub, "auto-update": &d.autoUpdate,
-		"once": once, "reset": reset, "version": showVersion,
-	}
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" || !strings.HasPrefix(arg, "-") || arg == "-" {
-			break // 与 flag 包一致：首个非 flag 后全是位置参数，忽略
-		}
-		name := strings.TrimLeft(arg, "-")
-		val, hasVal := "", false
-		if j := strings.IndexByte(name, '='); j >= 0 {
-			name, val, hasVal = name[:j], name[j+1:], true
-		}
-		if name == "h" || name == "help" {
+	fs := flag.NewFlagSet("sb-agent", flag.ContinueOnError)
+	fs.SetOutput(io.Discard) // 错误与 usage 由调用方统一打印
+	fs.Usage = func() {}
+	fs.StringVar(&d.configDir, "config-dir", "/etc/sing-box", "")
+	fs.IntVar(&d.dispatchPort, "dispatch-port", agentPort, "")
+	fs.StringVar(&d.wsOrigin, "ws-origin", fmt.Sprintf("127.0.0.1:%d", argoOriginPort), "")
+	fs.IntVar(&d.metricsPort, "metrics-port", metricsPortWS, "")
+	fs.IntVar(&d.statsPort, "stats-port", statsPort, "")
+	fs.BoolVar(&d.subscribe, "subscribe", true, "")
+	fs.BoolVar(&d.wsProxy, "ws-proxy", true, "")
+	fs.BoolVar(&d.watch, "watch", false, "")
+	fs.BoolVar(&d.stats, "stats", false, "")
+	fs.StringVar(&d.argoRestartCmd, "argo-restart-cmd", "", "")
+	fs.StringVar(&d.serverIP, "server-ip", "", "")
+	fs.BoolVar(&d.dynamicSub, "dynamic-sub", false, "")
+	fs.BoolVar(&d.autoUpdate, "auto-update", false, "")
+	fs.IntVar(&d.tunnelHealthSec, "tunnel-health-interval", 60, "")
+	fs.IntVar(&d.tunnelHealCooldown, "tunnel-heal-cooldown", 300, "")
+	fs.BoolVar(once, "once", false, "")
+	fs.BoolVar(reset, "reset", false, "")
+	fs.BoolVar(showVersion, "version", false, "")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
 			fmt.Println(daemonUsage)
 			os.Exit(0)
 		}
-		if dst, ok := bools[name]; ok {
-			if !hasVal {
-				*dst = true
-				continue
-			}
-			v, err := strconv.ParseBool(val)
-			if err != nil {
-				return fmt.Errorf("invalid boolean value %q for --%s", val, name)
-			}
-			*dst = v
-			continue
-		}
-		_, isStr := strs[name]
-		_, isInt := ints[name]
-		if !isStr && !isInt {
-			return fmt.Errorf("flag provided but not defined: --%s", name)
-		}
-		if !hasVal {
-			if i+1 >= len(args) {
-				return fmt.Errorf("flag needs an argument: --%s", name)
-			}
-			i++
-			val = args[i]
-		}
-		if isStr {
-			*strs[name] = val
-		} else {
-			v, err := strconv.Atoi(val)
-			if err != nil {
-				return fmt.Errorf("invalid value %q for --%s", val, name)
-			}
-			*ints[name] = v
-		}
+		return err
 	}
 	return nil
 }
@@ -1087,82 +1049,16 @@ func (d *daemon) restartSingBoxForCert(certPath string) error {
 
 // ---------- 临时域名 watcher ----------
 
-// validTempDomain 严格形态：单标签小写字母/数字/连字符（cloudflared
+// tempDomainRe 严格形态：单标签小写字母/数字/连字符（cloudflared
 // quick tunnel 实际形态如 abc-def-ghi.trycloudflare.com），
 // 拒绝多级子域、空标签、连字符开头/结尾、大写与尾随点等伪造形态。
-// 原正则 ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com$：
-// 标签 1 字符，或 2-63 字符且首尾为小写字母/数字。
+var tempDomainRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com$`)
+
 func validTempDomain(domain string) bool {
-	const suffix = ".trycloudflare.com"
-	if len(domain) > 253 || !strings.HasSuffix(domain, suffix) {
-		return false
-	}
-	label := domain[:len(domain)-len(suffix)]
-	if label == "" || len(label) > 63 {
-		return false
-	}
-	for i := 0; i < len(label); i++ {
-		c := label[i]
-		if isDigitB(c) || c >= 'a' && c <= 'z' {
-			continue
-		}
-		if c == '-' && i > 0 && i < len(label)-1 {
-			continue
-		}
-		return false
-	}
-	return true
+	return len(domain) <= 253 && tempDomainRe.MatchString(domain)
 }
 
-// tempCandidateSpans [A-Za-z0-9-]+\.trycloudflare\.com 全部匹配区间
-// （左most：后缀前字符集串取最长；匹配间不重叠）。
-func tempCandidateSpans(s string) [][2]int {
-	const suffix = ".trycloudflare.com"
-	var spans [][2]int
-	for from := 0; ; {
-		j := strings.Index(s[from:], suffix)
-		if j < 0 {
-			return spans
-		}
-		j += from
-		start := j
-		for start > from && (isAlnumB(s[start-1]) || s[start-1] == '-') {
-			start--
-		}
-		if start == j {
-			from = j + 1
-			continue
-		}
-		end := j + len(suffix)
-		spans = append(spans, [2]int{start, end})
-		from = end
-	}
-}
-
-func tempDomainCandidates(s string) []string {
-	var res []string
-	for _, sp := range tempCandidateSpans(s) {
-		res = append(res, s[sp[0]:sp[1]])
-	}
-	return res
-}
-
-// replaceTempDomainCandidates 原 ReplaceAllStringFunc 语义
-func replaceTempDomainCandidates(s string, f func(string) string) string {
-	spans := tempCandidateSpans(s)
-	if len(spans) == 0 {
-		return s
-	}
-	var b strings.Builder
-	prev := 0
-	for _, sp := range spans {
-		b.WriteString(s[prev:sp[0]])
-		b.WriteString(f(s[sp[0]:sp[1]]))
-		prev = sp[1]
-	}
-	b.WriteString(s[prev:])
-	return b.String()
-}
+var tempDomainCandidateRe = regexp.MustCompile(`[A-Za-z0-9-]+\.trycloudflare\.com`)
 
 func fetchTempDomainFrom(port int) string {
 	// 属主精确判定 fail-closed：metrics 口（18083）监听者不是
@@ -1195,7 +1091,7 @@ func fetchTempDomainFrom(port int) string {
 		log.Printf("metrics 返回的临时域名形态不合法，已拒绝：%q", qt.Hostname)
 		return ""
 	}
-	for _, cand := range tempDomainCandidates(string(body)) {
+	for _, cand := range tempDomainCandidateRe.FindAllString(string(body), -1) {
 		if validTempDomain(cand) {
 			return cand
 		}
@@ -1291,7 +1187,7 @@ func refreshTempDomainFiles(p paths, domain string) error {
 	// sub/ 产物里出现的 *.trycloudflare.com 只可能是本隧道旧域名
 	// （固定订阅域名不是 trycloudflare），整批替换安全。
 	sweepStale := func(s string) string {
-		return replaceTempDomainCandidates(s, func(cand string) string {
+		return tempDomainCandidateRe.ReplaceAllStringFunc(s, func(cand string) string {
 			if cand != domain && validTempDomain(cand) {
 				return domain
 			}
