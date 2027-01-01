@@ -185,17 +185,14 @@ func configDirSafe(dir string) bool {
 
 func (a *app) checkRoot() {
 	if os.Geteuid() != 0 {
-		a.errf("请用 root 权限执行：sudo bash %s", a.prog)
-		os.Exit(1)
+		a.fatalf("", "请用 root 权限执行：sudo bash %s", a.prog)
 	}
 	if !configDirSafe(a.configDir) {
-		a.errf("CONFIG_DIR=%s 不安全（须为绝对路径的专用目录，如 /etc/sing-box；浅路径/相对路径/系统目录/空格引号等特殊字符一律拒绝，卸载会整目录删除）", a.configDir)
-		os.Exit(1)
+		a.fatalf("", "CONFIG_DIR=%s 不安全（须为绝对路径的专用目录，如 /etc/sing-box；浅路径/相对路径/系统目录/空格引号等特殊字符一律拒绝，卸载会整目录删除）", a.configDir)
 	}
 	a.configDir = filepath.Clean(a.configDir)
 	if err := os.MkdirAll(a.configDir, 0o700); err != nil {
-		a.errf("创建配置目录失败 %s：%v", a.configDir, err)
-		os.Exit(1)
+		a.fatalf("", "创建配置目录失败 %s：%v", a.configDir, err)
 	}
 	os.Chmod(a.configDir, 0o700) // 含凭证/订阅 token，目录仅 root
 	os.MkdirAll(filepath.Dir(a.logFile), 0o755)
@@ -251,8 +248,7 @@ func (a *app) detectArch() {
 	case "armv6l":
 		a.arch = "armv6"
 	default:
-		a.errf("不支持的架构：%s", m)
-		os.Exit(1)
+		a.fatalf("", "不支持的架构：%s", m)
 	}
 	a.infof("架构：%s (%s)", a.arch, m)
 }
@@ -322,7 +318,6 @@ var (
 	}()
 )
 
-func (a *app) installStateFile() string { return filepath.Join(a.configDir, ".install-state") }
 func (a *app) stateRecorded(prefix string) bool {
 	data, err := os.ReadFile(a.installStateFile())
 	if err != nil {
@@ -496,7 +491,7 @@ func (a *app) openProtocolFirewall(proto string, port int) {
 	if proto == "vless-ws-tls" {
 		return // ws 只走 Argo 回环 18081，不占公网端口、不开防火墙
 	}
-	switch protoTransports[protoIndex(proto)] {
+	switch transportOf(proto) {
 	case "tcp":
 		a.openFirewall(strconv.Itoa(port), "tcp")
 	case "udp":
@@ -511,7 +506,7 @@ func (a *app) openProtocolFirewall(proto string, port int) {
 	}
 }
 func (a *app) clearHoppingRedirect() {
-	state := filepath.Join(a.configDir, "hy2-hopping.state")
+	state := a.hoppingStateFile()
 	data, err := os.ReadFile(state)
 	if err == nil {
 		fields := strings.Fields(string(data))
@@ -553,7 +548,7 @@ func (a *app) setupHoppingRedirect(rng string, port int) {
 	}
 	if ok {
 		a.ensureDirs()
-		if err := writeFileAtomicSys(filepath.Join(a.configDir, "hy2-hopping.state"), []byte(fmt.Sprintf("%s %d\n", rng, port)), 0o644); err != nil {
+		if err := writeFileAtomicSys(a.hoppingStateFile(), []byte(fmt.Sprintf("%s %d\n", rng, port)), 0o644); err != nil {
 			a.warnf("端口跳跃状态文件写入失败：%v（规则已加，卸载/清理时可能漏删 nat 规则）", err)
 		}
 		a.logf("Hy2 端口跳跃已启用：UDP %s -> %d（nat REDIRECT，重启后需重新生成配置恢复）", rng, port)
@@ -583,9 +578,7 @@ func certMatchesSNI(c *x509.Certificate, sni string) bool {
 // certFatal 证书生成/配对失败即中止（签名保持兼容，沿用本代码库
 // errf+fixf+Exit(1) 机制，不让坏证书流进配置生成）。
 func (a *app) certFatal(what string, err error) {
-	a.errf("%s：%v", what, err)
-	a.fixf("确认 openssl 已安装且 %s/cert 可写（sb -d 或重跑 install 会装依赖），删掉 %s/cert 下残缺的 cert.pem/key.pem/cert_200.pem 后重跑 generate-config", a.configDir, a.configDir)
-	os.Exit(1)
+	a.fatalf(fmt.Sprintf("确认 openssl 已安装且 %s/cert 可写（sb -d 或重跑 install 会装依赖），删掉 %s/cert 下残缺的 cert.pem/key.pem/cert_200.pem 后重跑 generate-config", a.configDir, a.configDir), "%s：%v", what, err)
 }
 
 var sniSafeRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]*$`)
@@ -612,8 +605,8 @@ func runOpenssl(args ...string) error {
 }
 
 func (a *app) ensureCert() (string, string) {
-	cert := filepath.Join(a.configDir, "cert/cert.pem")
-	key := filepath.Join(a.configDir, "cert/key.pem")
+	cert := a.certFile()
+	key := a.keyFile()
 	sni := a.certSNI()
 	c := parseCertFile(cert)
 	need := c == nil || time.Now().After(c.NotAfter) ||
@@ -699,8 +692,8 @@ func cert200Reusable(certPath, keyPath, sni string) bool {
 }
 
 func (a *app) ensureCert200() string {
-	cert200 := filepath.Join(a.configDir, "cert/cert_200.pem")
-	key := filepath.Join(a.configDir, "cert/key.pem")
+	cert200 := a.cert200File()
+	key := a.keyFile()
 	sni := a.certSNI()
 	if !cert200Reusable(cert200, key, sni) {
 		a.ensureDirs()
@@ -805,7 +798,7 @@ func (a *app) resolveAgentMode() {
 	a.agentMode = false
 	self, _ := os.Executable()
 	arch := strOr(a.arch, "amd64")
-	dest := filepath.Join(a.configDir, "sb-agent")
+	dest := a.agentFile()
 	type candidate struct {
 		path     string
 		explicit bool // --agent-bin 显式指定：免 uid=0 与降级防护
@@ -923,12 +916,10 @@ func (a *app) requireAgent() {
 	if a.agentMode {
 		return
 	}
-	a.errf("未找到 sb-agent 二进制，订阅/流量统计/Argo 分流无法工作")
-	a.fixf("把 sb-agent-linux-<arch> 放到脚本同目录，或 --agent-bin <路径> 指定，或 --agent-url <URL> 下载（支持 {arch} 占位符）；已有旧版可 sb update-agent")
-	os.Exit(1)
+	a.fatalf("把 sb-agent-linux-<arch> 放到脚本同目录，或 --agent-bin <路径> 指定，或 --agent-url <URL> 下载（支持 {arch} 占位符）；已有旧版可 sb update-agent", "未找到 sb-agent 二进制，订阅/流量统计/Argo 分流无法工作")
 }
 func (a *app) agentNeeded() bool {
-	return a.subscribeEnabled || a.stats == "true" ||
+	return a.subscribeEnabled || a.stats.or(false) ||
 		(a.argoType == "temp" && a.argoTunnel) ||
 		(a.argoType == "token" && a.argoEnabled)
 }
@@ -946,7 +937,7 @@ func (a *app) setupAgentService() {
 	}
 	a.requireAgent()
 	a.ensureSubscribeToken()
-	if a.stats == "true" {
+	if a.stats.or(false) {
 		a.ensureStatsSecret()
 	}
 	watch := "false"
@@ -970,15 +961,15 @@ func (a *app) setupAgentService() {
 		a.warnf("服务器 IP 非法（%q），守护 --server-ip 已清空（sb -d 第 7 项改对或恢复自动探测）", serverIP)
 		serverIP = ""
 	}
-	boolArg := func(name, v, def string) string {
-		if v == "" {
+	boolArg := func(name string, v triState, def string) string {
+		if v == triUnset {
 			return def
 		}
-		if v != "true" && v != "false" {
-			a.warnf("%s 值非法（%q），守护参数回退 %s（只认 true/false）", name, v, def)
+		if v != triTrue && v != triFalse {
+			a.warnf("%s 值非法（%q），守护参数回退 %s（只认 true/false）", name, string(v), def)
 			return def
 		}
-		return v
+		return string(v)
 	}
 	agentCmd := fmt.Sprintf("%s --config-dir %s --dispatch-port %d --ws-origin 127.0.0.1:%d --metrics-port %d --stats-port %d --subscribe=%v --ws-proxy=%v %s %s %s %s %s %s",
 		svcQuoteArg(a.agentBin), svcQuoteArg(a.configDir), agentPort, argoOriginPort, metricsPortWS, statsPort,
@@ -1027,7 +1018,7 @@ func (a *app) ensureSecretFile(name string, cur *string) {
 		*cur = randHex(16)
 	}
 	a.ensureDirs()
-	p := filepath.Join(a.configDir, name)
+	p := a.join(name)
 	// 内容相同且已是普通文件 0600 时跳过写（setupAgentService 等
 	// 多处重复 ensure 不再反复落盘）；token 轮换时 *cur 已变、
 	// 内容必不同，照常原子写。权限不对/symlink/读不到一律走
@@ -1044,9 +1035,7 @@ func (a *app) ensureSecretFile(name string, cur *string) {
 		f.Close()
 	}
 	if err := writeFileAtomicSys(p, []byte(*cur), 0o600); err != nil {
-		a.errf("写入密钥文件失败 %s：%v", p, err)
-		a.fixf("确认 %s 可写后重跑 generate-config", a.configDir)
-		os.Exit(1)
+		a.fatalf(fmt.Sprintf("确认 %s 可写后重跑 generate-config", a.configDir), "写入密钥文件失败 %s：%v", p, err)
 	}
 }
 func (a *app) ensureSubscribeToken() { a.ensureSecretFile(".subscribe-token", &a.subscribeToken) }
