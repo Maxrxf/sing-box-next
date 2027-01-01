@@ -31,21 +31,27 @@ type genInfo struct {
 
 // validateTemplateData：合法 JSON 对象且含两个占位符才算可用模板（等价旧 jq 校验）
 func validateTemplateData(data []byte) bool {
+	return parseValidTemplate(data) != nil
+}
+
+// parseValidTemplate 校验并返回解析结果（非法返回 nil），供
+// mergeClientConfig 只 parse 一次；validateTemplateData 是其 bool 形。
+func parseValidTemplate(data []byte) jObj {
 	v, err := parseOrdered(data)
 	if err != nil {
-		return false
+		return nil
 	}
 	obj, ok := v.(jObj)
 	if !ok {
-		return false
+		return nil
 	}
 	outs, ok := obj.get("outbounds")
 	if !ok {
-		return false
+		return nil
 	}
 	arr, ok := outs.([]any)
 	if !ok {
-		return false
+		return nil
 	}
 	hasOutbound, hasNode := false, false
 	for _, e := range arr {
@@ -64,7 +70,10 @@ func validateTemplateData(data []byte) bool {
 			}
 		}
 	}
-	return hasOutbound && hasNode
+	if !hasOutbound || !hasNode {
+		return nil
+	}
+	return obj
 }
 
 // 内嵌兜底模板：Maxrxf/client_template 原文（拉取失败时用；含 http_clients、无 block 出站，1.14 check 通过）。
@@ -166,16 +175,9 @@ func (g *genOut) mergeClientConfig() error {
 	if err != nil {
 		return err
 	}
-	if !validateTemplateData(tplData) {
+	obj := parseValidTemplate(tplData)
+	if obj == nil {
 		return fmt.Errorf("客户端模板非法（占位符丢失或结构非法）")
-	}
-	tpl, err := parseOrdered(tplData)
-	if err != nil {
-		return fmt.Errorf("客户端模板解析失败: %w", err)
-	}
-	obj, ok := tpl.(jObj)
-	if !ok {
-		return fmt.Errorf("客户端模板不是 JSON 对象")
 	}
 	for i, pair := range obj {
 		if pair.k != "outbounds" {
