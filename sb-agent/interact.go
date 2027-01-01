@@ -36,7 +36,7 @@ Hy2 Realm 打洞默认关（无公网入口/NAT 机器用，--hy2-realm true 开
   二进制放脚本同目录（sb-agent 或 sb-agent-linux-amd64/arm64）、--agent-bin <路径> 或 --agent-url <URL，{arch} 占位符>；
   无二进制时订阅/统计/Argo 分流报错退出（必需组件）。临时隧道 ws 与订阅共用同一域名
 二进制下载（sing-box/cloudflared/sb-agent）GitHub 直连失败自动试镜像前缀（默认 https://gh-proxy.com/，SB_GH_MIRROR 可覆盖、设空/none/off 禁用）
-协议字母：a=全选 b=xtls-reality c=hysteria2 d=tuic e=vless-ws-tls f=anytls-reality g=naive h=snell
+协议字母：a=全选 b=xtls-reality c=hysteria2 d=anytls-reality e=tuic f=naive g=snell h=vless-ws-tls
 `, scriptVersion, a.prog, a.prog, a.prog, a.prog, a.prog, a.configDir, a.configDir)
 }
 
@@ -1080,7 +1080,9 @@ func (a *app) customInstall() {
 	}
 	for j, p2 := range strings.Split(a.protocols, ",") {
 		lp := a.effPorts[j]
-		if j < len(mapArr2) && mapArr2[j] != "" {
+		if p2 == "vless-ws-tls" {
+			a.printf("  %s Argo 回环（不占公网端口）\n", p2)
+		} else if j < len(mapArr2) && mapArr2[j] != "" {
 			a.printf("  %s 内网 %d -> 外网 %s\n", p2, lp, mapArr2[j])
 		} else {
 			a.printf("  %s 端口 %d\n", p2, lp)
