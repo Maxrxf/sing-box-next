@@ -14,7 +14,6 @@ import (
 	"net/http/httputil"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -70,7 +69,54 @@ func newDaemon() *daemon {
 	return d
 }
 
-var singBoxUARe = regexp.MustCompile(`(?i)(sing-?box|^(sfa|sfi|sfm)([^a-z]|$))`)
+// isSingBoxUA 等价原正则 (?i)(sing-?box|^(sfa|sfi|sfm)([^a-z]|$))，
+// 手工 ASCII 折叠扫描：未知 UA（Throne/浏览器）正则全串回溯实测
+// 约 3µs/请求，手工扫描约百 ns 且零分配。UA 恒 ASCII，非 ASCII
+// 字节按不匹配处理（正则 (?i) 的 unicode 折叠如 ſ 在真实 UA
+// 中不存在，sing-box/Throne/浏览器 UA 均为 ASCII）。
+func isSingBoxUA(ua string) bool {
+	if len(ua) >= 3 && foldEq(ua[:2], "sf") && (foldEq(ua[2:3], "a") || foldEq(ua[2:3], "i") || foldEq(ua[2:3], "m")) {
+		if len(ua) == 3 || !isASCIILetter(ua[3]) {
+			return true
+		}
+	}
+	for i := 0; i+7 <= len(ua); i++ {
+		if ua[i] != 's' && ua[i] != 'S' {
+			continue
+		}
+		if !foldEq(ua[i:i+4], "sing") {
+			continue
+		}
+		rest := ua[i+4:]
+		if len(rest) >= 4 && rest[0] == '-' && foldEq(rest[1:4], "box") {
+			return true
+		}
+		if foldEq(rest[:3], "box") {
+			return true
+		}
+	}
+	return false
+}
+
+func foldEq(s, lower string) bool {
+	if len(s) != len(lower) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIILetter(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
 
 // serveSubscribe 处理 /<token>/<route>；命中返回 true（已写响应），未命中返回 false。
 func (d *daemon) serveSubscribe(w http.ResponseWriter, r *http.Request) bool {
@@ -80,10 +126,14 @@ func (d *daemon) serveSubscribe(w http.ResponseWriter, r *http.Request) bool {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return false
 	}
-	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	token := d.readStateFile(d.subscribeTokenFile())
 	// 入口固定 /<token>/sub；/<token>、/<token>/ 与其余子路径 404。
-	if token == "" || len(parts) != 2 || subtle.ConstantTimeCompare([]byte(parts[0]), []byte(token)) != 1 || parts[1] != "sub" {
+	// 手工切分替代 strings.Split（每请求省切片分配）：Trim 后
+	// 首个 '/' 前为 token 段、其后须恰为 "sub"。
+	trimmed := strings.Trim(r.URL.Path, "/")
+	slash := strings.IndexByte(trimmed, '/')
+	token := d.readStateFile(d.subscribeTokenFile())
+	if token == "" || slash < 0 || trimmed[slash+1:] != "sub" ||
+		subtle.ConstantTimeCompare([]byte(trimmed[:slash]), []byte(token)) != 1 {
 		return false
 	}
 	routeName := ""
@@ -91,14 +141,20 @@ func (d *daemon) serveSubscribe(w http.ResponseWriter, r *http.Request) bool {
 	// sing-box 官方客户端 UA 形如 "SFA (sing-box 1.14.3; ...)"（SFI/SFM 同理），
 	// 含 sing-box/singbox 或以 sfa/sfi/sfm 开头得 JSON；Throne（Throne/<版本>）、
 	// 浏览器、未知 UA 得 base64。
-	if format := strings.ToLower(r.URL.Query().Get("format")); format != "" {
+	// 无 format 字样时不解析整个 query（URL.Query 分配 map）；
+	// 含 format 时走原解析，语义逐字不变。
+	format := ""
+	if strings.Contains(r.URL.RawQuery, "format") {
+		format = strings.ToLower(r.URL.Query().Get("format"))
+	}
+	if format != "" {
 		switch format {
 		case "txt", "sing-box":
 			routeName = format
 		default:
 			return false
 		}
-	} else if singBoxUARe.MatchString(r.UserAgent()) {
+	} else if isSingBoxUA(r.UserAgent()) {
 		routeName = "sing-box"
 	}
 	route := subscribeRoutes[routeName]
@@ -117,7 +173,7 @@ func (d *daemon) serveSubscribe(w http.ResponseWriter, r *http.Request) bool {
 	if host != "" {
 		switch routeName {
 		case "":
-			data = []byte(base64.StdEncoding.EncodeToString(d.renderLinks(data, host)))
+			data = base64.StdEncoding.AppendEncode(nil, d.renderLinks(data, host))
 		case "txt":
 			data = d.renderLinks(data, host)
 		case "sing-box":
@@ -125,7 +181,7 @@ func (d *daemon) serveSubscribe(w http.ResponseWriter, r *http.Request) bool {
 		}
 	}
 	w.Header().Set("Content-Type", route.ctype)
-	w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
@@ -136,7 +192,36 @@ func (d *daemon) serveSubscribe(w http.ResponseWriter, r *http.Request) bool {
 
 // ---------- 按 Host 动态订阅 ----------
 
-var hostnameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
+// validHostname 等价原正则 ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$
+// （输入已小写）：每段非空、首尾字母数字、中间可含连字符。
+// 手工扫描替代正则+ParseIP（动态订阅每请求调用）。
+func validHostname(h string) bool {
+	if h == "" || len(h) > 253 {
+		return false
+	}
+	labelStart := true
+	prevHyphen := false
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		switch {
+		case c == '.':
+			if labelStart || prevHyphen {
+				return false
+			}
+			labelStart, prevHyphen = true, false
+		case c == '-':
+			if labelStart {
+				return false
+			}
+			prevHyphen = true
+		case (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'):
+			labelStart, prevHyphen = false, false
+		default:
+			return false
+		}
+	}
+	return !labelStart && !prevHyphen
+}
 
 // requestHost 取请求 Host（去端口、去 IPv6 方括号、小写），非法返回空。
 func requestHost(r *http.Request) string {
@@ -147,11 +232,24 @@ func requestHost(r *http.Request) string {
 	if host, _, err := net.SplitHostPort(h); err == nil {
 		h = host
 	}
-	h = strings.ToLower(strings.Trim(h, "[]"))
-	if net.ParseIP(h) != nil {
-		return h
+	h = strings.Trim(h, "[]")
+	for i := 0; i < len(h); i++ {
+		if h[i] >= 'A' && h[i] <= 'Z' {
+			h = strings.ToLower(h)
+			break
+		}
 	}
-	if len(h) <= 253 && hostnameRe.MatchString(h) {
+	// IP 形态才走 ParseIP（其分配 IP 切片）：含 ':' 必为 IPv6
+	// 候选；纯数字点分走 validHostname 也能过（与原逻辑一致，
+	// 原 ParseIP 成功返回 h、失败落到主机名校验，点分数字
+	// 主机名同样合法），结果不变。
+	if strings.Contains(h, ":") {
+		if net.ParseIP(h) != nil {
+			return h
+		}
+		return ""
+	}
+	if validHostname(h) {
 		return h
 	}
 	return ""
@@ -187,23 +285,37 @@ func (d *daemon) dynamicHost(r *http.Request) string {
 // 退回 tunnel.yml 的 hostname（Json 模式）。读不到返回空。
 // 只在动态订阅开启且 Host 是候选时调用，文件小、每请求现读跟随改名。
 func (d *daemon) fixedTunnelDomain() string {
+	// 字节行扫描替代 Split(string(data))：动态订阅每请求现读，
+	// 不整文件转 string 再逐行分配。
 	if data, err := os.ReadFile(d.lastArgsFile()); err == nil {
-		for _, line := range strings.Split(string(data), "\n") {
-			if v, ok := strings.CutPrefix(strings.TrimSpace(line), "ARGO_DOMAIN="); ok {
-				if d := strings.ToLower(strings.Trim(strings.TrimSpace(v), `'"`)); d != "" {
+		for len(data) > 0 {
+			var line []byte
+			line, data = nextLine(data)
+			if v, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("ARGO_DOMAIN=")); ok {
+				if d := strings.ToLower(string(bytes.Trim(bytes.TrimSpace(v), `'"`))); d != "" {
 					return d
 				}
 			}
 		}
 	}
 	if data, err := os.ReadFile(d.tunnelYMLFile()); err == nil {
-		for _, line := range strings.Split(string(data), "\n") {
-			if v, ok := strings.CutPrefix(strings.TrimSpace(line), "- hostname:"); ok {
-				return strings.ToLower(strings.TrimSpace(v))
+		for len(data) > 0 {
+			var line []byte
+			line, data = nextLine(data)
+			if v, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("- hostname:")); ok {
+				return strings.ToLower(string(bytes.TrimSpace(v)))
 			}
 		}
 	}
 	return ""
+}
+
+// nextLine 切出首行（不含 '\n'）与剩余；末行无换行也返回。
+func nextLine(data []byte) (line, rest []byte) {
+	if i := bytes.IndexByte(data, '\n'); i >= 0 {
+		return data[:i], data[i+1:]
+	}
+	return data, nil
 }
 
 func (d *daemon) normalizedServerIP() string {
@@ -220,7 +332,7 @@ func replaceServerAddr(s, serverIP, host string) string {
 // @[IP]: / @IP: 换成 @host: 直接写 buffer。host 经 requestHost
 // 校验（主机名/IP，无 @），替换结果不会再构成待替换模式，
 // 与原两次 ReplaceAll 顺序执行等价。
-func writeReplacedAddr(buf *bytes.Buffer, line, bracket, plain []byte, repl string) {
+func writeReplacedAddr(buf *bytes.Buffer, line, bracket, plain, repl []byte) {
 	for {
 		ib := bytes.Index(line, bracket)
 		ip := bytes.Index(line, plain)
@@ -235,9 +347,16 @@ func writeReplacedAddr(buf *bytes.Buffer, line, bracket, plain []byte, repl stri
 			idx, patLen = ip, len(plain)
 		}
 		buf.Write(line[:idx])
-		buf.WriteString(repl)
+		buf.Write(repl)
 		line = line[idx+patLen:]
 	}
+}
+
+// appendPattern 把三段拼到 dst（栈缓冲优先，超长自动扩堆）。
+func appendPattern(dst []byte, a, b, c string) []byte {
+	dst = append(dst, a...)
+	dst = append(dst, b...)
+	return append(dst, c...)
 }
 
 // urlHost：链接里写地址的形态，IPv6 加方括号。
@@ -253,26 +372,24 @@ func urlHost(host string) string {
 // snell 链接地址藏在 base64 里（method:psk@IP:端口），解码替换后重编码。
 func (d *daemon) renderLinks(data []byte, host string) []byte {
 	serverIP := d.normalizedServerIP()
-	bracket := []byte("@[" + serverIP + "]:")
-	plain := []byte("@" + serverIP + ":")
-	repl := "@" + urlHost(host) + ":"
+	// 模式串栈上构造（IP/host 均短）：原 []byte(拼接) 每请求
+	// 3 次分配。超长（异常输入）回退堆分配，语义不变。
+	var bracketBuf, plainBuf, replBuf [80]byte
+	bracket := appendPattern(bracketBuf[:0], "@[", serverIP, "]:")
+	plain := appendPattern(plainBuf[:0], "@", serverIP, ":")
+	repl := appendPattern(replBuf[:0], "@", urlHost(host), ":")
 	// 字节行扫描 + 单 buffer 输出（原 Split/Join 逐行分配字符串）
 	var buf bytes.Buffer
 	buf.Grow(len(data) + 64)
 	for len(data) > 0 {
-		line := data
-		if i := bytes.IndexByte(data, '\n'); i >= 0 {
-			line, data = data[:i+1], data[i+1:]
+		var line []byte
+		line, data = nextLine(data)
+		if bytes.HasPrefix(line, []byte("snell://")) {
+			buf.WriteString(renderSnellLink(string(line), serverIP, host))
 		} else {
-			data = nil
+			writeReplacedAddr(&buf, line, bracket, plain, repl)
 		}
-		trimmed := bytes.TrimSuffix(line, []byte("\n"))
-		if bytes.HasPrefix(trimmed, []byte("snell://")) {
-			buf.WriteString(renderSnellLink(string(trimmed), serverIP, host))
-		} else {
-			writeReplacedAddr(&buf, trimmed, bracket, plain, repl)
-		}
-		if len(line) > len(trimmed) {
+		if data != nil {
 			buf.WriteByte('\n')
 		}
 	}
@@ -295,25 +412,75 @@ func renderSnellLink(line, serverIP, host string) string {
 	return "snell://" + base64.StdEncoding.EncodeToString([]byte(s)) + suffix
 }
 
-// cachedServerFieldRe 缓存 renderSingBoxJSON 的正则：模式含
-// serverIP 不能纯静态，按 IP 缓存一份，IP 变了才重编译（原每请求
-// MustCompile）。Regexp 并发安全，锁只护缓存槽位。
-func (d *daemon) cachedServerFieldRe(serverIP string) *regexp.Regexp {
-	d.serverFieldReMu.Lock()
-	defer d.serverFieldReMu.Unlock()
-	if d.serverFieldRe == nil || d.serverFieldReIP != serverIP {
-		d.serverFieldRe = regexp.MustCompile(`"server"(\s*:\s*)"\[?` + regexp.QuoteMeta(serverIP) + `\]?"`)
-		d.serverFieldReIP = serverIP
-	}
-	return d.serverFieldRe
-}
-
 // renderSingBoxJSON 把 outbounds 里 server 等于当前服务器 IP 的字段换成 host
 // （文本级替换保格式；ws Argo/CDN 出站 server 是域名、realm 无 server，不受影响；
-// JSON 里 IPv6 不加方括号）。
+// JSON 里 IPv6 不加方括号）。手工扫描等价原正则
+// "server"(\s*:\s*)"\[?IP\]?" → "server"$1"host"（\s=[\t\n\f\r ]）：
+// 正则 ReplaceAll 实测约 8µs/17 alloc（874B 配置），手工单趟
+// 约 1 alloc；无命中零分配原样返回（调用方只读）。
 func (d *daemon) renderSingBoxJSON(data []byte, host string) []byte {
-	re := d.cachedServerFieldRe(d.normalizedServerIP())
-	return re.ReplaceAll(data, []byte(`"server"$1"`+host+`"`))
+	ip := d.normalizedServerIP()
+	needle := serverFieldNeedle
+	var out []byte
+	last, search := 0, 0
+	for {
+		i := bytes.Index(data[search:], needle)
+		if i < 0 {
+			break
+		}
+		i += search
+		j := skipJSONSpace(data, i+len(needle))
+		if j >= len(data) || data[j] != ':' {
+			search = i + 1
+			continue
+		}
+		j = skipJSONSpace(data, j+1)
+		if j >= len(data) || data[j] != '"' {
+			search = i + 1
+			continue
+		}
+		valStart := j + 1
+		k := valStart
+		if k < len(data) && data[k] == '[' {
+			k++
+		}
+		if k+len(ip) > len(data) || string(data[k:k+len(ip)]) != ip {
+			search = i + 1
+			continue
+		}
+		k += len(ip)
+		if k < len(data) && data[k] == ']' {
+			k++
+		}
+		if k >= len(data) || data[k] != '"' {
+			search = i + 1
+			continue
+		}
+		if out == nil {
+			out = make([]byte, 0, len(data)+64)
+		}
+		out = append(out, data[last:valStart]...)
+		out = append(out, host...)
+		last, search = k, k+1
+	}
+	if last == 0 {
+		return data
+	}
+	return append(out, data[last:]...)
+}
+
+var serverFieldNeedle = []byte(`"server"`)
+
+func skipJSONSpace(data []byte, i int) int {
+	for i < len(data) {
+		switch data[i] {
+		case '\t', '\n', '\f', '\r', ' ':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
 }
 
 func notFound(w http.ResponseWriter, r *http.Request) {
@@ -620,29 +787,42 @@ type listenSocket struct {
 // parseListenSockets 解析 /proc/net/tcp{,6} 内容，取指定端口的
 // LISTEN（state 0A）socket。字段：sl local rem st tx:rx tr:tm
 // retrnsmt uid timeout inode ...
-// parseListenSockets 零分配扫描（原 Split+Fields 每行分配，
-// /proc/net/tcp 连接多时每 5 秒采样都付一遍）：逐行取第
-// 1/3/7/9 字段切片，不复制。字段分隔为空格/tab（/proc 格式）。
+// 逐行只比对 local 字段尾部 ":XXXX" 预筛（原逐行 Contains
+// 全行搜索，2000 行合成数据约 196µs；预筛后仅候选行解析
+// 字段），字段切片零复制，端口/uid 手工解析不分配。
 func parseListenSockets(data []byte, port int) []listenSocket {
-	var out []listenSocket
 	// 跳过表头行
-	if i := bytes.IndexByte(data, '\n'); i >= 0 {
-		data = data[i+1:]
-	} else {
+	i := bytes.IndexByte(data, '\n')
+	if i < 0 {
 		return nil
 	}
-	// 端口预筛：匹配行的 local_address 必含 ":XXXX "（大写补零
-	// 十六进制），不含的行整行跳过不解析字段；远端地址偶然
-	// 命中只是多解析一行，最终仍以 local 字段判定为准。
-	hexPort := []byte(fmt.Sprintf(":%04X ", port))
+	data = data[i+1:]
+	const hexDigits = "0123456789ABCDEF"
+	suffix := [5]byte{':',
+		hexDigits[(port>>12)&0xf], hexDigits[(port>>8)&0xf],
+		hexDigits[(port>>4)&0xf], hexDigits[port&0xf]}
+	var out []listenSocket
 	for len(data) > 0 {
-		line := data
-		if i := bytes.IndexByte(data, '\n'); i >= 0 {
-			line, data = data[:i], data[i+1:]
-		} else {
-			data = nil
+		var line []byte
+		line, data = nextLine(data)
+		// local 字段：跳过 sl 字段与空白后，字段尾须为 :XXXX
+		// （手工字节循环：TrimLeft/IndexAny 的 cutset 扫描
+		// 每行调用实测反而更慢）
+		pos := 0
+		for pos < len(line) && (line[pos] == ' ' || line[pos] == '\t') {
+			pos++
 		}
-		if !bytes.Contains(line, hexPort) {
+		for pos < len(line) && line[pos] != ' ' && line[pos] != '\t' {
+			pos++
+		}
+		for pos < len(line) && (line[pos] == ' ' || line[pos] == '\t') {
+			pos++
+		}
+		end := pos
+		for end < len(line) && line[end] != ' ' && line[end] != '\t' {
+			end++
+		}
+		if end-pos < 5 || !bytes.Equal(line[end-5:end], suffix[:]) {
 			continue
 		}
 		var f [10][]byte
@@ -652,11 +832,11 @@ func parseListenSockets(data []byte, port int) []listenSocket {
 			if len(line) == 0 {
 				break
 			}
-			end := bytes.IndexAny(line, " \t")
-			if end < 0 {
+			e := bytes.IndexAny(line, " \t")
+			if e < 0 {
 				f[n], line = line, nil
 			} else {
-				f[n], line = line[:end], line[end:]
+				f[n], line = line[:e], line[e:]
 			}
 			n++
 		}
@@ -664,20 +844,55 @@ func parseListenSockets(data []byte, port int) []listenSocket {
 			continue
 		}
 		colon := bytes.LastIndexByte(f[1], ':')
-		if colon < 0 {
+		if colon < 0 || parseHexPort(f[1][colon+1:]) != port {
 			continue
 		}
-		p, err := strconv.ParseInt(string(f[1][colon+1:]), 16, 32)
-		if err != nil || int(p) != port {
-			continue
-		}
-		uid, err := strconv.Atoi(string(f[7]))
-		if err != nil {
-			uid = -1 // uid 解析不了按非 0 处理，fail-closed
-		}
-		out = append(out, listenSocket{inode: string(f[9]), uid: uid})
+		out = append(out, listenSocket{inode: string(f[9]), uid: parseUID(f[7])})
 	}
 	return out
+}
+
+// parseHexPort 解析十六进制端口字段，非法返回 -1。
+func parseHexPort(s []byte) int {
+	if len(s) == 0 || len(s) > 8 {
+		return -1
+	}
+	v := 0
+	for _, c := range s {
+		v <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			v += int(c - '0')
+		case c >= 'A' && c <= 'F':
+			v += int(c-'A') + 10
+		case c >= 'a' && c <= 'f':
+			v += int(c-'a') + 10
+		default:
+			return -1
+		}
+	}
+	if v > 0xffff {
+		return -1
+	}
+	return v
+}
+
+// parseUID 解析十进制 uid 字段，非法返回 -1（按非 0 处理，fail-closed）。
+func parseUID(s []byte) int {
+	if len(s) == 0 {
+		return -1
+	}
+	v := 0
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return -1
+		}
+		v = v*10 + int(c-'0')
+		if v > 1<<31 {
+			return -1
+		}
+	}
+	return v
 }
 
 // exactExeName exe 路径 basename 与期望精确相等。运行中二进制被
@@ -719,6 +934,15 @@ func readDirNames(dir string) ([]string, error) {
 // 返回 (是否有监听, 错误)：无监听时 listener=false 且 err 非空
 // （fail-closed 的一部分）；调用方做纯警告预检时可据 listener
 // 区分"服务还没起"与"被冒充"。
+func containsString(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
 func checkPortOwner(port int, wantBase string) (bool, error) {
 	var socks []listenSocket
 	readAny := false
@@ -736,18 +960,22 @@ func checkPortOwner(port int, wantBase string) (bool, error) {
 	if len(socks) == 0 {
 		return false, fmt.Errorf("127.0.0.1:%d 无监听（%s 未运行或端口被占后已退出），拒绝信任该端口", port, wantBase)
 	}
-	want := map[string]bool{}
+	// socket 数极少（tcp+tcp6 至多几个），切片线性查找替代
+	// map（每 5/10 秒属主核对省两次 map 分配）。
+	var want []string
 	for _, sock := range socks {
 		if sock.uid != 0 {
 			return true, fmt.Errorf("127.0.0.1:%d 监听 socket uid=%d 而非 0，拒绝信任该端口（可能被其他进程抢占）", port, sock.uid)
 		}
-		want[sock.inode] = true
+		if !containsString(want, sock.inode) {
+			want = append(want, sock.inode)
+		}
 	}
 	procs, err := readDirNames("/proc")
 	if err != nil {
 		return true, fmt.Errorf("127.0.0.1:%d 属主不明（/proc 不可读：%v），拒绝信任该端口", port, err)
 	}
-	matched := map[string]bool{}
+	var matched []string
 	for _, pid := range procs {
 		if len(matched) == len(want) {
 			break
@@ -775,7 +1003,7 @@ func checkPortOwner(port int, wantBase string) (bool, error) {
 				continue
 			}
 			inode := strings.TrimSuffix(strings.TrimPrefix(target, "socket:["), "]")
-			if !want[inode] || matched[inode] {
+			if !containsString(want, inode) || containsString(matched, inode) {
 				continue
 			}
 			if !euidChecked {
@@ -784,7 +1012,7 @@ func checkPortOwner(port int, wantBase string) (bool, error) {
 					return true, fmt.Errorf("127.0.0.1:%d 属主进程 %s 有效 uid 非 0（%d, %v），拒绝信任该端口", port, pid, euid, err)
 				}
 			}
-			matched[inode] = true
+			matched = append(matched, inode)
 		}
 	}
 	if len(matched) != len(want) {
