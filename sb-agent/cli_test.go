@@ -155,3 +155,18 @@ func TestVersionCompare(t *testing.T) {
 		t.Fatal("maxVersion wrong")
 	}
 }
+
+// --cdn off 明确关闭优选，与未设置（默认优选）区分
+func TestParseCDNOff(t *testing.T) {
+	a := testApp(t)
+	a.cdn = "off"
+	a.parseCDN()
+	if a.cdn != "off" || a.cdnHost != "" {
+		t.Errorf("cdn off: cdn=%q host=%q", a.cdn, a.cdnHost)
+	}
+	a.cdn = "2"
+	a.parseCDN()
+	if a.cdnHost != cdnDomains[1] || a.cdn != cdnDomains[1] {
+		t.Errorf("cdn index: cdn=%q host=%q", a.cdn, a.cdnHost)
+	}
+}
