@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -484,4 +485,6 @@ func vArgoJSON(s string) bool {
 // 里恰含 TunnelSecret 子串不再误判为 Json）。
 func (a *app) isArgoJSONAuth() bool { return vArgoJSON(a.argoAuth) }
 
-func vArgoToken(s string) bool { return charsetOK(s, "+/=._-", 120, 250) }
+var argoTokenRe = regexp.MustCompile(`^[A-Za-z0-9+/=._-]{120,250}$`)
+
+func vArgoToken(s string) bool { return argoTokenRe.MatchString(s) }
