@@ -1,6 +1,7 @@
 package main
 
-// agent 自动更新：仓库根 VERSION 文件（"vX.Y sb-agent vA.B.C"）
+// agent 自动更新：GitHub Release asset VERSION（"vX.Y sb-agent vA.B.C"，
+// 与二进制/SHA256SUMS 同 release 发布，latest/download 同目录推导）
 // 与当前 scriptVersion 比对；新版下载对应架构二进制、SHA256SUMS
 // 哈希 fail-closed 校验（取不到哈希拒绝更新，守护自动更新永不降级、
 // 永不降版本）、校验 --version、备份旧二进制后原子替换、替换后
@@ -28,7 +29,7 @@ import (
 	"time"
 )
 
-const defaultVersionURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/VERSION"
+const defaultVersionURL = "https://github.com/Maxrxf/sing-box-next/releases/latest/download/VERSION"
 
 // validateHTTPSURL 下载源校验：只接受 https、须有 host、拒绝
 // userinfo/fragment/空格控制字符。{arch} 占位符在校验前替换为
@@ -77,7 +78,7 @@ func siblingURL(agentURL, name string) string {
 
 // agentVersionURL 版本文件 URL：SB_AGENT_VERSION_URL 覆盖；否则取
 // agent 下载 URL 同目录的 VERSION（自定义源按自家布局查版本，不
-// 拿上游版本号校验自定义二进制）；推导不出时回退默认仓库。
+// 拿上游版本号校验自定义二进制）；推导不出时回退默认 Release。
 func agentVersionURL(agentURL string) string {
 	if v := os.Getenv("SB_AGENT_VERSION_URL"); v != "" {
 		return v
@@ -338,7 +339,7 @@ func updateAgentCore(agentURL, configDir string) (bool, string) {
 	}
 	cur := strings.TrimPrefix(scriptVersion, "v")
 	if versionCompare(remote, cur) <= 0 {
-		return false, fmt.Sprintf("已是最新版 %s（仓库 v%s）", scriptVersion, remote)
+		return false, fmt.Sprintf("已是最新版 %s（Release v%s）", scriptVersion, remote)
 	}
 	dest := filepath.Join(configDir, "sb-agent")
 	if !downloadAgentBinary(agentURL, dest, wantAgent) {
@@ -353,15 +354,15 @@ func (a *app) doUpdateAgent() int {
 	a.loadLastArgs()
 	if a.agentURL == "" {
 		a.errf("agent 下载 URL 已禁用（--agent-url -），无法自动更新")
-		a.fixf("去掉 --agent-url - 恢复默认仓库地址，或手动下载新版二进制覆盖 %s/sb-agent", a.configDir)
+		a.fixf("去掉 --agent-url - 恢复默认 Release 地址，或手动下载新版二进制覆盖 %s/sb-agent", a.configDir)
 		return 1
 	}
 	if err := validateHTTPSURL(a.agentURL); err != nil {
 		a.errf("agent 下载地址非法：%v", err)
-		a.fixf("改用 https:// 地址（--agent-url https://.../sb-agent-linux-{arch}，同目录须有 VERSION 与 SHA256SUMS），或去掉 --agent-url 恢复默认仓库")
+		a.fixf("改用 https:// 地址（--agent-url https://.../sb-agent-linux-{arch}，同目录须有 VERSION 与 SHA256SUMS），或去掉 --agent-url 恢复默认 Release")
 		return 1
 	}
-	a.infof("当前 %s（%s），检查仓库最新版...", scriptVersion, version)
+	a.infof("当前 %s（%s），检查 Release 最新版...", scriptVersion, version)
 	updated, msg := updateAgentCore(a.agentURL, a.configDir)
 	if !updated {
 		if strings.HasPrefix(msg, "已是最新版") {
@@ -404,7 +405,7 @@ func startDaemonRestart() error {
 // 重启命令拉起失败则不退出：旧进程继续跑，下周期检查会重试
 // （运行版仍低于远端，不会被误判已最新）。
 func daemonAutoUpdate() {
-	agentURL := envOr("SB_AGENT_URL", defaultAgentURL)
+	agentURL := normalizeAgentURL(envOr("SB_AGENT_URL", defaultAgentURL))
 	updated, msg := updateAgentCore(agentURL, cfg.configDir)
 	if !updated {
 		log.Printf("agent 自动更新检查：%s", msg)
