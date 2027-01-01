@@ -120,7 +120,7 @@ func TestPortsAndLetters(t *testing.T) {
 	if portsListValid("443,443", "xtls-reality,anytls-reality") {
 		t.Fatal("tcp duplicate accepted")
 	}
-	if portsListValid("18082", "xtls-reality") {
+	if portsListValid("18083", "xtls-reality") {
 		t.Fatal("reserved port accepted")
 	}
 	if got, ok := lettersToProtocols("bcd"); !ok || got != "xtls-reality,hysteria2,tuic" {
