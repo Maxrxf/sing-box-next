@@ -1,6 +1,8 @@
 package main
 
 import (
+	"archive/tar"
+	"compress/gzip"
 	"crypto/sha256"
 	"crypto/tls"
 	"fmt"
@@ -650,5 +652,85 @@ func TestParseSHA256SUMS(t *testing.T) {
 	}
 	if got := parseSHA256SUMS(body, "nope"); got != "" {
 		t.Errorf("missing sha = %q, want empty", got)
+	}
+}
+
+// v7.30 补测：tar 提取守卫（异名/符号链接条目跳过、正常包落位、
+// 不可执行不动现有二进制）。
+func TestExtractSingboxTarGuards(t *testing.T) {
+	mkTar := func(t *testing.T, entries []struct {
+		name string
+		typ  byte
+		body string
+	}) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "pkg.tar.gz")
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gz := gzip.NewWriter(f)
+		tw := tar.NewWriter(gz)
+		for _, e := range entries {
+			hdr := &tar.Header{Name: e.name, Typeflag: e.typ, Mode: 0o755, Size: int64(len(e.body))}
+			if e.typ == tar.TypeSymlink {
+				hdr.Linkname = "/etc/passwd"
+				hdr.Size = 0
+			}
+			if err := tw.WriteHeader(hdr); err != nil {
+				t.Fatal(err)
+			}
+			if hdr.Size > 0 {
+				if _, err := tw.Write([]byte(e.body)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		tw.Close()
+		gz.Close()
+		f.Close()
+		return p
+	}
+	base := "sing-box-1.0.0-linux-amd64"
+	script := "#!/bin/sh\nexit 0\n"
+	// 正常包：落位且可执行
+	a := testApp(t)
+	a.binPath = filepath.Join(t.TempDir(), "sing-box")
+	if !a.extractSingboxTar(mkTar(t, []struct {
+		name string
+		typ  byte
+		body string
+	}{{base + "/sing-box", tar.TypeReg, script}}), base) {
+		t.Fatal("正常 tar 提取失败")
+	}
+	if data, err := os.ReadFile(a.binPath); err != nil || string(data) != script {
+		t.Fatalf("落位内容错误: %q %v", data, err)
+	}
+	// 异名 + 符号链接冒充：拒绝且现有二进制不动
+	if err := os.WriteFile(a.binPath, []byte("OLD"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, entries := range [][]struct {
+		name string
+		typ  byte
+		body string
+	}{
+		{{"evil/sing-box", tar.TypeReg, script}},
+		{{base + "/sing-box", tar.TypeSymlink, ""}},
+		{{"../sing-box", tar.TypeReg, script}},
+		{{base + "/sing-box", tar.TypeReg, "not-a-binary"}},
+	} {
+		if a.extractSingboxTar(mkTar(t, entries), base) {
+			t.Errorf("恶意/无效 tar 不应提取成功: %+v", entries)
+		}
+		if data, _ := os.ReadFile(a.binPath); string(data) != "OLD" {
+			t.Fatalf("现有二进制被动: %q", data)
+		}
+	}
+	// verifyTarGz：坏文件拒绝
+	bad := filepath.Join(t.TempDir(), "bad.tar.gz")
+	os.WriteFile(bad, []byte("garbage"), 0o644)
+	if verifyTarGz(bad) {
+		t.Error("坏 tar.gz 应拒绝")
 	}
 }
