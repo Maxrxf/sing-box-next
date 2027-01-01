@@ -32,11 +32,11 @@ func (a *app) menuStatusLine(sbVer string) string {
 		}
 	}
 	domain := "无隧道"
-	if b, err := os.ReadFile(filepath.Join(a.configDir, ".argo-domain")); err == nil && strings.TrimSpace(string(b)) != "" {
+	if b, err := os.ReadFile(a.argoDomainFile()); err == nil && strings.TrimSpace(string(b)) != "" {
 		domain = strings.TrimSpace(string(b))
 	}
 	traffic := "流量 -"
-	if data, err := os.ReadFile(filepath.Join(a.configDir, ".stats-state.json")); err == nil {
+	if data, err := os.ReadFile(a.statsStateFile()); err == nil {
 		var state statsState
 		if json.Unmarshal(data, &state) == nil {
 			traffic = "累计 " + fmtBytes(float64(state.OffsetUp+state.LastUp+state.OffsetDown+state.LastDown))
