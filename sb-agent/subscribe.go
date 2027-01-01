@@ -871,16 +871,38 @@ func validateConnections(data *clashConnections) error {
 	return nil
 }
 
+// isASCIISpace unicode.IsSpace 的 ASCII 子集（'\t'..'\r' 与 ' '）。
+func isASCIISpace(c byte) bool {
+	return c == ' ' || (c >= '\t' && c <= '\r')
+}
+
 // connTag 取 metadata.type 的入站 tag（最后一段）；剥掉空白后缀，
 // 防旧状态里 "tag\tup\tdown" 形态的键污染按协议统计。
 func connTag(typ string) string {
 	if i := strings.LastIndex(typ, "/"); i >= 0 {
 		typ = typ[i+1:]
 	}
-	// 等价 strings.Fields(typ)[0]，但不分配（每连接每采样调用）
-	typ = strings.TrimLeftFunc(typ, unicode.IsSpace)
-	if i := strings.IndexFunc(typ, unicode.IsSpace); i >= 0 {
-		typ = typ[:i]
+	// 等价 strings.Fields(typ)[0]，但不分配（每连接每采样调用）。
+	// ASCII 快路径手工扫描：std=-l 构建下 TrimLeftFunc/IndexFunc
+	// 传 unicode.IsSpace 函数值无法去虚化，实测 sampleStats
+	// 慢近一倍（15µs vs 8µs/50 连接）；clash_api type 恒 ASCII。
+	// 扫描中遇非 ASCII 字节（可能是 NBSP 等 unicode 空白）回退
+	// 原 unicode 逻辑，语义逐字等价。
+	i := 0
+	for i < len(typ) && isASCIISpace(typ[i]) {
+		i++
+	}
+	j := i
+	for j < len(typ) && !isASCIISpace(typ[j]) && typ[j] < 0x80 {
+		j++
+	}
+	if j < len(typ) && typ[j] >= 0x80 {
+		typ = strings.TrimLeftFunc(typ, unicode.IsSpace)
+		if k := strings.IndexFunc(typ, unicode.IsSpace); k >= 0 {
+			typ = typ[:k]
+		}
+	} else {
+		typ = typ[i:j]
 	}
 	if typ == "" {
 		return "unknown"
