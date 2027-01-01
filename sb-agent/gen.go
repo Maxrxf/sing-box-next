@@ -6,6 +6,7 @@ package main
 import (
 	"encoding/base64"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 )
@@ -47,6 +48,7 @@ type genParams struct {
 	ArgoDomainEff   string
 	CDNPort         int
 	CDNPreferred    string // Argo ws 连接地址优选（SNI/Host 仍隧道域名）；空=地址即隧道域名
+	WsPath          string // ws path（/xxx-vless，独立随机串不含 UUID；空=生成时随机）
 	// 阶段 4：模板注入 / info 全文 / 服务端 config 组装
 	TemplateFile string
 	StatsEnabled bool
@@ -79,6 +81,15 @@ func (g *genOut) addOutbound(proto string, v any) {
 func generate(p *genParams, dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
+	}
+	// pin 为空禁止 insecure 兜底：hy2/tuic 启用时必须有证书 pin
+	for _, pr := range p.Protocols {
+		if pr.Enabled && (pr.Name == "hysteria2" || pr.Name == "tuic") && (p.PinB64 == "" || p.PinHex == "") {
+			return fmt.Errorf("%s 需要证书 pin（PinB64/PinHex 为空），拒绝生成 insecure 客户端配置", pr.Name)
+		}
+	}
+	if p.WsPath != "" && !validWsPath(p.WsPath) {
+		return fmt.Errorf("WsPath 格式非法（须 /xxx-vless）：%s", p.WsPath)
 	}
 	g := &genOut{p: p, dir: dir, outbounds: map[string][]any{}}
 	for _, pr := range p.Protocols {
@@ -129,23 +140,24 @@ func realityTLS(sni, key, sid string, server bool) map[string]any {
 	return tls
 }
 
-// pinnedTLS hy2/tuic 客户端 TLS（pin 或 insecure）
+// pinnedTLS hy2/tuic 客户端 TLS（恒 pin，pin 空已在 generate 中止，无 insecure 分支）
 func (g *genOut) pinnedTLS() map[string]any {
-	tls := map[string]any{"enabled": true, "server_name": g.p.SNI, "alpn": []string{"h3"}}
-	if g.p.PinB64 != "" {
-		tls["certificate_public_key_sha256"] = []string{g.p.PinB64}
-	} else {
-		tls["insecure"] = true
-	}
-	return tls
+	return map[string]any{"enabled": true, "server_name": g.p.SNI, "alpn": []string{"h3"},
+		"certificate_public_key_sha256": []string{g.p.PinB64}}
 }
 
-// pinSuffix 链接 pin 后缀（insecure 参数名各协议不同）
-func (g *genOut) pinSuffix(insecureName string) string {
-	if g.p.PinB64 != "" {
-		return "&pinSHA256=" + g.p.PinHex
+// pinSuffix 链接 pin 后缀（恒 pinSHA256，无 insecure 兜底）
+func (g *genOut) pinSuffix() string {
+	return "&pinSHA256=" + g.p.PinHex
+}
+
+// linkHost 链接地址格式化：IPv6 加方括号，域名/IPv4/占位符原样
+func linkHost(host string) string {
+	h := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if ip := net.ParseIP(h); ip != nil && strings.Contains(h, ":") {
+		return "[" + ip.String() + "]"
 	}
-	return "&" + insecureName + "=1"
+	return host
 }
 
 func (g *genOut) realmMap(realmID string) map[string]any {
@@ -185,7 +197,7 @@ func (g *genOut) xtls(pr genProto) error {
 		"tls": realityTLS(p.SNI, p.Pub, pr.ShortID, false),
 	})
 	g.links = append(g.links, fmt.Sprintf("vless://%s@%s:%d?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp&headerType=none#%s-xtls-reality",
-		p.UUID, p.ServerIP, pr.LinkPort, p.SNI, p.Pub, pr.ShortID, p.NodeNameEnc))
+		p.UUID, linkHost(p.ServerIP), pr.LinkPort, p.SNI, p.Pub, pr.ShortID, p.NodeNameEnc))
 	fmt.Fprintf(&g.info, "协议：XTLS + Reality（只留 vision 流控）\n地址：%s 端口：%d UUID：%s SNI：%s PublicKey：%s ShortId：%s\n\n",
 		p.ServerIP, pr.Port, p.UUID, p.SNI, p.Pub, pr.ShortID)
 	return nil
@@ -224,7 +236,7 @@ func (g *genOut) hy2(pr genProto) error {
 	}
 	realmID := p.Hy2RealmID
 	if realmID == "" {
-		realmID = p.UUID
+		realmID = randHex(16) // 独立随机，绝不用 UUID（避免 realm 会合暴露节点凭证）
 	}
 	if p.Hy2Realm {
 		in["realm"] = g.realmMap(realmID)
@@ -252,7 +264,7 @@ func (g *genOut) hy2(pr genProto) error {
 	}
 	out["tls"] = g.pinnedTLS()
 	g.addOutbound("hysteria2", out)
-	link := fmt.Sprintf("hysteria2://%s@%s:%d?sni=%s", p.UUID, p.ServerIP, pr.LinkPort, p.SNI) + g.pinSuffix("insecure")
+	link := fmt.Sprintf("hysteria2://%s@%s:%d?sni=%s", p.UUID, linkHost(p.ServerIP), pr.LinkPort, p.SNI) + g.pinSuffix()
 	if p.Hy2Hopping != "" {
 		link += "&mport=" + strings.Replace(p.Hy2Hopping, ":", "-", 1)
 	}
@@ -294,7 +306,7 @@ func (g *genOut) tuic(pr genProto) error {
 		"zero_rtt_handshake": false, "heartbeat": "10s", "tls": g.pinnedTLS(),
 	})
 	link := fmt.Sprintf("tuic://%s:%s@%s:%d?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni=%s",
-		p.UUID, p.UUID, p.ServerIP, pr.LinkPort, p.SNI) + g.pinSuffix("allow_insecure")
+		p.UUID, p.UUID, linkHost(p.ServerIP), pr.LinkPort, p.SNI) + g.pinSuffix()
 	g.links = append(g.links, link+"#"+p.NodeNameEnc+"-tuic")
 	fmt.Fprintf(&g.info, "协议：TUIC v5（UDP + QUIC，BBR，zero_rtt=false）\n地址：%s 端口：%d UUID：%s 密码：%s SNI：%s\n\n",
 		p.ServerIP, pr.Port, p.UUID, p.UUID, p.SNI)
@@ -305,7 +317,10 @@ func (g *genOut) ws() error {
 	p := g.p
 	// ws 只留 Argo：入站听回环 18081，cloudflared 回源；连接地址默认 CDN 优选
 	// （SNI/Host=隧道域名），--cdn off 时地址即隧道域名
-	wsPath := "/" + p.UUID + "-vless"
+	wsPath := p.WsPath
+	if wsPath == "" {
+		wsPath = "/" + randHex(16) + "-vless" // 独立随机串，不含 UUID
+	}
 	transport := map[string]any{"type": "ws", "path": wsPath, "max_early_data": 2560,
 		"early_data_header_name": "Sec-WebSocket-Protocol"}
 	mux := map[string]any{"enabled": true, "padding": true}
@@ -326,8 +341,7 @@ func (g *genOut) ws() error {
 	g.addOutbound("vless-ws-tls", map[string]any{
 		"type": "vless", "tag": p.NodeName + "-vless-ws-tls", "server": server, "server_port": port,
 		"uuid": p.UUID,
-		"tls": map[string]any{"enabled": true, "server_name": tunnel,
-			"utls": map[string]any{"enabled": true, "fingerprint": "chrome"}},
+		"tls":  map[string]any{"enabled": true, "server_name": tunnel}, // ws 普通 TLS 不带 utls（reality 才需要）
 		"transport": map[string]any{"type": "ws", "path": wsPath, "headers": map[string]any{"Host": tunnel},
 			"max_early_data": 2560, "early_data_header_name": "Sec-WebSocket-Protocol"},
 		"multiplex": mux,
@@ -336,8 +350,8 @@ func (g *genOut) ws() error {
 	if strings.Contains(addr, ":") && !strings.HasPrefix(addr, "[") {
 		addr = "[" + addr + "]" // IPv6 优选地址链接里加方括号
 	}
-	g.links = append(g.links, fmt.Sprintf("vless://%s@%s:%d?encryption=none&security=tls&sni=%s&fp=chrome&type=ws&host=%s&path=%%2F%s-vless#%s-vless-ws-tls",
-		p.UUID, addr, port, tunnel, tunnel, p.UUID, p.NodeNameEnc))
+	g.links = append(g.links, fmt.Sprintf("vless://%s@%s:%d?encryption=none&security=tls&sni=%s&type=ws&host=%s&path=%s#%s-vless-ws-tls",
+		p.UUID, addr, port, tunnel, tunnel, jqURI(wsPath), p.NodeNameEnc))
 	if p.CDNPreferred != "" {
 		fmt.Fprintf(&g.info, "  Argo 隧道链接：连接地址 %s:%d（CDN 优选，SNI/Host=隧道域名 %s，类型：%s）\n", p.CDNPreferred, p.CDNPort, tunnel, p.ArgoType)
 		fmt.Fprintf(&g.info, "  注：CDN 优选失效时，把 ws 连接地址改回隧道域名 %s 即可（sb -d 第 4 项可换优选地址或关闭优选）\n\n", tunnel)
@@ -361,7 +375,7 @@ func (g *genOut) anytls(pr genProto) error {
 		"tls": realityTLS(p.SNI, p.Pub, pr.ShortID, false),
 	})
 	g.links = append(g.links, fmt.Sprintf("anytls://%s@%s:%d?security=reality&sni=%s&pbk=%s&sid=%s&fp=chrome#%s-anytls-reality",
-		p.UUID, p.ServerIP, pr.LinkPort, p.SNI, p.Pub, pr.ShortID, p.NodeNameEnc))
+		p.UUID, linkHost(p.ServerIP), pr.LinkPort, p.SNI, p.Pub, pr.ShortID, p.NodeNameEnc))
 	fmt.Fprintf(&g.info, "协议：AnyTLS + Reality\n地址：%s 端口：%d 密码：%s SNI：%s PublicKey：%s ShortId：%s\n\n",
 		p.ServerIP, pr.Port, p.UUID, p.SNI, p.Pub, pr.ShortID)
 	return nil
@@ -413,9 +427,9 @@ func (g *genOut) naive(pr genProto) error {
 	certURL := jqURI(p.Cert200Content)
 	g.links = append(g.links,
 		fmt.Sprintf("naive+https://%s:%s@%s:%d?uot=1&security=tls&sni=%s&tls_certificate=%s#%s-naive-http2",
-			p.UUID, p.UUID, p.ServerIP, pr.LinkPort, p.SNI, certURL, p.NodeNameEnc),
+			p.UUID, p.UUID, linkHost(p.ServerIP), pr.LinkPort, p.SNI, certURL, p.NodeNameEnc),
 		fmt.Sprintf("naive+quic://%s:%s@%s:%d?congestion_control=bbr&security=tls&sni=%s&tls_certificate=%s#%s-naive-quic",
-			p.UUID, p.UUID, p.ServerIP, pr.LinkPort, p.SNI, certURL, p.NodeNameEnc))
+			p.UUID, p.UUID, linkHost(p.ServerIP), pr.LinkPort, p.SNI, certURL, p.NodeNameEnc))
 	fmt.Fprintf(&g.info, "协议：NaiveProxy（TCP http2 + UDP quic 两条链接）\n地址：%s 端口：%d 用户名：%s 密码：%s SNI：%s\n证书：%s（200 天自签，链接里已带 tls_certificate 钉住；到期后重跑 generate-config 刷新，记得带原 --uuid）\n注意：不是所有客户端都支持 naive，v2rayN / Shadowrocket 可用，Clash 系一般不行；sing-box 客户端需要带 cronet 库的构建，官方标准包会报 cronet: library not found\n\n",
 		p.ServerIP, pr.Port, p.UUID, p.UUID, p.SNI, p.Cert200)
 	return nil
@@ -432,7 +446,7 @@ func (g *genOut) snell(pr genProto) error {
 		"server_port": pr.LinkPort, "version": 6, "psk": p.UUID, "mode": "default", "reuse": true,
 	})
 	b64 := base64.StdEncoding.EncodeToString([]byte(
-		fmt.Sprintf("chacha20-ietf-poly1305:%s@%s:%d", p.UUID, p.ServerIP, pr.LinkPort)))
+		fmt.Sprintf("chacha20-ietf-poly1305:%s@%s:%d", p.UUID, linkHost(p.ServerIP), pr.LinkPort)))
 	g.links = append(g.links, fmt.Sprintf("snell://%s?version=6&mode=default&reuse=1&udp=1#%s-snell", b64, p.NodeNameEnc))
 	fmt.Fprintf(&g.info, "协议：Snell v6（TCP，UDP over TCP 中继）\n地址：%s 端口：%d PSK：%s（mode=default）\n\n",
 		p.ServerIP, pr.Port, p.UUID)
