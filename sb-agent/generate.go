@@ -40,7 +40,8 @@ func (a *app) prepareRealityKeys() {
 	if a.genPriv == "" {
 		if !cmdOK(a.binPath, "version") {
 			a.verifySingboxBin()
-			a.errf("无法生成 Reality 密钥：sing-box 二进制跑不起来。先重跑 install 修复二进制，再重跑 generate-config")
+			a.errf("无法生成 Reality 密钥：sing-box 二进制跑不起来")
+			a.fixf("重跑 install 修复 sing-box 二进制，再重跑 generate-config；agent 本身可 sb update-agent 更新")
 			os.Exit(1)
 		}
 		raw := make([]byte, 32)
@@ -71,6 +72,7 @@ func (a *app) prepareClientTemplate() bool {
 			data = a.httpDownloadRetry(a.clientTemplate)
 			if data == nil {
 				a.errf("自定义客户端模板拉取失败：%s", a.clientTemplate)
+				a.fixf("检查网络与模板 URL，或 sb -d 第 9 项恢复默认模板")
 				return false
 			}
 		} else {
@@ -78,6 +80,7 @@ func (a *app) prepareClientTemplate() bool {
 			data, err = os.ReadFile(a.clientTemplate)
 			if err != nil {
 				a.errf("自定义客户端模板文件不存在：%s", a.clientTemplate)
+				a.fixf("确认模板文件路径，或 sb -d 第 9 项恢复默认模板")
 				return false
 			}
 		}
@@ -167,7 +170,8 @@ func (a *app) checkConfig(file string) ([]byte, bool) {
 func (a *app) validateServerConfig() {
 	if !cmdOK(a.binPath, "version") {
 		a.verifySingboxBin()
-		a.errf("新配置无法验证：sing-box 二进制跑不起来，与配置内容无关。修好二进制后重跑 generate-config 即可（凭证沿用）")
+		a.errf("新配置无法验证：sing-box 二进制跑不起来，与配置内容无关")
+		a.fixf("重跑 install 修复二进制后重跑 generate-config（凭证沿用）；或 sb -v 更新 sing-box")
 		a.rollbackServerConfig()
 		os.RemoveAll(a.genTmp)
 		os.Exit(1)
@@ -181,6 +185,7 @@ func (a *app) validateServerConfig() {
 				f.Close()
 			}
 		}
+		a.fixf("按上面 sing-box check 输出改参数（sb -d 对应项，如端口第 1 项/SNI 第 2 项），或恢复默认后重跑 generate-config；已自动回滚旧配置，服务未中断")
 		a.rollbackServerConfig()
 		os.RemoveAll(a.genTmp)
 		os.Exit(1)
@@ -304,7 +309,8 @@ func (a *app) generateConfig() {
 			out := cmdOut("ss", "-tlnp")
 			for _, line := range strings.Split(out, "\n") {
 				if strings.Contains(line, fmt.Sprintf("127.0.0.1:%d ", statsPort)) && !strings.Contains(line, "sing-box") {
-					a.warnf("流量统计端口 127.0.0.1:%d 已被其他进程占用，clash_api 可能启动失败；释放该端口后重跑 generate-config，或 --stats false 关闭统计", statsPort)
+					a.warnf("流量统计端口 127.0.0.1:%d 已被其他进程占用，clash_api 可能启动失败", statsPort)
+					a.fixf("释放该端口后重跑 generate-config，或 sb -d 第 11 项关闭流量统计")
 				}
 			}
 		}
@@ -352,7 +358,8 @@ func (a *app) generateConfig() {
 	a.wsEnabled = a.argoEnabled
 	if a.protosInclude("vless-ws-tls") && !a.wsEnabled {
 		if len(a.protosArr) == 1 {
-			a.errf("只选了 vless-ws-tls 但没开 Argo：ws 只走 Argo 隧道，请开 --argo，或改选 xtls-reality/anytls-reality")
+			a.errf("只选了 vless-ws-tls 但没开 Argo：ws 只走 Argo 隧道")
+			a.fixf("sb -d 第 5 项开启 Argo，或 sb -r 改选 xtls-reality/anytls-reality")
 			os.Exit(1)
 		}
 		a.warnf("vless-ws-tls 未开 Argo，已跳过（ws 只走 Argo 隧道；直连请用 xtls-reality/anytls-reality）")
@@ -419,6 +426,7 @@ func (a *app) generateConfig() {
 	genErr := generate(p, a.genTmp)
 	if genErr != nil {
 		a.errf("配置生成失败：%v", genErr)
+		a.fixf("检查参数后重跑 generate-config；agent 过旧可 sb update-agent 更新")
 		os.RemoveAll(a.genTmp)
 		os.Exit(1)
 	}
