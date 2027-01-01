@@ -254,7 +254,7 @@ func (a *app) generateConfig() {
 		a.argo = "true"
 	}
 	protocolsStr := strOr(a.protocols, defaultProtocols())
-	a.genSNI = strOr(a.sni, "www.microsoft.com")
+	a.genSNI = strOr(a.sni, "gateway.icloud.com")
 	a.sni = a.genSNI
 	a.parseCDN()
 	a.genServerIP = a.serverIPOver
