@@ -5,6 +5,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 func (a *app) printUsage() {
@@ -41,6 +43,86 @@ Hy2 Realm 打洞默认关（无公网入口/NAT 机器用，--hy2-realm true 开
 }
 
 func (a *app) setArgoTemp() { a.argo, a.argoDomain, a.argoAuth = "true", "", "" }
+
+// trimTokenFields token 尾随换行一致性：守护 readStateFile 是 TrimSpace 后
+// 比对，CLI 从文件反推时若带上尾随换行，sb -n 拼出的订阅链接会带换行、
+// 写回文件也越滚越长。凡 CLI 读过 token/secret 后统一 trim。
+func (a *app) trimTokenFields() {
+	a.subscribeToken = strings.TrimSpace(a.subscribeToken)
+	a.statsSecret = strings.TrimSpace(a.statsSecret)
+}
+
+// clearStaleArgoFiles 切 Argo 模式时清旧模式残留文件（interact 侧，
+// 在重新生成/安装真正落地前调用；向导中途取消不误删）：
+//   - 关 Argo：.argo-domain、tunnel.json、tunnel.yml 全清
+//   - Json 固定：.argo-domain 是旧临时域名，清（tunnel.json 由
+//     system 侧 detectArgoType 重写）
+//   - Token 固定 / 临时：tunnel.json、tunnel.yml 是旧 Json 凭据，清；
+//     .argo-domain 临时模式下由 watcher 刷新替换旧域名，保留作替换源，
+//     Token 模式 ws 临时域名同理保留。
+//
+// a.argo 未表态（""）时不动文件。
+func (a *app) clearStaleArgoFiles() {
+	remove := func(names ...string) {
+		for _, name := range names {
+			os.Remove(filepath.Join(a.configDir, name))
+		}
+	}
+	switch {
+	case a.argo == "":
+		// 未表态：不猜模式，不删
+	case a.argo != "true":
+		remove(".argo-domain", "tunnel.json", "tunnel.yml")
+	case strings.Contains(a.argoAuth, "TunnelSecret"):
+		remove(".argo-domain")
+	default: // Token 固定或临时隧道
+		remove("tunnel.json", "tunnel.yml")
+	}
+}
+
+// resetAppAfterUninstall 菜单内卸载后重置内存状态（B2）：旧协议/token/
+// Argo 字段不带进下一次安装，菜单保留。路径与 IO 句柄保留
+// （含带缓冲的 stdin reader，换掉会丢已缓冲输入）。
+func (a *app) resetAppAfterUninstall() {
+	fresh := newApp()
+	fresh.configDir, fresh.sysctlConf, fresh.binPath = a.configDir, a.sysctlConf, a.binPath
+	fresh.logFile, fresh.sbPath, fresh.systemdDir = a.logFile, a.sbPath, a.systemdDir
+	fresh.initdDir, fresh.runDir, fresh.prog = a.initdDir, a.runDir, a.prog
+	fresh.in, fresh.out, fresh.errOut = a.in, a.out, a.errOut
+	*a = *fresh
+}
+
+// menuRelock 菜单卸载后重新拿到的 CLI 锁（原锁文件随 configDir 被删，
+// runCLI 持有的 fd 已指向无名 inode，不再挡得住别的 sb）。
+var menuRelock *os.File
+
+func (a *app) relockAfterUninstall() {
+	if _, err := os.Stat(a.configDir); err == nil {
+		return // 卸载取消/未删目录：原锁仍有效
+	}
+	unlockFlock(menuRelock)
+	menuRelock = nil
+	if err := os.MkdirAll(a.configDir, 0o755); err != nil {
+		return
+	}
+	lock, err := tryFlockFile(filepath.Join(a.configDir, cliLockName), 0)
+	if err != nil {
+		a.warnf("卸载后重新获取并发锁失败，菜单继续但并发保护失效：%v", err)
+		return
+	}
+	menuRelock = lock
+}
+
+// confirmStatsReset sb -t reset / sb -d 重置统计前的确认（低危）：
+// 历史用量不可恢复，误敲不直接清零。EOF/非 y 一律取消。
+func (a *app) confirmStatsReset() bool {
+	ans, ok := a.readLine("确认重置流量统计？累计与按协议统计清零，历史用量不可恢复 [y/N] ")
+	if !ok || (ans != "y" && ans != "Y") {
+		a.infof("已取消，统计未重置")
+		return false
+	}
+	return true
+}
 func (a *app) setNodeName(v string, manual bool) {
 	a.nodeName, a.nodeManual, a.nodeForceAuto = v, manual, !manual
 }
@@ -79,6 +161,31 @@ func (a *app) askRealmCreds() bool {
 	}
 	a.hy2RealmToken = inputVal
 	return true
+}
+
+// knownFlags 参数解析认得的全部 flag：判断某个 flag 后面是不是缺值时，
+// 紧跟已知 flag 即视为缺值（--uuid --sni x 里的 --sni 不是 uuid 的值）。
+var knownFlags = map[string]bool{
+	"--sni": true, "--hy2-hopping": true, "--port-map": true, "--hy2-obfs": true,
+	"--hy2-up": true, "--hy2-down": true, "--hy2-realm-url": true,
+	"--hy2-realm-token": true, "--hy2-realm-id": true, "--hy2-realm-stun": true,
+	"--cdn": true, "--cdn-port": true, "--argo-domain": true, "--argo-auth": true,
+	"--uuid": true, "--subscribe": true, "--agent-bin": true,
+	"--stats": true, "--subscribe-argo": true, "--dynamic-sub": true,
+	"--auto-update": true, "--ports": true, "--protocol": true, "--protocols": true,
+	"--fresh": true, "--server-ip": true, "--hy2-realm": true, "--cdn-list": true,
+	"--argo": true, "--argo=true": true, "--argo=false": true, "--no-argo": true,
+	"--argo-temp": true, "--agent-url": true, "--client-template": true,
+	"--node-name": true, "--force-config": true, "--full": true,
+	"-h": true, "--help": true,
+}
+
+// flagValue 取 rest[i] 这个 flag 的值；缺值返回 ok=false。
+func flagValue(rest []string, i int) (string, bool) {
+	if i+1 >= len(rest) || knownFlags[rest[i+1]] {
+		return "", false
+	}
+	return rest[i+1], true
 }
 
 // parseArgs 返回 (cmd, statsAction)
@@ -148,11 +255,18 @@ func (a *app) parseArgs(args []string) (string, string) {
 			a.loadLastArgs()
 		}
 	}
-	need := func(i int) string {
-		if i+1 < len(rest) {
-			return rest[i+1]
+	// need 取 flag 的值：缺值（后面没参数、或紧跟另一个已知 flag）直接报错退出，
+	// 不再静默赋空串把已保存的 uuid/SNI/域名等清零。值本身以 - 开头但不是
+	// 已知 flag 时照常接受（如 --node-name -、--client-template -）。
+	// --argo 是唯一可选值 flag（无值=开），不走 need。
+	need := func(arg string, i int) string {
+		v, ok := flagValue(rest, i)
+		if !ok {
+			a.errf("%s 缺少值（后面没有参数或紧跟另一个参数），已中止，未改动任何配置", arg)
+			a.fixf("给 %s 补上值后重跑；sb --help 看用法", arg)
+			os.Exit(1)
 		}
-		return ""
+		return v
 	}
 	// 简单字符串 flag 表（值原样赋值）；bool flag 表（只收 true|false）
 	strFlags := map[string]*string{
@@ -170,12 +284,12 @@ func (a *app) parseArgs(args []string) (string, string) {
 	for i := 0; i < len(rest); i++ {
 		arg := rest[i]
 		if p, ok := strFlags[arg]; ok {
-			*p = need(i)
+			*p = need(arg, i)
 			i++
 			continue
 		}
 		if p, ok := boolFlags[arg]; ok {
-			v := need(i)
+			v := need(arg, i)
 			if v != "true" && v != "false" {
 				a.errf("%s 只支持 true|false，当前：%s", arg, v)
 				os.Exit(1)
@@ -186,10 +300,10 @@ func (a *app) parseArgs(args []string) (string, string) {
 		}
 		switch {
 		case arg == "--ports":
-			a.ports, a.cliPortsSet = need(i), true
+			a.ports, a.cliPortsSet = need(arg, i), true
 			i++
 		case arg == "--protocol" || arg == "--protocols":
-			raw := need(i)
+			raw := need(arg, i)
 			protos, ok := lettersToProtocols(raw)
 			if !ok {
 				a.errf("--protocols 只接受字母（a=全选，b-h 组合如 bcdf），当前：%s", raw)
@@ -201,10 +315,10 @@ func (a *app) parseArgs(args []string) (string, string) {
 		case arg == "--fresh":
 			// 已在上方处理
 		case arg == "--server-ip":
-			a.serverIPOver, a.serverIP = need(i), need(i)
+			a.serverIPOver, a.serverIP = need(arg, i), need(arg, i)
 			i++
 		case arg == "--hy2-realm":
-			v := need(i)
+			v := need(arg, i)
 			switch {
 			case v == "true" || v == "false":
 				a.hy2Realm = v
@@ -219,8 +333,9 @@ func (a *app) parseArgs(args []string) (string, string) {
 			a.listCDN()
 			os.Exit(0)
 		case arg == "--argo":
-			if v := need(i); v == "true" || v == "false" {
-				a.argo = v
+			// 可选值：紧跟 true|false 才消费，否则无值=开（不报错）
+			if i+1 < len(rest) && (rest[i+1] == "true" || rest[i+1] == "false") {
+				a.argo = rest[i+1]
 				i++
 			} else {
 				a.argo = "true"
@@ -232,21 +347,21 @@ func (a *app) parseArgs(args []string) (string, string) {
 		case arg == "--argo-temp":
 			a.setArgoTemp()
 		case arg == "--agent-url":
-			if v := need(i); v == "-" {
+			if v := need(arg, i); v == "-" {
 				a.agentURL = ""
 			} else {
 				a.agentURL = v
 			}
 			i++
 		case arg == "--client-template":
-			if v := need(i); v == "-" || v == "default" {
+			if v := need(arg, i); v == "-" || v == "default" {
 				a.clientTemplate = ""
 			} else {
 				a.clientTemplate = v
 			}
 			i++
 		case arg == "--node-name":
-			if v := need(i); v == "-" || v == "auto" {
+			if v := need(arg, i); v == "-" || v == "auto" {
 				a.setNodeName("", false)
 			} else {
 				a.setNodeName(v, true)
@@ -324,6 +439,7 @@ func (a *app) showNodes() int {
 	// 订阅链接置顶：最常用，先于协议链接显示
 	if a.loadLastArgsIfExists() {
 		a.deriveStateFromConfig()
+		a.trimTokenFields()
 		if a.argo == "true" && a.subscribeArgo == "true" && a.subscribeToken != "" {
 			subDomain := ""
 			if a.argoAuth != "" {
@@ -405,6 +521,8 @@ func (a *app) regenerateAndRestart() {
 	a.checkRoot()
 	a.detectOS()
 	a.detectArch()
+	a.trimTokenFields()
+	a.clearStaleArgoFiles()
 	a.generateConfig()
 	a.startService()
 	a.setupArgo()
@@ -675,6 +793,9 @@ func (a *app) changeParams() int {
 		case "2":
 			a.stats = "false"
 		case "3":
+			if !a.confirmStatsReset() {
+				return 0
+			}
 			return a.showStats("reset")
 		}
 	case "13":
@@ -755,10 +876,7 @@ func (a *app) changeProtocols() int {
 		}
 	}
 	a.protocols = newProtos
-	if a.portMap != "" {
-		a.warnf("协议子集变了，原 --port-map 对齐失效，已清除（NAT 映射请重跑 port-map 工具）")
-		a.portMap = ""
-	}
+	// portMap 保留：generate 按协议名 remap 到新子集（portMapAligned 记录旧对齐）
 	a.regenerateAndRestart()
 	return 0
 }
@@ -1369,6 +1487,7 @@ func (a *app) mainMenu() {
 			a.showStats("")
 		case "10":
 			a.doUninstall()
+			a.relockAfterUninstall()
 		case "0":
 			return
 		}
@@ -1387,6 +1506,7 @@ func (a *app) doInstall() {
 	if a.argo == "" {
 		a.argo = "true"
 	}
+	a.trimTokenFields()
 	a.detectOS()
 	a.detectArch()
 	a.installDeps()
@@ -1411,6 +1531,9 @@ func (a *app) doInstall() {
 			needGen = true
 		}
 	}
+	// 下载/安装都成功、马上要生成或沿用配置时才清旧 Argo 残留，
+	// 中途失败不误删正在跑的固定隧道凭据文件
+	a.clearStaleArgoFiles()
 	if needGen {
 		a.generateConfig()
 	} else {
@@ -1448,6 +1571,7 @@ func (a *app) doUpdate() int {
 		latest = stable
 	}
 	installed := a.installedVersion()
+	updated := false
 	if installed != "" && installed == latest {
 		a.logf("sing-box 已是最新版 v%s，无需更新", installed)
 	} else if installed != "" && versionCompare(installed, latest) >= 0 {
@@ -1464,7 +1588,7 @@ func (a *app) doUpdate() int {
 		restoreBak := func(msg string) {
 			if bak != "" {
 				if data, err := os.ReadFile(bak); err == nil && len(data) > 0 {
-					os.WriteFile(a.binPath, data, 0o755)
+					writeFileAtomicSys(a.binPath, data, 0o755)
 					a.warnf(msg, strOr(installed, "未知"))
 				}
 				os.Remove(bak)
@@ -1476,10 +1600,12 @@ func (a *app) doUpdate() int {
 		}
 		a.infof("尝试更新 sing-box 到最新%s v%s（当前 %s，最新稳定版 v%s）", kind, latest, strOr(installed, "未安装"), stable)
 		if a.installSingbox(latest) {
+			updated = true
 			a.logf("sing-box 已更新到 v%s", a.installedVersion())
 		} else if latest != stable {
 			a.warnf("更新到 v%s 失败（下载/安装/验证任一步），自动回退最新稳定版 v%s", latest, stable)
 			if a.installSingbox(stable) {
+				updated = true
 				a.logf("已回退到 sing-box 稳定版 v%s", a.installedVersion())
 			} else {
 				restoreBak("回退稳定版也失败，已恢复更新前的二进制 v%s")
@@ -1496,6 +1622,10 @@ func (a *app) doUpdate() int {
 		if bak != "" {
 			os.Remove(bak)
 		}
+	}
+	if !updated {
+		a.installSbShortcut()
+		return 0 // 无新版不重启服务，临时隧道域名不白变
 	}
 	cmdOK("systemctl", "daemon-reload")
 	a.startService()
@@ -1523,7 +1653,7 @@ func (a *app) doUninstall() {
 	ans, _ := a.readLine("确认卸载 sing-box？[y/N] ")
 	if ans != "y" && ans != "Y" {
 		a.infof("已取消")
-		os.Exit(0)
+		return // 菜单里取消回菜单，不整进程退出；CLI sb -u 取消同样返回 0
 	}
 	a.clearHoppingRedirect()
 	if a.isAlpine() {
@@ -1616,6 +1746,8 @@ func (a *app) doUninstall() {
 	}
 	os.RemoveAll(a.configDir)
 	a.logf("已卸载并完全清除 %s，sysctl 与防火墙放行已恢复（重装为全新凭证和参数）", a.configDir)
+	// B2：菜单保留但内存状态重置，旧 token/协议/Argo 不带进下一次安装
+	a.resetAppAfterUninstall()
 }
 
 func (a *app) doStatus() {
@@ -1650,10 +1782,66 @@ func (a *app) doStatus() {
 	}
 }
 
+// cliMutatingCmd 该命令是否会改配置/服务（需要 CLI 独占锁）。
+// 只读命令（nodes/status/port-map/stats 查看）不锁，可与菜单并行看。
+func cliMutatingCmd(cmd, statsAction string) bool {
+	switch cmd {
+	case "menu", "fast", "change", "protocols", "toggle-singbox", "toggle-argo",
+		"install", "update", "update-agent", "uninstall", "setup", "generate-config":
+		return true
+	case "stats":
+		return statsAction == "reset"
+	}
+	return false
+}
+
+// acquireCLILock CLI 入口锁文件尝试：变更类命令全程独占
+// configDir/.sb-cli.lock，防两个 sb 同时安装/改参/卸载互相踩。
+// 返回 (锁文件, 是否可继续)；已被占用时报错并返回 false。
+// 锁文件本身打不开（权限等）只警告放行，后续 checkRoot 等会给出
+// 真正的失败原因。守护的 .sb-agent.lock 是另一把短锁，互不阻塞。
+func (a *app) acquireCLILock(cmd, statsAction string) (*os.File, bool) {
+	if !cliMutatingCmd(cmd, statsAction) {
+		return nil, true
+	}
+	if _, err := os.Stat(a.configDir); err != nil {
+		switch cmd {
+		case "menu", "fast", "install", "setup", "generate-config":
+			// 这些路径本来就会建配置目录，提前建好放锁文件
+			if err := os.MkdirAll(a.configDir, 0o755); err != nil {
+				a.warnf("创建 %s 失败，跳过并发锁：%v", a.configDir, err)
+				return nil, true
+			}
+		default:
+			return nil, true // 未安装：交给 requireInstalled 等原有提示
+		}
+	}
+	lock, err := tryFlockFile(filepath.Join(a.configDir, cliLockName), 0)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return nil, true // 非 root 看菜单等：静默放行，变更操作自有 checkRoot
+		}
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			a.errf("另一个 sb 正在运行（菜单/安装/改参数），为防并发改坏配置已中止")
+			a.fixf("等它结束或退出那个菜单后重跑")
+			return nil, false
+		}
+		a.warnf("并发锁获取失败，继续执行：%v", err)
+		return nil, true
+	}
+	return lock, true
+}
+
 // runCLI 入口分发，返回退出码
 func runCLI(args []string) int {
 	a := newApp()
 	cmd, statsAction := a.parseArgs(args)
+	a.trimTokenFields()
+	lock, ok := a.acquireCLILock(cmd, statsAction)
+	if !ok {
+		return 1
+	}
+	defer unlockFlock(lock)
 	switch cmd {
 	case "menu":
 		a.mainMenu()
@@ -1662,6 +1850,9 @@ func runCLI(args []string) int {
 	case "nodes":
 		return a.showNodes()
 	case "stats":
+		if statsAction == "reset" && !a.confirmStatsReset() {
+			return 0
+		}
 		return a.showStats(statsAction)
 	case "change":
 		return a.changeParams()
@@ -1692,6 +1883,7 @@ func runCLI(args []string) int {
 		a.checkRoot()
 		a.detectOS()
 		a.detectArch()
+		a.clearStaleArgoFiles()
 		a.generateConfig()
 		a.startService()
 		a.setupArgo()
