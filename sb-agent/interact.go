@@ -20,7 +20,7 @@ func (a *app) printUsage() {
   bash %s                 主菜单
   bash %s -l              极速安装（全选 + CF443系端口 + Argo 默认临时隧道）
   bash %s setup           自定义安装（分步向导）
-  bash %s install [参数]  非交互安装，如 --protocols b,c,d --ports 443,443,8443（空位=默认 CF 端口）
+  bash %s install [参数]  非交互安装，如 --protocols bcd --ports 443,443,8443（协议只接受字母，空位=默认 CF 端口）
   sb                      主菜单（安装后可用）
   sb -d 改参数  sb -r 增删协议  sb -s 启停 sing-box
   sb -n 节点（--full 明细）  sb -a 启停 Argo  sb -t 流量统计（sb -t reset 重置）  sb -v 更新 sing-box  sb update-agent 更新 agent  sb -u 卸载  sb -l 极速安装
@@ -189,10 +189,14 @@ func (a *app) parseArgs(args []string) (string, string) {
 			a.ports, a.cliPortsSet = need(i), true
 			i++
 		case arg == "--protocol" || arg == "--protocols":
-			a.protocols = need(i)
-			if a.protocols == "a" {
-				a.protocols = defaultProtocols()
+			raw := need(i)
+			protos, ok := lettersToProtocols(raw)
+			if !ok {
+				a.errf("--protocols 只接受字母（a=全选，b-h 组合如 bcdf），当前：%s", raw)
+				a.fixf("字母对照：%s", protoLetterHint)
+				os.Exit(1)
 			}
+			a.protocols = protos
 			i++
 		case arg == "--fresh":
 			// 已在上方处理
@@ -1126,30 +1130,22 @@ func (a *app) customInstall() {
 
 func (a *app) portMapWizard() int {
 	a.println("=== 端口映射设置（NAT/LXC 主机用）===")
-	a.printf("可选协议：%s\n", strings.Join(protoNames, ", "))
+	a.printf("可选协议（字母对照）：%s\n", protoLetterHint)
 	var protos []string
-	if !a.askInput("要装哪些协议（逗号分隔，回车=全选 7 个）: ", "", func(s string) bool {
+	if !a.askInput("要装哪些协议（字母组合如 bcd，a=全选，回车=全选 7 个）: ", "", func(s string) bool {
 		if s == "" {
 			return true
 		}
-		seen := map[string]bool{}
-		for _, raw := range strings.Split(s, ",") {
-			norm := normalizeProtocol(strings.ReplaceAll(raw, " ", ""))
-			if !isSupported(norm) || seen[norm] {
-				return false
-			}
-			seen[norm] = true
-		}
-		return true
+		_, ok := lettersToProtocols(s)
+		return ok
 	}) {
 		return 1
 	}
 	if inputVal == "" {
 		protos = append(protos, protoNames...)
 	} else {
-		for _, raw := range strings.Split(inputVal, ",") {
-			protos = append(protos, normalizeProtocol(strings.ReplaceAll(raw, " ", "")))
-		}
+		joined, _ := lettersToProtocols(inputVal)
+		protos = strings.Split(joined, ",")
 	}
 	a.println("内网监听端口：1. " + cf443Label + "")
 	a.println("              2. 手动指定（逗号分隔，与协议顺序对齐，空位=默认）")
@@ -1227,7 +1223,7 @@ func (a *app) portMapWizard() int {
 		}
 	}
 	mapStr := strings.Join(maps, ",")
-	protoStr := strings.Join(protos, ",")
+	protoStr := protocolsToLetters(strings.Join(protos, ","))
 	layoutFlag := ""
 	if manualPorts != "" {
 		layoutFlag = " --ports " + manualPorts
