@@ -23,6 +23,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -58,7 +59,7 @@ import (
 //     计数清零。固定隧道（域名非 trycloudflare.com）不自愈；cloudflared
 //     metrics 无响应（隧道被手动停/进程不在）时不自愈，避免违背 sb -a。
 
-const version = "sb-agent v2.0.25"
+const agentVersion = "sb-agent v2.0.26"
 
 // daemon 守护进程全部状态：flag 参数（paths 内嵌 configDir 与
 // 全部固定路径）+ 运行时缓存/限流/待办。单进程单实例，main 构造
@@ -201,7 +202,7 @@ daemon:
 	flag.Parse()
 
 	if showVersion {
-		fmt.Println(version)
+		fmt.Println(agentVersion)
 		return
 	}
 	if !configDirSafe(d.configDir) {
@@ -235,7 +236,7 @@ daemon:
 	}
 
 	log.Printf("%s starting: config-dir=%s dispatch=127.0.0.1:%d subscribe=%v ws-proxy=%v watch=%v stats=%v tunnel-heal=%v",
-		version, d.configDir, d.dispatchPort, d.subscribe, d.wsProxy, d.watch, d.stats,
+		agentVersion, d.configDir, d.dispatchPort, d.subscribe, d.wsProxy, d.watch, d.stats,
 		d.argoRestartCmd != "")
 
 	// SIGTERM/SIGINT 优雅退出：停调度器、关监听并等在途订阅请求收尾
@@ -243,7 +244,11 @@ daemon:
 	// 客户端靠隧道重连；服务管理器 stop 本来就会断 ws）。
 	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stopSignals()
-	go d.scheduler(ctx)
+	schedulerDone := make(chan struct{})
+	go func() {
+		defer close(schedulerDone)
+		d.scheduler(ctx)
+	}()
 
 	srv := &http.Server{
 		Addr:              fmt.Sprintf("127.0.0.1:%d", d.dispatchPort),
@@ -261,7 +266,7 @@ daemon:
 			log.Fatal(err)
 		}
 	case <-ctx.Done():
-		log.Printf("%s 收到退出信号，优雅关闭中", version)
+		log.Printf("%s 收到退出信号，优雅关闭中", agentVersion)
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			log.Printf("HTTP 关闭超时，强制关闭：%v", err)
@@ -269,7 +274,15 @@ daemon:
 		}
 		cancel()
 		<-serveErr
-		log.Printf("%s 已退出", version)
+		// 等调度器收尾（在途域名刷新/cert 同步不被截断），
+		// 上限 5 秒：长任务（自动更新 goroutine）不阻塞退出，
+		// 服务管理器 stop 的宽限期也不能无限拖。
+		select {
+		case <-schedulerDone:
+		case <-time.After(5 * time.Second):
+			log.Printf("调度器收尾超时，直接退出")
+		}
+		log.Printf("%s 已退出", agentVersion)
 	}
 }
 
@@ -289,6 +302,24 @@ type daemonTask struct {
 	enabled bool
 	next    time.Time
 	run     func(now time.Time) time.Time // 返回下次到期时刻
+}
+
+// runDaemonTask 执行单个调度任务。cert 重签链复用 CLI 的
+// ensureCert200，其 certFatal 现以 exitError 冒泡（v7.30）；
+// 守护侧语义不变——文案已打印、进程以该码退出、服务管理器
+// respawn 后下周期再查（state 锁靠进程死亡释放，故 recover
+// 必须在 renewCert200Checked 手工解锁之外，即此处）。
+// 非 exitError 的 panic 原样崩溃，不吞真 bug。
+func runDaemonTask(run func(time.Time) time.Time, now time.Time) (next time.Time) {
+	defer func() {
+		if r := recover(); r != nil {
+			if e, ok := r.(exitError); ok {
+				os.Exit(e.code)
+			}
+			panic(r)
+		}
+	}()
+	return run(now)
 }
 
 func (d *daemon) scheduler(ctx context.Context) {
@@ -314,6 +345,7 @@ func (d *daemon) scheduler(ctx context.Context) {
 			healthInterval, tunnelHealFailThreshold, cooldown, tunnelHealMaxAttempts)
 	}
 	lastStatsErr := ""
+	var autoUpdateRunning atomic.Bool
 	tasks := []daemonTask{
 		{true, now, func(now time.Time) time.Time { // 日志轮转
 			for _, logFile := range logRotateFiles {
@@ -366,9 +398,17 @@ func (d *daemon) scheduler(ctx context.Context) {
 			return now.Add(24 * time.Hour)
 		}},
 		{d.autoUpdate, now.Add(time.Hour), func(now time.Time) time.Time { // agent 自动更新，首查延迟 1h 后每 24h
-			next := now.Add(24 * time.Hour)
-			d.daemonAutoUpdate() // 有新版时替换二进制并重启本进程，不返回
-			return next
+			// 独立 goroutine + single-flight：查版/下载最坏数十
+			// 分钟，不能串行堵住统计采样/watcher/自愈（它只碰
+			// 二进制与更新锁，与其余任务无共享状态）。有新版时
+			// 替换二进制并重启本进程，不返回。
+			if autoUpdateRunning.CompareAndSwap(false, true) {
+				go func() {
+					defer autoUpdateRunning.Store(false)
+					d.daemonAutoUpdate()
+				}()
+			}
+			return now.Add(24 * time.Hour)
 		}},
 	}
 	ticker := time.NewTicker(time.Second)
@@ -382,7 +422,7 @@ func (d *daemon) scheduler(ctx context.Context) {
 		now = time.Now()
 		for i := range tasks {
 			if tasks[i].enabled && !now.Before(tasks[i].next) {
-				tasks[i].next = tasks[i].run(now)
+				tasks[i].next = runDaemonTask(tasks[i].run, now)
 			}
 		}
 		select {
@@ -733,7 +773,8 @@ func (d *daemon) renewCert200Locked(certPath string) (bool, string, error) {
 	}
 	// 复用 ensureCert200：以旧 SAN 为 SNI，它负责随机 tmp 生成、
 	// 验新证（配对/SAN/有效期）后 rename 替换。失败时它走
-	// certFatal 退出进程，服务管理器 respawn 后下周期再查；
+	// certFatal 以 exitError 冒泡经 runDaemonTask 守卫退出进程，
+	// 服务管理器 respawn 后下周期再查；
 	// 上面已预检 SNI/私钥存在，正常路径不会触发。
 	a := &app{
 		paths:        d.paths,
