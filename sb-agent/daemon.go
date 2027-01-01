@@ -56,7 +56,7 @@ import (
 //     计数清零。固定隧道（域名非 trycloudflare.com）不自愈；cloudflared
 //     metrics 无响应（隧道被手动停/进程不在）时不自愈，避免违背 sb -a。
 
-const agentVersion = "sb-agent v2.0.35"
+const agentVersion = "sb-agent v2.0.36"
 
 // daemon 守护进程全部状态：flag 参数（paths 内嵌 configDir 与
 // 全部固定路径）+ 运行时缓存/限流/待办。单进程单实例，main 构造
@@ -758,9 +758,13 @@ func (d *daemon) renewCert200Checked() (renewed bool, err error) {
 		return false, err
 	}
 	// cert 失败不杀守护：ensureCert200 的 exitError 转 error，
-	// 调度器 10 分钟重试，订阅/ws/watcher 不陪葬。
+	// 调度器 10 分钟重试，订阅/ws/watcher 不陪葬。locked 标记
+	// 保证 panic 路径也解锁、正常路径只解一次。
+	locked := true
 	defer func() {
-		unlockFlock(lock)
+		if locked {
+			unlockFlock(lock)
+		}
 		if r := recover(); r != nil {
 			if e, ok := r.(exitError); ok {
 				renewed, err = false, fmt.Errorf("cert 重签失败 %d，重试", e.code)
@@ -771,6 +775,12 @@ func (d *daemon) renewCert200Checked() (renewed bool, err error) {
 	}()
 	var sni string
 	renewed, sni, err = d.renewCert200Locked(certPath)
+	// 同步完成即解锁：sing-box 重启最坏 60 秒（runRestartCmd
+	// 超时），持 state 锁等重启曾把 generate 落盘段堵满锁等待
+	// 上限。重启在锁外做，pending 保留到重启成功才清（失败
+	// 下周期只重试重启，synced 进度不丢）。
+	unlockFlock(lock)
+	locked = false
 	if err != nil {
 		return renewed, err
 	}
@@ -1097,7 +1107,7 @@ func fetchTempDomainFrom(port int) string {
 	// 链接指向自己控制的临时域名）。无监听同样返回空，watcher
 	// 下周期重试。
 	if err := verifyMetricsPortOwner(port); err != nil {
-		logPortOwnerReject(port, err)
+		logPortOwnerReject(err)
 		return ""
 	}
 	resp, err := localHTTPClient.Get(fmt.Sprintf("http://127.0.0.1:%d/quicktunnel", port))
