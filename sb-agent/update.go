@@ -141,6 +141,7 @@ func (a *app) doUpdateAgent() int {
 	a.loadLastArgs()
 	if a.agentURL == "" {
 		a.errf("agent 下载 URL 已禁用（--agent-url -），无法自动更新")
+		a.fixf("去掉 --agent-url - 恢复默认仓库地址，或手动下载新版二进制覆盖 %s/sb-agent", a.configDir)
 		return 1
 	}
 	a.infof("当前 %s（%s），检查仓库最新版...", scriptVersion, version)
@@ -151,6 +152,7 @@ func (a *app) doUpdateAgent() int {
 			return 0
 		}
 		a.errf("%s", msg)
+		a.fixf("检查网络/GitHub 可达性后重跑 sb update-agent（直连失败会自动试镜像）")
 		return 1
 	}
 	a.logf("sb-agent %s", msg)
