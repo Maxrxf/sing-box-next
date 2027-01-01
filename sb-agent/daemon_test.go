@@ -530,7 +530,8 @@ func TestDynamicHostExcludesFixedDomain(t *testing.T) {
 
 func TestDispatchRateLimit(t *testing.T) {
 	lim := newRateLimiter(2, 0)
-	if !lim.allow() || !lim.allow() || lim.allow() {
+	first, second, third := lim.allow(), lim.allow(), lim.allow()
+	if !first || !second || third {
 		t.Error("token bucket burst=2 should allow exactly 2")
 	}
 	d := newDaemon()
