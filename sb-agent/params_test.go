@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/rsa"
@@ -365,7 +364,7 @@ func TestResetAppAfterUninstall(t *testing.T) {
 func TestConfirmStatsReset(t *testing.T) {
 	for input, want := range map[string]bool{"y\n": true, "Y\n": true, "n\n": false, "\n": false, "": false} {
 		a := testApp(t)
-		a.in = bufio.NewReader(strings.NewReader(input))
+		a.in = newLineReader(strings.NewReader(input))
 		if got := a.confirmStatsReset(); got != want {
 			t.Errorf("confirmStatsReset(%q) = %v, want %v", input, got, want)
 		}
@@ -949,4 +948,73 @@ func TestPortsRemapAndPortMapCanon(t *testing.T) {
 	}()
 	a.normalizePortMap()
 	t.Error("非法 port-map 未致命退出")
+}
+
+// parseIP（netip）与旧 net.ParseIP 等价面：zone 拒、4in6 接受
+// 且 Unmap 归一回 IPv4、前导零拒；linkHost/splitNonEmpty 形态不变。
+func TestParseIPNetipEquivalence(t *testing.T) {
+	for _, bad := range []string{"", "fe80::1%eth0", "010.0.0.1", "1.2.3", "example.com"} {
+		if _, ok := parseIP(bad); ok {
+			t.Errorf("parseIP accepted %q", bad)
+		}
+	}
+	ip, ok := parseIP("::ffff:1.2.3.4")
+	if !ok || ip.Unmap().String() != "1.2.3.4" {
+		t.Errorf("4in6 = %v %v", ip, ok)
+	}
+	if linkHost("::ffff:1.2.3.4") != "[1.2.3.4]" || linkHost("fe80::1%eth0") != "fe80::1%eth0" {
+		t.Error("linkHost 4in6/zone wrong")
+	}
+	if got := splitNonEmpty(""); got == nil || len(got) != 0 {
+		t.Errorf("splitNonEmpty empty = %v (须非 nil 空切片，JSON [] 非 null)", got)
+	}
+	if !isLoopbackHost("::ffff:127.0.0.1") || !isLoopbackHost("::ffff:0.0.0.0") || isLoopbackHost("fe80::1%lo") {
+		t.Error("isLoopbackHost 4in6/zone wrong")
+	}
+}
+
+// 标准包收敛手工等价物：urlPathBase/siblingURL（原 path）、
+// isSpaceRune/hasControl（原 unicode）、lineReader（原 bufio）。
+func TestStdlibConvergenceEquivalence(t *testing.T) {
+	for in, want := range map[string]string{
+		"": ".", "/": ".", "/a/b/c": "c", "/a/b/": "b", "file": "file", "/file": "file",
+	} {
+		if got := urlPathBase(in); got != want {
+			t.Errorf("urlPathBase(%q)=%q want %q", in, got, want)
+		}
+	}
+	for in, want := range map[string]string{
+		"https://h/a/b/agent-{arch}": "https://h/a/b/VERSION",
+		"https://h/agent":            "https://h/VERSION",
+		"https://h/a/b/":             "https://h/a/VERSION",
+		"https://h/":                 "",
+		"https://h":                  "",
+	} {
+		if got := siblingURL(in, "VERSION"); got != want {
+			t.Errorf("siblingURL(%q)=%q want %q", in, got, want)
+		}
+	}
+	for _, r := range []rune{'\t', '\n', '\v', '\f', '\r', ' ', 0x85, 0xa0, 0x1680, 0x2000, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000} {
+		if !isSpaceRune(r) {
+			t.Errorf("isSpaceRune(%U)=false", r)
+		}
+	}
+	for _, r := range []rune{'a', 0x200b, 0xfeff, 0x00ad} {
+		if isSpaceRune(r) {
+			t.Errorf("isSpaceRune(%U)=true", r)
+		}
+	}
+	if !hasControl("a\x00b") || !hasControl("a\x7fb") || !hasControl("a\u009fb") || hasControl("abc") {
+		t.Error("hasControl wrong")
+	}
+	lr := newLineReader(strings.NewReader("one\ntwo\npartial"))
+	for _, want := range []string{"one\n", "two\n", "partial"} {
+		chunk, err := lr.ReadSlice('\n')
+		if string(chunk) != want {
+			t.Errorf("lineReader chunk=%q want %q err=%v", chunk, want, err)
+		}
+	}
+	if chunk, err := lr.ReadSlice('\n'); len(chunk) != 0 || err == nil {
+		t.Errorf("lineReader EOF chunk=%q err=%v", chunk, err)
+	}
 }
