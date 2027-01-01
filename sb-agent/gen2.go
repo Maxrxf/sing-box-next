@@ -248,13 +248,30 @@ func (g *genOut) assembleServerConfig() error {
 	if g.p.Warp != nil {
 		root = append(root, jPair{"route", warpRouteObj()})
 	}
-	if g.p.StatsEnabled {
-		root = append(root, jPair{"experimental", jObj{
-			{"clash_api", jObj{
-				{"external_controller", fmt.Sprintf("127.0.0.1:%d", g.p.StatsPort)},
-				{"secret", g.p.StatsSecret},
-			}},
+	// experimental：clash_api（统计开）与 cache_file（WARP 开，持久化
+	// 远程规则集+ETag，重启不重下、jsdelivr 不通也能起）合并注入，
+	// 两者都关则整段不写。buffer_size 是 sing-box 1.15 字段，服务端
+	// 稳定版 1.14 写了会 check 失败；默认 1MB 写缓冲对 256MB 机器
+	// 无压力，不写。
+	var exp jObj
+	if g.p.Warp != nil {
+		cachePath := "conf/cache.db"
+		if g.p.Info != nil && g.p.Info.ConfigDir != "" {
+			cachePath = filepath.Join(g.p.Info.ConfigDir, "conf/cache.db")
+		}
+		exp = append(exp, jPair{"cache_file", jObj{
+			{"enabled", true},
+			{"path", cachePath},
 		}})
+	}
+	if g.p.StatsEnabled {
+		exp = append(exp, jPair{"clash_api", jObj{
+			{"external_controller", fmt.Sprintf("127.0.0.1:%d", g.p.StatsPort)},
+			{"secret", g.p.StatsSecret},
+		}})
+	}
+	if len(exp) > 0 {
+		root = append(root, jPair{"experimental", exp})
 	}
 	return writeFileAtomicSys(filepath.Join(g.dir, "config.json"), marshalOrdered(root), 0o600)
 }
