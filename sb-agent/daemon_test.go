@@ -300,6 +300,87 @@ func TestRenewCert200Checked(t *testing.T) {
 	}
 }
 
+// 守护重启恢复：新证已落盘、同步未完成时进程重启，凭
+// .cert-pending 标记（旧证）恢复同步，不因新证不临期而跳过；
+// 标记与当前证相同（新证未落盘）则清标记、不误重启。
+func TestCertPendingMarkerRecovery(t *testing.T) {
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "cert"), 0o755)
+	os.MkdirAll(filepath.Join(dir, "sub"), 0o755)
+	oldPEM := "-----BEGIN CERTIFICATE-----\nOLDLINE1\nOLDLINE2\n-----END CERTIFICATE-----\n"
+	newPEM := "-----BEGIN CERTIFICATE-----\nNEWLINE1\n-----END CERTIFICATE-----\n"
+	os.WriteFile(filepath.Join(dir, "cert/cert_200.pem"), []byte(newPEM), 0o644)
+	os.WriteFile(filepath.Join(dir, ".cert-pending"), []byte(oldPEM), 0o600)
+	os.WriteFile(filepath.Join(dir, "sub/subscription.txt"),
+		[]byte("naive+https://u:p@1.2.3.4:2083?tls_certificate="+jqURI(oldPEM)+"#n\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, "sub/sing-box.json"), []byte(
+		"{\"certificate\": [\n        \"-----BEGIN CERTIFICATE-----\",\n        \"OLDLINE1\",\n        \"OLDLINE2\",\n        \"-----END CERTIFICATE-----\"\n      ]}\n"), 0o600)
+	d := newDaemon()
+	d.configDir = dir
+	renewed, err := d.renewCert200Checked()
+	if renewed {
+		t.Error("marker recovery should not count as new renewal")
+	}
+	txt, _ := os.ReadFile(filepath.Join(dir, "sub/subscription.txt"))
+	if !strings.Contains(string(txt), jqURI(newPEM)) || strings.Contains(string(txt), "OLDLINE") {
+		t.Errorf("subscription not synced after daemon restart: %s", txt)
+	}
+	client, _ := os.ReadFile(filepath.Join(dir, "sub/sing-box.json"))
+	if !json.Valid(client) || !strings.Contains(string(client), `"NEWLINE1"`) ||
+		strings.Contains(string(client), "OLDLINE") ||
+		strings.Count(string(client), "END CERTIFICATE") != 1 {
+		t.Errorf("client JSON not synced after daemon restart: %s", client)
+	}
+	// 重启 sing-box 在测试环境多半失败：失败须保留标记待重试，
+	// 成功才清标记，两者都不能丢待办。
+	if _, statErr := os.Stat(filepath.Join(dir, ".cert-pending")); (err == nil) != os.IsNotExist(statErr) {
+		t.Errorf("marker state wrong: renew err=%v stat err=%v", err, statErr)
+	}
+	// 过期标记（新证未落盘）：清掉且不报错、不重启
+	os.WriteFile(filepath.Join(dir, ".cert-pending"), []byte(newPEM), 0o600)
+	d2 := newDaemon()
+	d2.configDir = dir
+	if _, err := d2.renewCert200Checked(); err != nil {
+		t.Errorf("stale marker should clear without error: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".cert-pending")); !os.IsNotExist(err) {
+		t.Error("stale marker should be removed")
+	}
+}
+
+// client JSON 逐行数组整段替换：新证行数 ±1 时不残留旧行、
+// 不吞/不重复 END 行，pretty 与 compact 两种间隔都成立。
+func TestCertSyncJSONLinesLineCountChange(t *testing.T) {
+	oldPEM := "-----BEGIN CERTIFICATE-----\nAAA\nBBB\nCCC\n-----END CERTIFICATE-----\n"
+	for _, newPEM := range []string{
+		"-----BEGIN CERTIFICATE-----\nXXX\nYYY\n-----END CERTIFICATE-----\n",
+		"-----BEGIN CERTIFICATE-----\nXXX\nYYY\nZZZ\nWWW\n-----END CERTIFICATE-----\n",
+	} {
+		dir := t.TempDir()
+		os.MkdirAll(filepath.Join(dir, "sub"), 0o755)
+		pretty := "\"-----BEGIN CERTIFICATE-----\",\n        \"AAA\",\n        \"BBB\",\n        \"CCC\",\n        \"-----END CERTIFICATE-----\""
+		compact := `"-----BEGIN CERTIFICATE-----","AAA","BBB","CCC","-----END CERTIFICATE-----"`
+		os.WriteFile(filepath.Join(dir, "sub/sing-box.json"),
+			[]byte("{\"a\": {\"certificate\": ["+pretty+"]}, \"b\": {\"certificate\": ["+compact+"]}}\n"), 0o600)
+		d := newDaemon()
+		d.configDir = dir
+		d.certPending = &certPendingState{oldPEM: []byte(oldPEM), newPEM: []byte(newPEM)}
+		if err := d.syncCertRenewLocked(); err != nil {
+			t.Fatal(err)
+		}
+		data, _ := os.ReadFile(filepath.Join(dir, "sub/sing-box.json"))
+		newLines := strings.Split(strings.TrimSpace(newPEM), "\n")
+		wantPretty := `"` + strings.Join(newLines, "\",\n        \"") + `"`
+		wantCompact := `"` + strings.Join(newLines, `","`) + `"`
+		if !json.Valid(data) || !strings.Contains(string(data), wantPretty) ||
+			!strings.Contains(string(data), wantCompact) ||
+			strings.Contains(string(data), `"AAA"`) ||
+			strings.Count(string(data), "END CERTIFICATE") != 2 {
+			t.Errorf("line-count change corrupted client JSON:\n%s", data)
+		}
+	}
+}
+
 // 临时域名刷新：SNI/Host 换新域名，优选连接地址不变
 func TestRefreshTempDomainPreferred(t *testing.T) {
 	dir := t.TempDir()
@@ -622,7 +703,11 @@ func TestDispatchWriteDeadlineAndWSCap(t *testing.T) {
 		d.wsSem <- struct{}{}
 	}
 	rec2 := httptest.NewRecorder()
-	d.dispatchHandler(rec2, httptest.NewRequest(http.MethodGet, "http://placeholder/abc123-vless", nil))
+	wsReq := httptest.NewRequest(http.MethodGet, "http://placeholder/abc123-vless", nil)
+	wsReq.Header.Set("Connection", "Upgrade")
+	wsReq.Header.Set("Upgrade", "websocket")
+	wsReq.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	d.dispatchHandler(rec2, wsReq)
 	if rec2.Code != http.StatusServiceUnavailable {
 		t.Errorf("ws over cap code = %d, want 503", rec2.Code)
 	}
@@ -740,7 +825,7 @@ func TestStatsStateCorruptBackupAndNulls(t *testing.T) {
 
 	// 损坏：备份原文件、不静默清零
 	os.WriteFile(d.statsStateFile(), []byte("{not json"), 0o600)
-	st, dirty := d.loadStatsStateEx()
+	st, dirty, _ := d.loadStatsStateEx()
 	if st == nil || !dirty {
 		t.Fatalf("corrupt load: st=%v dirty=%v", st, dirty)
 	}
@@ -755,7 +840,7 @@ func TestStatsStateCorruptBackupAndNulls(t *testing.T) {
 	// null 值防御：采样不 panic，负数钳制
 	os.WriteFile(d.statsStateFile(),
 		[]byte(`{"since":"2027-01-01 00:00:00","last_up":-5,"proto":{"hysteria2":null},"conns":{"c1":null}}`), 0o600)
-	st, dirty = d.loadStatsStateEx()
+	st, dirty, _ = d.loadStatsStateEx()
 	if !dirty || st.Proto["hysteria2"] == nil || st.Conns["c1"] == nil || st.LastUp != 0 {
 		t.Fatalf("null sanitize: %+v dirty=%v", st, dirty)
 	}
@@ -808,6 +893,55 @@ func TestStatsSampleNoChangeSkipSave(t *testing.T) {
 	info, _ = os.Stat(d.statsStateFile())
 	if info.ModTime().Equal(past) {
 		t.Error("changed sample should rewrite state file")
+	}
+}
+
+// 统计清零读不到当前总量须报错且不覆盖原状态（零基线落盘会
+// 让下轮采样把本次启动总量计回、假成功）；状态读失败同样报错
+// 不覆盖。清零成功路径基线为负当前总量。
+func TestStatsResetAndLoadFailure(t *testing.T) {
+	stubOwnerCheck(t)
+	d := newDaemon()
+	d.configDir = t.TempDir()
+	os.WriteFile(filepath.Join(d.configDir, ".stats-secret"), []byte("s3cret\n"), 0o600)
+	orig := []byte(`{"since":"x","offset_up":10,"last_up":5}`)
+	os.WriteFile(d.statsStateFile(), orig, 0o600)
+
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	d.statsPort = serverPort(t, dead)
+	dead.Close() // 端口无人监听，fetch 必失败
+	if err := d.statsReset(); err == nil {
+		t.Fatal("reset without current totals should fail")
+	}
+	if data, _ := os.ReadFile(d.statsStateFile()); string(data) != string(orig) {
+		t.Errorf("failed reset overwrote state: %s", data)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"uploadTotal":100,"downloadTotal":200,"connections":[]}`)
+	}))
+	defer srv.Close()
+	d.statsPort = serverPort(t, srv)
+	if err := d.statsReset(); err != nil {
+		t.Fatal(err)
+	}
+	st, _, err := d.loadStatsStateEx()
+	if err != nil || st.OffsetUp != -100 || st.OffsetDown != -200 || st.LastUp != 100 {
+		t.Fatalf("reset baseline wrong: %+v err=%v", st, err)
+	}
+
+	// 状态文件读失败（此处以目录模拟）：load 与采样都报错、
+	// 不拿零状态覆盖
+	os.Remove(d.statsStateFile())
+	os.MkdirAll(d.statsStateFile(), 0o755)
+	if _, _, err := d.loadStatsStateEx(); err == nil {
+		t.Error("unreadable state should return error")
+	}
+	if err := d.statsSampleOnce(); err == nil {
+		t.Error("sample with unreadable state should fail, not overwrite")
+	}
+	if info, err := os.Stat(d.statsStateFile()); err != nil || !info.IsDir() {
+		t.Errorf("unreadable state was overwritten: %v %v", info, err)
 	}
 }
 
