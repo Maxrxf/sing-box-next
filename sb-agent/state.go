@@ -110,6 +110,9 @@ func (a *app) loadLastArgsFile(path string) {
 		if _, ok := fields[m[1]]; !ok {
 			continue
 		}
+		if m[1] == "ARGO" {
+			hasArgo = true // 见键即记：值非法也不走 auth 推断误开隧道
+		}
 		v := parseShellValue(m[2])
 		if hasControl(v) {
 			a.warnf("last-args %s 含控制字符，已忽略该项", m[1])
@@ -120,9 +123,6 @@ func (a *app) loadLastArgsFile(path string) {
 			continue
 		}
 		vals[m[1]] = v
-		if m[1] == "ARGO" {
-			hasArgo = true
-		}
 	}
 	for k, v := range vals {
 		if d, ok := fields[k]; ok {
@@ -450,6 +450,8 @@ func deriveNaive(a *app, st *deriveState, _ *cfgInbound) {
 
 // deriveHy2 混淆/带宽/realm 读回；应用（写回 a.hy2*）在主循环后
 // 统一做（带宽缺失时还要查客户端配置，见 deriveStateFromConfig）。
+func validBWFloat(v float64) bool { return v == float64(int(v)) && v >= 0 && v <= 100000 }
+
 func deriveHy2(a *app, st *deriveState, in *cfgInbound) {
 	deriveSNI(a, st, in)
 	st.hasHy2 = true
@@ -462,10 +464,10 @@ func deriveHy2(a *app, st *deriveState, in *cfgInbound) {
 	}
 	// 存量入站带宽是旧服务端语义（up=服务端上行=客户端下行），
 	// 读回时互换为客户端语义；新版入站不再写带宽。
-	if in.DownMbps.ok {
+	if in.DownMbps.ok && validBWFloat(in.DownMbps.v) {
 		st.up = strconv.Itoa(int(in.DownMbps.v))
 	}
-	if in.UpMbps.ok {
+	if in.UpMbps.ok && validBWFloat(in.UpMbps.v) {
 		st.down = strconv.Itoa(int(in.UpMbps.v))
 	}
 	if in.Realm != nil {
@@ -519,6 +521,10 @@ func (a *app) deriveStateFromConfig() {
 		seenTag[tag] = true
 		tags = append(tags, tag)
 		lp := in.ListenPort.v
+		if lp != float64(int(lp)) {
+			a.configCorrupt, a.configCorruptErr = true, tag+" listen_port 非整数"
+			return
+		}
 		if tag == "vless-ws-tls" && int(lp) == argoOriginPort {
 			ports = append(ports, "")
 		} else if int(lp) < 1 || int(lp) > 65535 {
@@ -634,8 +640,9 @@ func (a *app) deriveStateFromConfig() {
 			a.hy2Realm = triFalse
 		}
 	}
-	if root.Experimental != nil && root.Experimental.ClashAPI != nil {
-		a.stats = triTrue
+	if root.Experimental != nil && len(root.Experimental.ClashAPI) > 0 &&
+		root.Experimental.ClashAPI[0] == '{' {
+		a.stats = triTrue // clash_api:null/false 不算开
 	} else {
 		a.stats = triFalse
 	}
@@ -752,10 +759,10 @@ func (a *app) derivedHy2ClientBW() (string, string) {
 			continue
 		}
 		var up, down string
-		if o.UpMbps.ok && o.UpMbps.v > 0 {
+		if o.UpMbps.ok && validBWFloat(o.UpMbps.v) && o.UpMbps.v > 0 {
 			up = strconv.Itoa(int(o.UpMbps.v))
 		}
-		if o.DownMbps.ok && o.DownMbps.v > 0 {
+		if o.DownMbps.ok && validBWFloat(o.DownMbps.v) && o.DownMbps.v > 0 {
 			down = strconv.Itoa(int(o.DownMbps.v))
 		}
 		return up, down
@@ -1120,7 +1127,7 @@ func (a *app) parseArgs(args []string) (string, string) {
 			a.printUsage()
 			exitNow(0)
 		default:
-			if cmd == "install" || cmd == "generate-config" || cmd == "fast" {
+			if cliMutatingCmd(cmd, statsAction) {
 				a.fatalf("核对参数拼写后重跑；sb --help 看用法", "未知参数：%s（参数打错字不会静默用默认值，已中止）", arg)
 			}
 			a.warnf("未知参数：%s", arg)
