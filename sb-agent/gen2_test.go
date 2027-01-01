@@ -135,7 +135,7 @@ func TestGenClientErrorNoOutput(t *testing.T) {
 }
 
 func TestSvcDefinitions(t *testing.T) {
-	openrc := openrcDefinition("agent", "sb-agent 守护进程", "/etc/sing-box/sb-agent --config-dir /etc/sing-box --watch=true", "/etc/sing-box")
+	openrc := openrcDefinitionEnv("agent", "sb-agent 守护进程", "/etc/sing-box/sb-agent --config-dir /etc/sing-box --watch=true", "/etc/sing-box", "")
 	for _, want := range []string{
 		"#!/sbin/openrc-run", `name="sing-box-agent"`, `command="/etc/sing-box/sb-agent"`,
 		`command_args="--config-dir /etc/sing-box --watch=true"`,
@@ -146,11 +146,11 @@ func TestSvcDefinitions(t *testing.T) {
 		}
 	}
 	// args 转义
-	esc := openrcDefinition("argo", "Argo", `/bin/cloudflared run --token a"b$c`, "/etc/sing-box")
+	esc := openrcDefinitionEnv("argo", "Argo", `/bin/cloudflared run --token a"b$c`, "/etc/sing-box", "")
 	if !strings.Contains(esc, `a\"b\$c`) {
 		t.Errorf("openrc escape wrong:\n%s", esc)
 	}
-	unit := systemdDefinition("sing-box", "/usr/local/bin/sing-box run -c /etc/sing-box/conf/config.json", "/etc/sing-box")
+	unit := systemdDefinitionEnv("sing-box", "/usr/local/bin/sing-box run -c /etc/sing-box/conf/config.json", "/etc/sing-box", "")
 	for _, want := range []string{
 		"Description=sing-box service\nDocumentation=https://sing-box.sagernet.org/",
 		"ExecStart=/usr/local/bin/sing-box run -c /etc/sing-box/conf/config.json",
@@ -161,11 +161,11 @@ func TestSvcDefinitions(t *testing.T) {
 			t.Errorf("unit missing %q\n%s", want, unit)
 		}
 	}
-	agent := systemdDefinition("agent", "/etc/sing-box/sb-agent --watch=true", "/etc/sing-box")
+	agent := systemdDefinitionEnv("agent", "/etc/sing-box/sb-agent --watch=true", "/etc/sing-box", "")
 	if !strings.Contains(agent, "ReadWritePaths=/etc/sing-box") || !strings.Contains(agent, "After=network.target sing-box.service") {
 		t.Errorf("agent unit wrong:\n%s", agent)
 	}
-	argo := systemdDefinition("argo-ws", "/bin/cloudflared tunnel run", "/etc/sing-box")
+	argo := systemdDefinitionEnv("argo-ws", "/bin/cloudflared tunnel run", "/etc/sing-box", "")
 	if !strings.Contains(argo, "Description=Cloudflare Tunnel (argo-ws)") {
 		t.Errorf("argo unit wrong:\n%s", argo)
 	}
