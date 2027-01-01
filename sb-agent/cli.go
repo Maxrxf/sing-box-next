@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-const scriptVersion = "v7.6"
+const scriptVersion = "v7.7"
 const fallbackVersion = "1.14.11"
 const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
 const defaultAgentURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sb-agent-linux-{arch}"
@@ -594,6 +594,10 @@ func (a *app) parseCDN() {
 	if a.cdn == "" {
 		return
 	}
+	if a.cdn == "off" || a.cdn == "none" {
+		a.cdn = "off" // 明确关闭优选：Argo ws 连接地址回隧道域名（与未设置=默认优选区分）
+		return
+	}
 	raw := a.cdn
 	if isAllDigits(raw) {
 		n, _ := strconv.Atoi(raw)
@@ -629,7 +633,7 @@ func (a *app) listCDN() {
 	for i, d := range cdnDomains {
 		a.printf("  %d. %s\n", i+1, d)
 	}
-	a.println("也可直接给域名 / IP[:端口]，例如 --cdn openai.com 或 --cdn 1.1.1.1:443")
+	a.println("也可直接给域名 / IP[:端口]，例如 --cdn openai.com 或 --cdn 1.1.1.1:443；--cdn off 关闭优选（Argo ws 地址回隧道域名）")
 }
 
 // ---------- 节点名 ----------
