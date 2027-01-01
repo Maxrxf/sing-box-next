@@ -778,10 +778,11 @@ func (a *app) generateConfig() {
 		Hy2RealmURL: a.hy2RealmURL, Hy2RealmToken: a.hy2RealmToken,
 		Hy2RealmID: a.hy2RealmID, Hy2RealmSTUN: a.hy2RealmSTUN,
 		ArgoType: a.argoType, ArgoDomainEff: a.argoDomainEff,
-		CDNPreferred: cdnPreferred,
-		WsPath:       strOr(a.derivedWsPath, "/"+randHex(16)+"-vless"),
-		TemplateFile: filepath.Join(a.genTmp, "client-template.json"),
-		StatsEnabled: a.stats == "true", StatsSecret: a.statsSecret, StatsPort: statsPort,
+		CDNPreferred:  cdnPreferred,
+		AnyTLSPadding: a.derivedAnyTLSPad,
+		WsPath:        strOr(a.derivedWsPath, "/"+randHex(16)+"-vless"),
+		TemplateFile:  filepath.Join(a.genTmp, "client-template.json"),
+		StatsEnabled:  a.stats == "true", StatsSecret: a.statsSecret, StatsPort: statsPort,
 	}
 	p.Hy2Up, _ = strconv.Atoi(a.hy2Up)
 	p.Hy2Down, _ = strconv.Atoi(a.hy2Down)
