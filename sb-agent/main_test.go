@@ -295,3 +295,19 @@ func TestProtoRowsTabKey(t *testing.T) {
 		t.Errorf("connTag = %q", got)
 	}
 }
+
+// 临时域名刷新：SNI/Host 换新域名，优选连接地址不变
+func TestRefreshTempDomainPreferred(t *testing.T) {
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "sub"), 0o755)
+	link := "vless://uuid@openai.com:443?security=tls&sni=old-temp.trycloudflare.com&type=ws&host=old-temp.trycloudflare.com#n-ws\n"
+	os.WriteFile(filepath.Join(dir, "sub/subscription.txt"), []byte(link), 0o600)
+	os.WriteFile(filepath.Join(dir, ".argo-domain"), []byte("old-temp.trycloudflare.com"), 0o644)
+	refreshTempDomainFiles(dir, "new-temp.trycloudflare.com")
+	data, _ := os.ReadFile(filepath.Join(dir, "sub/subscription.txt"))
+	if !strings.Contains(string(data), "@openai.com:443") ||
+		!strings.Contains(string(data), "sni=new-temp.trycloudflare.com") ||
+		strings.Contains(string(data), "old-temp") {
+		t.Errorf("refresh wrong: %s", data)
+	}
+}
