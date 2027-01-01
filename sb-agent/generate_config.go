@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"net"
@@ -64,12 +65,16 @@ func (a *app) prepareCerts() {
 		a.pinB64, a.pinHex = certPins(a.genCert)
 	}
 	if (a.protosInclude("hysteria2") || a.protosInclude("tuic")) && (a.pinB64 == "" || a.pinHex == "") {
-		a.fatalf("确认 openssl 可用并删除损坏的 cert/cert.pem 后重跑 generate-config 重新签发", "hy2/tuic 证书 pin 为空（证书 %s 不可解析），拒绝生成 insecure 兜底配置", a.genCert)
+		a.fatalf("删除损坏的 cert/cert.pem 后重跑 generate-config 重新签发", "hy2/tuic 证书 pin 为空（证书 %s 不可解析），拒绝生成 insecure 兜底配置", a.genCert)
 	}
 	if a.protosInclude("naive") {
 		a.genCert200 = a.ensureCert200()
 	}
 }
+
+// templateCacheTTL 默认模板缓存新鲜期：模板变更低频，24h 内
+// generate 零网络；想强制刷新删 conf/client-template.json。
+const templateCacheTTL = 24 * time.Hour
 
 // prepareClientTemplate 准备客户端模板到 genTmp。generate 流程里
 // 以暂存目录为 configDir 调用（见 genStaging），缓存写入先落暂存、
@@ -121,20 +126,10 @@ func (a *app) prepareClientTemplate() bool {
 		a.templateSource = "自定义模板 " + a.clientTemplate
 		return true
 	}
-	if data := a.httpDownloadRetry(defaultTemplateURL); data != nil {
-		if validateTemplateData(data) {
-			if !writeOut(data) {
-				return false
-			}
-			if err := writeFileAtomicSys(cache, data, 0o600); err != nil {
-				a.warnf("客户端模板缓存写入失败（下次重新拉取）：%v", err)
-			} else if err := writeFileAtomicSys(cacheSrc, []byte(defaultTemplateURL), 0o600); err != nil {
-				a.warnf("客户端模板缓存写入失败（下次重新拉取）：%v", err)
-			}
-			a.templateSource = "默认模板 Maxrxf/client_template（已缓存到 client-template.json）"
-			return true
-		}
-	}
+	// 默认模板缓存 TTL 24h：新鲜缓存零网络直接用（每次 generate
+	// 无条件下载最坏等 ~47s）；过期才拉取，拉取失败/非法用旧缓存
+	// 兜底且不续期（下次继续尝试刷新）。自定义模板不走缓存。
+	// 来源不一致先作废，TTL 内也不能误用旧来源缓存。
 	if _, err := os.Stat(cache); err == nil {
 		src, _ := os.ReadFile(cacheSrc)
 		if string(src) != defaultTemplateURL {
@@ -143,8 +138,33 @@ func (a *app) prepareClientTemplate() bool {
 			os.Remove(cacheSrc)
 		}
 	}
-	if data, err := os.ReadFile(cache); err == nil && validateTemplateData(data) {
+	cacheData, cacheErr := os.ReadFile(cache)
+	cacheOK := cacheErr == nil && validateTemplateData(cacheData)
+	if cacheOK {
+		if st, err := os.Stat(cache); err == nil {
+			if age := time.Since(st.ModTime()); age >= 0 && age < templateCacheTTL {
+				if !writeOut(cacheData) {
+					return false
+				}
+				a.templateSource = "缓存模板 client-template.json（24h 内未重新拉取）"
+				return true
+			}
+		}
+	}
+	if data := a.httpDownloadRetry(defaultTemplateURL); data != nil && validateTemplateData(data) {
 		if !writeOut(data) {
+			return false
+		}
+		if err := writeFileAtomicSys(cache, data, 0o600); err != nil {
+			a.warnf("客户端模板缓存写入失败（下次重新拉取）：%v", err)
+		} else if err := writeFileAtomicSys(cacheSrc, []byte(defaultTemplateURL), 0o600); err != nil {
+			a.warnf("客户端模板缓存写入失败（下次重新拉取）：%v", err)
+		}
+		a.templateSource = "默认模板 Maxrxf/client_template（已缓存到 client-template.json）"
+		return true
+	}
+	if cacheOK {
+		if !writeOut(cacheData) {
 			return false
 		}
 		a.templateSource = "缓存模板 client-template.json（默认模板拉取失败）"
@@ -157,14 +177,19 @@ func (a *app) prepareClientTemplate() bool {
 	return true
 }
 
-// httpDownloadRetry 拉取 URL（3 次重试，空 body 视为失败），失败返回 nil
+// httpDownloadRetry 拉取 URL（可重试失败最多 3 次，4xx 立即
+// 放弃，空 body 视为失败），失败返回 nil
 func (a *app) httpDownloadRetry(url string) []byte {
 	for i := 0; i < 3; i++ {
 		if i > 0 {
 			time.Sleep(time.Second)
 		}
-		if body := a.httpGet(url, 15*time.Second); body != "" {
+		body, retryable := a.httpGetRetryable(context.Background(), url, 15*time.Second)
+		if body != "" {
 			return []byte(body)
+		}
+		if !retryable {
+			return nil
 		}
 	}
 	return nil
@@ -242,6 +267,7 @@ func (a *app) seedStaging(stage string) error {
 		"conf/client-template.json", ".client-template-source",
 		".argo-token", ".warp.json",
 	} {
+		srcInfo, _ := os.Stat(a.join(rel))
 		data, err := os.ReadFile(a.join(rel))
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -253,8 +279,14 @@ func (a *app) seedStaging(stage string) error {
 		if strings.HasSuffix(rel, ".pem") && !strings.HasSuffix(rel, "key.pem") {
 			perm = 0o644
 		}
-		if err := writeFileAtomicSys(filepath.Join(stage, rel), data, perm); err != nil {
+		stagePath := filepath.Join(stage, rel)
+		if err := writeFileAtomicSys(stagePath, data, perm); err != nil {
 			return fmt.Errorf("暂存现有 %s 失败：%w", rel, err)
+		}
+		if srcInfo != nil {
+			// 还原 mtime：模板缓存 TTL 按暂存副本判龄，复制时刻
+			// 冒充新鲜会让 TTL 永不过期、模板永不刷新。
+			os.Chtimes(stagePath, srcInfo.ModTime(), srcInfo.ModTime())
 		}
 	}
 	return nil
@@ -303,7 +335,14 @@ func (a *app) commitStagedLocked(st *genStaging) error {
 			data = []byte(strings.ReplaceAll(string(data), st.stageDir, a.configDir))
 		}
 		if cur, err := os.ReadFile(dst); err == nil && string(cur) == string(data) {
-			// 内容未变不重写（不换 inode/mtime），但权限收紧到位
+			// 内容未变不重写（不换 inode），但权限收紧到位；暂存
+			// mtime 较新（模板缓存本次刷新过但内容相同）同步时间
+			// 戳，否则 TTL 每次都过期、每次 generate 都下载。
+			if st, err := os.Stat(stagePath); err == nil {
+				if info, err := os.Stat(dst); err == nil && st.ModTime().After(info.ModTime()) {
+					os.Chtimes(dst, st.ModTime(), st.ModTime())
+				}
+			}
 			if info, err := os.Stat(dst); err == nil && info.Mode().Perm() != f.perm {
 				if err := os.Chmod(dst, f.perm); err != nil {
 					return fmt.Errorf("修正 %s 权限失败：%w", f.rel, err)
