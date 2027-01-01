@@ -1028,3 +1028,57 @@ func TestNextTaskWait(t *testing.T) {
 		t.Fatalf("empty wait=%v want 1h", got)
 	}
 }
+
+// v7.36：手工 UA/主机名/JSON 渲染替代正则，等价性守卫。
+func TestIsSingBoxUA(t *testing.T) {
+	cases := map[string]bool{
+		"SFA (sing-box 1.14.3; go1.24; android)": true,
+		"SFI (sing-box 1.14.3)":                  true,
+		"sfm":                                    true,
+		"SFA/1.0":                                true,
+		"SFAndroid":                              false, // sfa 后跟字母不算
+		"singbox":                                true,
+		"Sing-Box/1.0":                           true,
+		"xxsing-boxyy":                           true,
+		"sing-bo":                                false,
+		"sing- box":                              false,
+		"Throne/1.0":                             false,
+		"Mozilla/5.0":                            false,
+		"":                                       false,
+		"sf":                                     false,
+	}
+	for ua, want := range cases {
+		if got := isSingBoxUA(ua); got != want {
+			t.Errorf("isSingBoxUA(%q)=%v want %v", ua, got, want)
+		}
+	}
+}
+
+func TestValidHostname(t *testing.T) {
+	valid := []string{"a", "example.com", "a-b.c-d.example", "140.150.227.151", "999.1.1.1", "a1.2b"}
+	invalid := []string{"", "-a.com", "a-.com", "a..com", ".a.com", "a.com.", "a_b.com", "a com", "a/com"}
+	for _, h := range valid {
+		if !validHostname(h) {
+			t.Errorf("validHostname(%q)=false want true", h)
+		}
+	}
+	for _, h := range invalid {
+		if validHostname(h) {
+			t.Errorf("validHostname(%q)=true want false", h)
+		}
+	}
+}
+
+func TestRenderSingBoxJSONManual(t *testing.T) {
+	d := &daemon{}
+	d.serverIP = "140.150.227.151"
+	in := `{"a":{"server" : "140.150.227.151"},"b":{"server":"[140.150.227.151]"},"c":{"server":"other.example"},"d":{"server_name":"140.150.227.151"},"e":{"server" :"140.150.227.151x"}}`
+	want := `{"a":{"server" : "cdn.example.com"},"b":{"server":"cdn.example.com"},"c":{"server":"other.example"},"d":{"server_name":"140.150.227.151"},"e":{"server" :"140.150.227.151x"}}`
+	if got := string(d.renderSingBoxJSON([]byte(in), "cdn.example.com")); got != want {
+		t.Errorf("render=%s want %s", got, want)
+	}
+	none := `{"server":"other.example"}`
+	if got := string(d.renderSingBoxJSON([]byte(none), "cdn.example.com")); got != none {
+		t.Errorf("no-match render=%s want unchanged", got)
+	}
+}
