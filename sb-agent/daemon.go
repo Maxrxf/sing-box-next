@@ -58,7 +58,7 @@ import (
 //     计数清零。固定隧道（域名非 trycloudflare.com）不自愈；cloudflared
 //     metrics 无响应（隧道被手动停/进程不在）时不自愈，避免违背 sb -a。
 
-const agentVersion = "sb-agent v2.0.30"
+const agentVersion = "sb-agent v2.0.31"
 
 // daemon 守护进程全部状态：flag 参数（paths 内嵌 configDir 与
 // 全部固定路径）+ 运行时缓存/限流/待办。单进程单实例，main 构造
@@ -168,6 +168,28 @@ func isDaemonInvocation(args []string) bool {
 		strings.HasPrefix(args[0], "--config-dir=") || args[0] == "--version")
 }
 
+// tuneDaemonRuntime 守护运行时平衡调优（v7.4 起，v7.18 放宽软
+// 上限，v7.35 环境变量优先）：守护是低并发常驻进程，默认堆目标
+// 压小（GOGC 30）、软上限 16MB（ws 并发上限内每连接双向 32KB
+// 缓冲、统计响应限长 8MB、订阅渲染整文件在内存，6MB 下突发时
+// GC 过勤；16MB 仍远低于小机余量，超限运行时可继续分配不会
+// OOM）、GOMAXPROCS 封顶 2（多核机每 P 一份 mcache/线程栈，
+// 封顶省 RSS，ws 转发与订阅渲染 2 核绰绰有余）。
+// 用户显式设了 GOGC/GOMEMLIMIT/GOMAXPROCS 时不覆盖：大机器可
+// GOGC=100 换 GC CPU，小机器可 GOMEMLIMIT=8MiB 压 RSS，平衡点
+// 交回部署者；未设时用上述实测默认值，行为与旧版一致。
+func tuneDaemonRuntime() {
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(30)
+	}
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(16 << 20)
+	}
+	if os.Getenv("GOMAXPROCS") == "" && runtime.GOMAXPROCS(0) > 2 {
+		runtime.GOMAXPROCS(2)
+	}
+}
+
 func main() {
 	if len(os.Args) > 1 && isDaemonInvocation(os.Args[1:]) {
 		goto daemon
@@ -220,19 +242,7 @@ daemon:
 		return
 	}
 
-	// 守护内存压榨（v7.4 起，v7.18 放宽软上限）：守护是低并发常驻进程，
-	// 堆目标压小、GC 勤一点；GOMAXPROCS 封顶 2（多核机上每 P 一份
-	// mcache/线程栈，封顶省 RSS，ws 转发与订阅渲染 2 核绰绰有余；
-	// 用户已用环境变量设得更低时不抬高）。
-	// SetMemoryLimit 16MB 为软上限（原 6MB）：ws 并发上限内每连接
-	// 双向 32KB 缓冲、统计响应限长 8MB、订阅渲染整文件在内存，
-	// 6MB 下突发时 GC 过勤；16MB 仍远低于小机余量，超限时运行时
-	// 可继续分配不会 OOM，代价只是堆接近上限时 GC 更勤。GOGC 保留 30。
-	debug.SetGCPercent(30)
-	debug.SetMemoryLimit(16 << 20)
-	if runtime.GOMAXPROCS(0) > 2 {
-		runtime.GOMAXPROCS(2)
-	}
+	tuneDaemonRuntime()
 
 	log.Printf("%s starting: config-dir=%s dispatch=127.0.0.1:%d subscribe=%v ws-proxy=%v watch=%v stats=%v tunnel-heal=%v",
 		agentVersion, d.configDir, d.dispatchPort, d.subscribe, d.wsProxy, d.watch, d.stats,
