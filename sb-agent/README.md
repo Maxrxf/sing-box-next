@@ -1,6 +1,6 @@
 # sb-agent
 
-sing-box 安装脚本的 Go 本体（v7.33，sb-agent v2.0.29）：菜单/向导/参数解析/下载/
+sing-box 安装脚本的 Go 本体（v7.34，sb-agent v2.0.30）：菜单/向导/参数解析/下载/
 防火墙/sysctl/服务注册/卸载/配置生成/常驻守护全部在此。bash 脚本只剩引导层
 （探测架构、找或下载 agent、exec 传参）；sb 快捷指令直接指向本二进制
 （无参数进菜单，-n/-d/-r/-s/-a/-t/-v/-u/-l 与旧 sb 一致；守护模式由服务定义
@@ -20,8 +20,8 @@ sing-box 安装脚本的 Go 本体（v7.33，sb-agent v2.0.29）：菜单/向导
 
 构建（静态二进制，发布由 GitHub Actions 工作流 .github/workflows/release.yml
 在 tag v* 时自动完成）：
-  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags nethttpomithttp2 -gcflags=-l -ldflags='-s -w' -o sb-agent-linux-amd64 .
-  CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -tags nethttpomithttp2 -gcflags=-l -ldflags='-s -w' -o sb-agent-linux-arm64 .
+  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags nethttpomithttp2 -gcflags=all=-l -ldflags='-s -w -buildid=' -o sb-agent-linux-amd64 .
+  CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -tags nethttpomithttp2 -gcflags=all=-l -ldflags='-s -w -buildid=' -o sb-agent-linux-arm64 .
 
 引导层获取二进制顺序：--agent-bin/SB_AGENT_BIN > 脚本同目录 sb-agent-linux-<arch>、
 sb-agent > /etc/sing-box/sb-agent > PATH > --agent-url 下载（支持 {arch} 占位符，
