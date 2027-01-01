@@ -259,6 +259,21 @@ func TestTemplateSemanticLint(t *testing.T) {
 		"self detour": tpl(`"<OUTBOUND_REPLACE>",{"type":"selector","tag":"proxy","outbounds":["<NODE_REPLACE>"],"detour":"proxy"}`, `"log":{}`),
 		"dup rule_set tag": tpl(`"<OUTBOUND_REPLACE>",{"type":"selector","tag":"proxy","outbounds":["<NODE_REPLACE>"]}`,
 			`"route":{"rule_set":[{"type":"remote","tag":["a","b"]},{"type":"remote","tag":"a"}]}`),
+		"dangling selector ref":     tpl(`"<OUTBOUND_REPLACE>",{"type":"selector","tag":"proxy","outbounds":["<NODE_REPLACE>","nope"]}`, `"log":{}`),
+		"dangling selector default": tpl(`"<OUTBOUND_REPLACE>",{"type":"selector","tag":"proxy","outbounds":["<NODE_REPLACE>"],"default":"nope"}`, `"log":{}`),
+		"dangling route outbound": tpl(`"<OUTBOUND_REPLACE>",{"type":"selector","tag":"proxy","outbounds":["<NODE_REPLACE>"]}`,
+			`"route":{"rules":[{"outbound":"nope"}]}`),
+		"dangling route final": tpl(`"<OUTBOUND_REPLACE>",{"type":"selector","tag":"proxy","outbounds":["<NODE_REPLACE>"]}`,
+			`"route":{"final":"nope"}`),
+		"dangling rule_set ref": tpl(`"<OUTBOUND_REPLACE>",{"type":"selector","tag":"proxy","outbounds":["<NODE_REPLACE>"]}`,
+			`"route":{"rules":[{"rule_set":"nope","outbound":"proxy"}]}`),
+		"dangling dns server ref": tpl(`"<OUTBOUND_REPLACE>",{"type":"selector","tag":"proxy","outbounds":["<NODE_REPLACE>"]}`,
+			`"dns":{"servers":[{"type":"udp","tag":"d"}],"rules":[{"server":"nope"}]}`),
+		"dangling domain_resolver": tpl(`"<OUTBOUND_REPLACE>",{"type":"selector","tag":"proxy","outbounds":["<NODE_REPLACE>"]}`,
+			`"route":{"default_domain_resolver":"nope"}`),
+		"dangling default_http_client": tpl(`"<OUTBOUND_REPLACE>",{"type":"selector","tag":"proxy","outbounds":["<NODE_REPLACE>"]}`,
+			`"route":{"default_http_client":"nope"}`),
+		"dup json key": `{"outbounds":["<OUTBOUND_REPLACE>",{"type":"selector","tag":"proxy","outbounds":["<NODE_REPLACE>"]}],"log":{},"log":{}}`,
 	}
 	for name, bad := range bads {
 		if validateTemplateData([]byte(bad)) {
@@ -466,5 +481,101 @@ func TestMirrorAPI(t *testing.T) {
 	t.Setenv("SB_GH_MIRROR", "https://mirror.example.com/")
 	if urls := mirrorURLs("https://api.github.com/repos/x/y/releases/latest"); len(urls) != 2 {
 		t.Errorf("api mirror missing: %v", urls)
+	}
+}
+
+// ws 占位口不误拒真实口；port-map 外网重复（不同内网）拒绝。
+func TestPortValidationBlindSpots(t *testing.T) {
+	all := "xtls-reality,hysteria2,anytls-reality,tuic,naive,snell,vless-ws-tls"
+	// snell 手动 2096 与 ws 占位同号：ws 不监听，应合法
+	if !portsListValid(",,,,,2096", all) {
+		t.Error("snell on ws placeholder 2096 should be valid")
+	}
+	// ws 占位手动填保留口/与 xtls 同号也不撞（不监听）
+	if !portsListValid("443,,,,,,443", all) {
+		t.Error("ws placeholder slot should not conflict")
+	}
+	// 真实协议撞口仍拒
+	if portsListValid("8443,,8443", all) {
+		t.Error("xtls/anytls same TCP port should be invalid")
+	}
+	// port-map：xtls 内网 443、anytls 内网 8443 共用外网 59876 -> fatal
+	a := testApp(t)
+	a.protosArr = []string{"xtls-reality", "anytls-reality"}
+	a.effPorts = []int{443, 8443}
+	a.mapArr = []string{"59876", "059876"}
+	a.portMap = "59876,059876"
+	defer func() {
+		if e, ok := recover().(exitError); !ok || e.code != 1 {
+			t.Errorf("duplicate external port-map should exitError{1}")
+		}
+	}()
+	a.normalizePortMap()
+	t.Error("duplicate external port-map not rejected")
+}
+
+// 下载重试分类：4xx 不重试、5xx 重试、截断重试、停滞断开。
+func TestDownloadRetryClassification(t *testing.T) {
+	oldSleep, oldStall := downloadRetrySleep, downloadStallTimeout
+	downloadRetrySleep, downloadStallTimeout = 10*time.Millisecond, 300*time.Millisecond
+	t.Cleanup(func() { downloadRetrySleep, downloadStallTimeout = oldSleep, oldStall })
+	a := testApp(t)
+	dest := filepath.Join(t.TempDir(), "bin")
+
+	hits := 0
+	srv := newTLSTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		switch r.URL.Path {
+		case "/404":
+			w.WriteHeader(404)
+		case "/flaky":
+			if hits < 3 {
+				w.WriteHeader(500)
+				return
+			}
+			w.Write([]byte("payload"))
+		case "/truncated":
+			w.Header().Set("Content-Length", "100")
+			w.Write([]byte("short"))
+		case "/stall":
+			w.Write([]byte("partial"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-r.Context().Done()
+		}
+	}))
+	if a.httpDownload(srv.URL+"/404", dest) || hits != 1 {
+		t.Errorf("404 should fail without retry: hits=%d", hits)
+	}
+	hits = 0
+	if !a.httpDownload(srv.URL+"/flaky", dest) || hits != 3 {
+		t.Errorf("500 should retry then succeed: hits=%d", hits)
+	}
+	if data, _ := os.ReadFile(dest); string(data) != "payload" {
+		t.Errorf("flaky payload=%q", data)
+	}
+	hits = 0
+	if a.httpDownload(srv.URL+"/truncated", dest) || hits != 3 {
+		t.Errorf("truncated should retry and fail: hits=%d", hits)
+	}
+	hits = 0
+	start := time.Now()
+	if a.httpDownload(srv.URL+"/stall", dest) || hits != 3 {
+		t.Errorf("stall should retry and fail: hits=%d", hits)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("stall detection too slow: %v", elapsed)
+	}
+	// 模板拉取 404 立即放弃不空等重试
+	hits = 0
+	if a.httpDownloadRetry(srv.URL+"/404") != nil || hits != 1 {
+		t.Errorf("template 404 should not retry: hits=%d", hits)
+	}
+	// fetchViaMirrors 截断不吞错
+	err := fetchViaMirrors(srv.URL+"/truncated", 5*time.Second, 1<<20,
+		func(u string, b []byte) (bool, error) { return true, nil })
+	if err == nil {
+		t.Error("fetchViaMirrors truncated should error")
 	}
 }
