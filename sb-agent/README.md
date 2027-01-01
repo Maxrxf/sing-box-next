@@ -1,10 +1,15 @@
 # sb-agent
 
-sing-box 安装脚本的 Go 守护进程：单进程替代原 python 订阅服务、流量统计采样、
-临时域名 watcher。bash 脚本负责安装/生成配置，agent 负责常驻。
+sing-box 安装脚本的 Go 本体（v7.3）：菜单/向导/参数解析/下载/
+防火墙/sysctl/服务注册/卸载/配置生成/常驻守护全部在此。bash 脚本只剩引导层
+（探测架构、找或下载 agent、exec 传参）；sb 快捷指令直接指向本二进制
+（无参数进菜单，-n/-d/-r/-s/-a/-t/-v/-u/-l 与旧 sb 一致；守护模式由服务定义
+以 --config-dir 等标志启动）。
 
 - 订阅 HTTP：127.0.0.1:18082 与分流端口 18080 均服务 /<token>/sub 单入口
-  （UA 自动分格式，?format=txt|sing-box 覆盖；token 读 .subscribe-token）。
+  （UA 自动分格式，?format=txt|sing-box 覆盖；token 读 .subscribe-token；
+  按 Host 动态渲染默认关，--dynamic-sub 开启后 Host 非 trycloudflare
+  临时域名时直连节点地址换成 Host，ws 链接不变，--server-ip 告知服务器 IP）。
 - 分流：18080 为隧道源站，ws path 反代 127.0.0.1:18081（含 WS 升级），
   订阅路径内部处理，其余 404。临时模式 ws 与订阅共用临时域名；Token 模式
   订阅走固定域名（面板 ingress 指 18080）、ws 另起临时隧道指 18080。
@@ -17,10 +22,11 @@ sing-box 安装脚本的 Go 守护进程：单进程替代原 python 订阅服�
   CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o sb-agent .
   CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags='-s -w' -o sb-agent-arm64 .
 
-脚本获取二进制顺序：--agent-bin/SB_AGENT_BIN > 脚本同目录 sb-agent-linux-<arch>、
-sb-agent > /etc/sing-box/sb-agent > PATH > --agent-url 下载（支持 {arch} 占位符）。
-无二进制时脚本报错并给获取方式（无回退）。
+引导层获取二进制顺序：--agent-bin/SB_AGENT_BIN > 脚本同目录 sb-agent-linux-<arch>、
+sb-agent > /etc/sing-box/sb-agent > PATH > --agent-url 下载（支持 {arch} 占位符，
+GitHub 直连失败试镜像 SB_GH_MIRROR）。无二进制且下载失败时报错并给获取方式。
 - 隧道自愈：每 60 秒查 .argo-domain 临时域名解析（系统解析器 + DoH 1.1.1.1
   复核），连续 2 次失败重启 cloudflared 换域名（脚本以
   --argo-restart-cmd 逗号分隔 argv 传入重启命令，Token 模式重启 ws 临时隧道 argo-ws）；
   冷却 5 分钟、连续 3 次停手，固定隧道与 metrics 无响应（手动停）不自愈。
+
