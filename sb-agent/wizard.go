@@ -4,14 +4,13 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 )
 
 // 安装向导：极速安装、自定义向导、NAT port-map 向导。
 
-func (a *app) fastInstall(preloaded bool) {
+func (a *app) fastInstall(preloaded bool) int {
 	if !preloaded {
 		a.loadLastArgs() // 菜单安装恒 load/derive：清菜单残留、以 config 为准（无 last-args 也 derive）
 	}
@@ -29,10 +28,10 @@ func (a *app) fastInstall(preloaded bool) {
 	}
 	a.subscribe, a.subscribeArgo, a.dynamicSub, a.stats, a.hy2Realm = triTrue, triTrue, triFalse, triTrue, triFalse
 	a.setNodeName("", false)
-	a.doInstall()
+	return a.doInstall()
 }
 
-func (a *app) customInstall() {
+func (a *app) customInstall() int {
 	a.loadLastArgs() // 恒 load/derive，同 fastInstall
 	step := 0
 	a.println("=== 自定义安装（回车用默认值，输入错误可重试）===")
@@ -43,7 +42,7 @@ func (a *app) customInstall() {
 	defLetters := protocolsToLetters(strOr(a.protocols, defaultProtocols()))
 	letters, ok := a.askProtocols(fmt.Sprintf("请选择 [%s]: ", defLetters), defLetters)
 	if !ok {
-		return
+		return 0
 	}
 	a.protocols, _ = lettersToProtocols(letters)
 	hasWS := hasProto(a.protocols, "vless-ws-tls")
@@ -73,7 +72,7 @@ func (a *app) customInstall() {
 		}
 		choice, ok := a.askInput(fmt.Sprintf("请选择 [%s]: ", defChoice), defChoice, v12)
 		if !ok {
-			return
+			return 0
 		}
 		if choice == "1" {
 			a.ports = ""
@@ -88,7 +87,7 @@ func (a *app) customInstall() {
 				return portsListValid(s, protos)
 			})
 			if !ok {
-				return
+				return 0
 			}
 			a.ports = strings.ReplaceAll(portsIn, " ", "")
 			a.cliPortsSet = true
@@ -109,7 +108,7 @@ func (a *app) customInstall() {
 			a.println("（未选 vless-ws-tls，Argo 只给订阅对外访问用）")
 		}
 		if !a.argoGuideSelect() {
-			return
+			return 0
 		}
 		if !a.argo.or(false) && a.protocols == "vless-ws-tls" {
 			a.println("只选了 vless-ws-tls，关闭 Argo 没法装，请重新选。")
@@ -130,12 +129,12 @@ func (a *app) customInstall() {
 		}
 		nat, ok := a.askInput("宿主机是端口映射的吗 [y/N]: ", defNat, vYN)
 		if !ok {
-			return
+			return 0
 		}
 		if nat == "y" || nat == "Y" {
 			extIn, ok := a.askInput("外网映射起始端口: ", "", vPort)
 			if !ok {
-				return
+				return 0
 			}
 			extBase, _ := strconv.Atoi(extIn)
 			seq := 0
@@ -155,7 +154,7 @@ func (a *app) customInstall() {
 					maps = append(maps, v)
 				} else if extBase+seq > 65535 {
 					a.println("外网映射端口超出 65535，请换更小的起始端口后重跑向导。")
-					return
+					return 0
 				} else {
 					ext := strconv.Itoa(extBase + seq)
 					seq++
@@ -181,12 +180,12 @@ func (a *app) customInstall() {
 		}
 		realm, ok := a.askInput("启用 Realm 吗 [y/N]: ", defRealm, vYN)
 		if !ok {
-			return
+			return 0
 		}
 		if realm == "y" || realm == "Y" {
 			a.hy2Realm, a.hy2Hopping = triTrue, ""
 			if !a.askRealmCreds() {
-				return
+				return 0
 			}
 		} else {
 			a.hy2Realm = triFalse
@@ -205,11 +204,11 @@ func (a *app) customInstall() {
 	}
 	nodeIn, ok := a.askInput(fmt.Sprintf("节点名主机名部分，国旗固定（回车用主机名）[%s]: ", nodeDef), nodeDef, vNonempty)
 	if !ok {
-		return
+		return 0
 	}
 	a.setNodeName(nodeIn, true)
 	if needSNI && !a.askSNI() {
-		return
+		return 0
 	}
 	a.println("")
 	a.println("=== 汇总确认 ===")
@@ -269,13 +268,13 @@ func (a *app) customInstall() {
 	}
 	confirm, ok := a.askInput("确认安装吗 [Y/n]: ", "y", vYN)
 	if !ok {
-		return
+		return 0
 	}
 	if confirm != "y" && confirm != "Y" {
 		a.println("已取消，未做任何改动。")
-		return
+		return 0
 	}
-	a.doInstall()
+	return a.doInstall()
 }
 
 func (a *app) portMapWizard() int {
@@ -462,10 +461,6 @@ func vPort(s string) bool {
 }
 func vNonempty(s string) bool { return s != "" }
 
-var (
-	argoTokenRe = regexp.MustCompile(`^[A-Za-z0-9+/=._-]{120,250}$`)
-)
-
 func vYN(s string) bool     { return len(s) == 1 && strings.ContainsRune("YyNn", rune(s[0])) }
 func vDomain(s string) bool { return validDomainName(s) }
 func vObfs(s string) bool   { return s == "gecko" || s == "salamander" || s == "none" }
@@ -489,4 +484,4 @@ func vArgoJSON(s string) bool {
 // 里恰含 TunnelSecret 子串不再误判为 Json）。
 func (a *app) isArgoJSONAuth() bool { return vArgoJSON(a.argoAuth) }
 
-func vArgoToken(s string) bool { return argoTokenRe.MatchString(s) }
+func vArgoToken(s string) bool { return charsetOK(s, "+/=._-", 120, 250) }
