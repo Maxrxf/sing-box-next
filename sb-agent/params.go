@@ -22,9 +22,11 @@ import (
 // app 核心：版本/默认地址常量、app 状态结构、日志与输出。
 // bash 只剩引导层（下载 agent 后 exec），sb 快捷指令直接指向 agent 二进制。
 
-const scriptVersion = "v7.40"
+const scriptVersion = "v7.41"
 const fallbackVersion = "1.14.11"
-const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
+
+// defaultTemplateURL var 仅供测试改指假仓库，生产恒默认。
+var defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
 
 // 二进制走 GitHub Release assets（不存仓库）；同目录约定下
 // VERSION/SHA256SUMS 亦为同 release 的 assets，sibling 推导不变。
@@ -738,8 +740,11 @@ func portsListValid(list, protos string) bool {
 		} else {
 			port = cfPortOf(name)
 		}
+		if name == "vless-ws-tls" {
+			continue // ws 走 Argo 回环 18081，2096 只是列表占位不监听：不占保留口、不与真实协议撞口（手动值仍须 1-65535）
+		}
 		if isReservedPort(port) {
-			return false // 18080/18081/18083/19090 为本机保留口，任何协议不得占（含 ws 占位）
+			return false // 18080/18081/18083/19090 为本机保留口，真实监听协议不得占
 		}
 		eff[i] = port
 	}
@@ -846,6 +851,32 @@ func (a *app) normalizePortMap() {
 			a.mapArr[i] = c
 		}
 	}
+	// 有效外网口冲突：空位=同号也算。不同内网口、同外网口、
+	// 传输重叠（相等或任一 both）时链接必错其一；tcp 与 udp
+	// 同号可并存（服务商按协议映射），同内网口共用是设计。
+	for i, pi := range a.protosArr {
+		if pi == "vless-ws-tls" {
+			continue
+		}
+		ei := a.effPorts[i]
+		if a.mapArr[i] != "" {
+			ei, _ = strconv.Atoi(a.mapArr[i])
+		}
+		for j := i + 1; j < len(a.protosArr); j++ {
+			pj := a.protosArr[j]
+			if pj == "vless-ws-tls" || a.effPorts[j] == a.effPorts[i] {
+				continue
+			}
+			ej := a.effPorts[j]
+			if a.mapArr[j] != "" {
+				ej, _ = strconv.Atoi(a.mapArr[j])
+			}
+			ti, tj := transportOf(pi), transportOf(pj)
+			if ei == ej && (ti == tj || ti == "both" || tj == "both") {
+				a.fatalf("", "--port-map 外网端口 %d 重复：%s（内网 %d）与 %s（内网 %d）传输重叠不能共用同一外网端口，改掉其一后重跑", ei, pi, a.effPorts[i], pj, a.effPorts[j])
+			}
+		}
+	}
 	a.portMap = trimJoined(a.mapArr)
 }
 
@@ -887,6 +918,22 @@ func parseCDNIPv6(raw string) (string, string, bool) {
 func parseCDNHostPort(raw string) (string, string, bool) {
 	host, port, ok := strings.Cut(raw, ":")
 	return host, port, ok && host != "" && isAllDigits(port)
+}
+
+// vCDNInput CDN 优选输入校验，与 parseCDN 同口径：序号 1-N、
+// 域名/IP、host:port、[IPv6][:port]，填错当场重试不拖到生成。
+func vCDNInput(s string) bool {
+	if isAllDigits(s) {
+		n, _ := strconv.Atoi(s)
+		return n >= 1 && n <= len(cdnDomains)
+	}
+	if host, port, ok := parseCDNIPv6(s); ok {
+		return validHostOrIP(host) && (port == "" || vPort(port))
+	}
+	if host, port, ok := parseCDNHostPort(s); ok {
+		return validHostOrIP(host) && vPort(port)
+	}
+	return validHostOrIP(s)
 }
 
 func isAllDigits(s string) bool {
@@ -970,6 +1017,13 @@ func (a *app) httpGet(url string, timeout time.Duration) string {
 // httpGetCtx 同 httpGet，另受 ctx 取消（detectCountry 定案后
 // 取消其余在途探测，不白跑满超时）。
 func (a *app) httpGetCtx(ctx context.Context, url string, timeout time.Duration) string {
+	body, _ := a.httpGetRetryable(ctx, url, timeout)
+	return body
+}
+
+// httpGetRetryable 同 httpGetCtx，另报失败是否值得重试（网络
+// 错误/408/429/5xx/截断可重试，其余 4xx 立即放弃不空等）。
+func (a *app) httpGetRetryable(ctx context.Context, url string, timeout time.Duration) (string, bool) {
 	// 禁止 https->http 降级重定向（模板/IP 探测等不得被中间人降到明文）
 	client := &http.Client{Timeout: timeout, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
@@ -980,20 +1034,26 @@ func (a *app) httpGetCtx(ctx context.Context, url string, timeout time.Duration)
 		}
 		return nil
 	}}
+	if testTransportOverride != nil {
+		client.Transport = testTransportOverride
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return ""
+		return "", true
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return ""
+		return "", retryableStatus(resp.StatusCode)
 	}
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	return string(data)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", true // 截断不把半截内容当成功
+	}
+	return string(data), false
 }
 
 // detectCountry 并行探测国家码：4 个源同时发、按优先级取结果
