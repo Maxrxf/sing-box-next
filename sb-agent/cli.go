@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-const scriptVersion = "v7.2"
+const scriptVersion = "v7.3"
 const fallbackVersion = "1.14.11"
 const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
 const defaultAgentURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sb-agent-linux-{arch}"
@@ -60,6 +60,7 @@ type app struct {
 	runDir     string
 	prog       string
 	in         *bufio.Reader
+	inputErrs  int // 连续输入错误计数，达 5 退出，正确输入重置
 	out        io.Writer
 	errOut     io.Writer
 	// 参数（命令行 > last-args > 环境 > 默认）
@@ -236,8 +237,21 @@ func (a *app) readLine(prompt string) (string, bool) {
 
 var inputVal string
 
+// noteInputError 记录一次交互输入错误；连续达 5 次退出。msg 为空用默认提示。
+func (a *app) noteInputError(msg string) {
+	a.inputErrs++
+	if a.inputErrs >= 5 {
+		a.errf("输入错误达 5 次，脚本退出")
+		os.Exit(1)
+	}
+	if msg == "" {
+		msg = "输入有误，请重新输入"
+	}
+	a.printf("%s（剩余 %d 次）\n", msg, 5-a.inputErrs)
+}
+
 func (a *app) askInput(prompt, def string, validator func(string) bool) bool {
-	for tries := 0; tries < 5; tries++ {
+	for {
 		v, ok := a.readLine(prompt)
 		if !ok {
 			return false
@@ -247,13 +261,11 @@ func (a *app) askInput(prompt, def string, validator func(string) bool) bool {
 		}
 		inputVal = v
 		if validator == nil || validator(v) {
+			a.inputErrs = 0
 			return true
 		}
-		a.printf("输入有误，请重新输入（剩余 %d 次）\n", 5-tries-1)
+		a.noteInputError("")
 	}
-	a.errf("输入错误达 5 次，脚本退出")
-	os.Exit(1)
-	return false
 }
 
 func vPort(s string) bool {
