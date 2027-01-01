@@ -32,7 +32,8 @@ const defaultVersionURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-nex
 
 // validateHTTPSURL 下载源校验：只接受 https、须有 host、拒绝
 // userinfo/fragment/空格控制字符。{arch} 占位符在校验前替换为
-// amd64 探形（花括号本身不是合法 URL 字符）。
+// amd64 探形（花括号本身不是合法 URL 字符）。引导脚本
+// sing-box-install-optimized.sh 有等价 shell 校验，改规则两边同步。
 func validateHTTPSURL(raw string) error {
 	if raw == "" {
 		return fmt.Errorf("URL 为空")
@@ -89,7 +90,8 @@ func agentVersionURL(agentURL string) string {
 
 // mirrorURLs 直连 + GitHub 镜像 fallback（downloadBinarySHA 与版本
 // 检查共用）。镜像须 https：SB_GH_MIRROR 为 http/非法时忽略镜像
-// 并日志上报，只走直连（不降明文）。
+// 并日志上报，只走直连（不降明文）。引导脚本 mirror_url 同逻辑，
+// 改规则两边同步。
 func mirrorURLs(rawURL string) []string {
 	urls := []string{rawURL}
 	mirror := envOr("SB_GH_MIRROR", "https://gh-proxy.com/")
@@ -127,33 +129,58 @@ func parseVersionFile(body string) (string, string) {
 	return script, agent
 }
 
-func fetchRemoteVersion(agentURL string) (string, string, error) {
-	versionURL := agentVersionURL(agentURL)
-	if err := validateHTTPSURL(versionURL); err != nil {
-		return "", "", fmt.Errorf("版本文件地址非法：%w", err)
-	}
+// fetchViaMirrors 直连+镜像依次 GET（secureHTTPClient 禁降级），
+// 200 时交 accept(u, body) 判定：accept 返回 true 即成功（返回
+// nil）；返回 false 继续试下一镜像，其 error（非 nil）记为
+// lastErr。网络错误/非 200 同样记 lastErr 并继续。全部失败返回
+// lastErr（accept 恒 false 且 error 恒 nil 时可能为 nil，调用方
+// 按自身语义处理，如 fetchAgentSHA 忽略）。
+func fetchViaMirrors(rawURL string, timeout time.Duration, limit int64,
+	accept func(u string, body []byte) (bool, error)) error {
 	var lastErr error
-	for _, u := range mirrorURLs(versionURL) {
-		client := secureHTTPClient(30 * time.Second)
+	for _, u := range mirrorURLs(rawURL) {
+		client := secureHTTPClient(timeout)
 		resp, err := client.Get(u)
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, limit))
 		resp.Body.Close()
 		if resp.StatusCode != 200 {
 			lastErr = fmt.Errorf("%s 返回 %d", u, resp.StatusCode)
 			continue
 		}
-		script, agent := parseVersionFile(string(body))
-		if script == "" {
-			lastErr = fmt.Errorf("%s 内容无法解析", u)
-			continue
+		ok, aerr := accept(u, body)
+		if ok {
+			return nil
 		}
-		return script, agent, nil
+		if aerr != nil {
+			lastErr = aerr
+		}
 	}
-	return "", "", lastErr
+	return lastErr
+}
+
+func fetchRemoteVersion(agentURL string) (string, string, error) {
+	versionURL := agentVersionURL(agentURL)
+	if err := validateHTTPSURL(versionURL); err != nil {
+		return "", "", fmt.Errorf("版本文件地址非法：%w", err)
+	}
+	var script, agent string
+	err := fetchViaMirrors(versionURL, 30*time.Second, 4096,
+		func(u string, body []byte) (bool, error) {
+			s, a := parseVersionFile(string(body))
+			if s == "" {
+				return false, fmt.Errorf("%s 内容无法解析", u)
+			}
+			script, agent = s, a
+			return true, nil
+		})
+	if err != nil {
+		return "", "", err
+	}
+	return script, agent, nil
 }
 
 // agentArch 当前架构的二进制后缀（只发布 amd64/arm64）
@@ -202,23 +229,19 @@ func fetchAgentSHA(agentURL, arch string) string {
 		log.Printf("agent 下载 URL 无法推导 SHA256SUMS 位置/条目名（须形如 https://host/目录/文件名，支持 {arch} 占位符）：%s", agentURL)
 		return ""
 	}
-	for _, u := range mirrorURLs(sumsURL) {
-		client := secureHTTPClient(15 * time.Second)
-		resp, err := client.Get(u)
-		if err != nil {
-			continue
-		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		resp.Body.Close()
-		if resp.StatusCode != 200 {
-			continue
-		}
-		if sha := parseSHA256SUMS(string(body), entry); sha != "" {
-			return sha
-		}
-		log.Printf("SHA256SUMS（%s）里没有条目 %s，自定义 agent-url 须在同目录发布含该文件名的 SHA256SUMS", u, entry)
-	}
-	return ""
+	// SHA 条目缺失不算终局：日志说明后继续试下一镜像（accept
+	// 返回 false,nil），全部镜像都没有才返回空由调用方 fail-closed
+	sha := ""
+	_ = fetchViaMirrors(sumsURL, 15*time.Second, 64<<10,
+		func(u string, body []byte) (bool, error) {
+			if s := parseSHA256SUMS(string(body), entry); s != "" {
+				sha = s
+				return true, nil
+			}
+			log.Printf("SHA256SUMS（%s）里没有条目 %s，自定义 agent-url 须在同目录发布含该文件名的 SHA256SUMS", u, entry)
+			return false, nil
+		})
+	return sha
 }
 
 // downloadAgentBinary 下载并原子替换 dest；SHA256SUMS 哈希取不到即
