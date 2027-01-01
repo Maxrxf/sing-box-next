@@ -181,8 +181,8 @@ func runCLI(args []string) int {
 
 func (a *app) doInstall() {
 	a.checkRoot()
-	if a.argo == "" {
-		a.argo = "true"
+	if a.argo == triUnset {
+		a.argo = triTrue
 	}
 	a.trimTokenFields()
 	a.detectOS()
@@ -191,9 +191,7 @@ func (a *app) doInstall() {
 	version := a.getLatestStable()
 	a.infof("安装 sing-box 最新稳定版 v%s", version)
 	if !a.installSingbox(version) {
-		a.errf("sing-box v%s 安装失败，已中止（现有配置未改动）", version)
-		a.fixf("检查网络/磁盘空间后重跑 install")
-		os.Exit(1)
+		a.fatalf("检查网络/磁盘空间后重跑 install", "sing-box v%s 安装失败，已中止（现有配置未改动）", version)
 	}
 	a.setupSystemd()
 	a.optimizeSystem()
@@ -201,10 +199,10 @@ func (a *app) doInstall() {
 	if _, err := os.Stat(a.configFile()); err != nil {
 		needGen = true
 	}
-	if a.forceConfig || a.argo == "true" || a.nodeManual || a.nodeForceAuto {
+	if a.forceConfig || a.argo.or(false) || a.nodeManual || a.nodeForceAuto {
 		needGen = true
 	}
-	if a.stats == "true" {
+	if a.stats.or(false) {
 		if data, err := os.ReadFile(a.configFile()); err != nil || !strings.Contains(string(data), `"clash_api"`) {
 			needGen = true
 		}
@@ -228,9 +226,9 @@ func (a *app) doInstall() {
 	a.setupStatsService()
 	a.installSbShortcut()
 	a.logf("完成！客户端信息：%s/sub/subscription-info.txt（之后用 sb 进菜单，sb -n 看节点与订阅链接）", a.configDir)
-	if a.argo == "true" && a.argoAuth == "" {
+	if a.argo.or(false) && a.argoAuth == "" {
 		a.println("Argo 临时隧道已默认开启（ws 与订阅靠它对外，域名重启会变、自动刷新）；不想开：重跑 install --argo false，或 sb -a 停、sb -d 关。")
-	} else if a.argo != "true" {
+	} else if !a.argo.or(false) {
 		a.println("Argo 已关闭（沿用你的设置）；想开：sb -d 选 Argo，或重跑 install --argo true。")
 	}
 	if a.isAlpine() {
@@ -307,14 +305,14 @@ func (a *app) doUpdate() int {
 	}
 	cmdOK("systemctl", "daemon-reload")
 	a.startService()
-	if _, err := os.Stat(filepath.Join(a.configDir, "conf/last-args.conf")); err == nil {
+	if _, err := os.Stat(a.lastArgsFile()); err == nil {
 		a.loadLastArgs()
 		a.ensureSubscribeToken()
 		a.resolveAgentMode()
 		a.detectArgoType(strOr(a.protocols, defaultProtocols()))
 		a.setupArgo()
 		a.setupStatsService()
-		if a.stats == "true" {
+		if a.stats.or(false) {
 			if data, err := os.ReadFile(a.configFile()); err != nil || !strings.Contains(string(data), `"clash_api"`) {
 				a.warnf("当前配置还没有流量统计段，重跑一次 generate-config 即可开启（凭证不变）")
 			}
