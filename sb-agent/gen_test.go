@@ -84,10 +84,29 @@ func TestGenSevenProtocols(t *testing.T) {
 			t.Errorf("links missing %s", want)
 		}
 	}
-	// hy2 客户端带宽与服务端互换
+	// hy2 客户端带宽直报（up=客户端上行）；服务端入站不写带宽上限
 	hy2 := findOutbound(t, out, "hysteria2")
-	if hy2["up_mbps"] != float64(200) || hy2["down_mbps"] != float64(100) {
-		t.Errorf("hy2 bw swap wrong: %v", hy2)
+	if hy2["up_mbps"] != float64(100) || hy2["down_mbps"] != float64(200) {
+		t.Errorf("hy2 client bw wrong: %v", hy2)
+	}
+	cfgText, _ := os.ReadFile(filepath.Join(out, "config.json"))
+	var srv map[string]any
+	if err := json.Unmarshal(cfgText, &srv); err != nil {
+		t.Fatal(err)
+	}
+	for _, i := range srv["inbounds"].([]any) {
+		in := i.(map[string]any)
+		if in["tag"] == "hysteria2" {
+			if _, ok := in["up_mbps"]; ok {
+				t.Errorf("hy2 inbound must not set up_mbps: %v", in)
+			}
+			if _, ok := in["down_mbps"]; ok {
+				t.Errorf("hy2 inbound must not set down_mbps: %v", in)
+			}
+			if in["ignore_client_bandwidth"] != false {
+				t.Errorf("hy2 ignore_client_bandwidth must be false: %v", in)
+			}
+		}
 	}
 }
 
