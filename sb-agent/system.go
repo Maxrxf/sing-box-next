@@ -6,6 +6,7 @@ package main
 import (
 	"archive/tar"
 	"compress/gzip"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -16,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,11 +46,165 @@ func lookPath(name string) bool {
 	return err == nil
 }
 
+// secureHTTPClient 禁止 https->http 降级重定向（镜像/中间人把下载
+// 降到明文即拒绝），重定向总数上限 10。初始 URL 本身为 http 的
+// 自定义源不在此列，但下载仍须过 SHA256 fail-closed 校验。
+func secureHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("重定向次数过多（%d）", len(via))
+			}
+			if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+				return fmt.Errorf("拒绝 https->%s 降级重定向：%s", req.URL.Scheme, req.URL.Redacted())
+			}
+			return nil
+		},
+	}
+}
+
+func isSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func syncDir(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		d.Sync()
+		d.Close()
+	}
+}
+
+// atomicTmpPath 同目录随机 tmp 名（不可预测，防预置 symlink 抢占）。
+func atomicTmpPath(path string) string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return fmt.Sprintf("%s.tmp.%s", path, hex.EncodeToString(b[:]))
+	}
+	return fmt.Sprintf("%s.tmp.%d.%d", path, os.Getpid(), time.Now().UnixNano())
+}
+
+// writeFileAtomicSys 随机 tmp（O_CREATE|O_EXCL|O_NOFOLLOW）+ 显式
+// chmod + fsync + rename + 目录 fsync。rename 替换运行中二进制不触发
+// ETXTBSY（旧 inode 由运行进程继续持有）。
+func writeFileAtomicSys(path string, data []byte, perm os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp := atomicTmpPath(path)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
+	fail := func(err error) error {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		return fail(err)
+	}
+	if err := f.Chmod(perm); err != nil {
+		return fail(err)
+	}
+	if err := f.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	syncDir(filepath.Dir(path))
+	return nil
+}
+
+// copyFileAtomicSys 流式拷贝 + 原子 rename，写错误全上报（不吞错）。
+func copyFileAtomicSys(src, dest string, perm os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		return err
+	}
+	tmp := atomicTmpPath(dest)
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
+	fail := func(err error) error {
+		out.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		return fail(err)
+	}
+	if err := out.Chmod(perm); err != nil {
+		return fail(err)
+	}
+	if err := out.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := out.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, dest); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	syncDir(filepath.Dir(dest))
+	return nil
+}
+
+// configDirSafe CONFIG_DIR 规范化黑名单：必须是绝对路径、Clean 并解析
+// symlink 后至少两级且不在系统目录黑名单内（卸载会 RemoveAll 整目录）。
+func configDirSafe(dir string) bool {
+	if dir == "" || !filepath.IsAbs(dir) {
+		return false
+	}
+	clean := filepath.Clean(dir)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		clean = resolved
+	}
+	switch clean {
+	case "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64",
+		"/opt", "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp",
+		"/usr", "/usr/local", "/var", "/var/lib", "/var/log":
+		return false
+	}
+	return len(strings.Split(strings.Trim(clean, "/"), "/")) >= 2
+}
+
 func (a *app) checkRoot() {
 	if os.Geteuid() != 0 {
 		a.errf("请用 root 权限执行：sudo bash %s", a.prog)
 		os.Exit(1)
 	}
+	if !configDirSafe(a.configDir) {
+		a.errf("CONFIG_DIR=%s 不安全（须为绝对路径的专用目录，如 /etc/sing-box；浅路径/相对路径/系统目录一律拒绝，卸载会整目录删除）", a.configDir)
+		os.Exit(1)
+	}
+	a.configDir = filepath.Clean(a.configDir)
+	if err := os.MkdirAll(a.configDir, 0o700); err != nil {
+		a.errf("创建配置目录失败 %s：%v", a.configDir, err)
+		os.Exit(1)
+	}
+	os.Chmod(a.configDir, 0o700) // 含凭证/订阅 token，目录仅 root
 	os.MkdirAll(filepath.Dir(a.logFile), 0o755)
 	a.ensureDirs()
 	if f, err := os.OpenFile(a.logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
@@ -165,11 +321,14 @@ func (a *app) stateRecorded(prefix string) bool {
 }
 func (a *app) stateAppend(line string) {
 	a.ensureDirs()
-	f, err := os.OpenFile(a.installStateFile(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(a.installStateFile(), os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
+		a.warnf("安装状态记录写入失败（%s）：%v，卸载时可能无法精确恢复 sysctl/防火墙", a.installStateFile(), err)
 		return
 	}
-	fmt.Fprintln(f, line)
+	if _, err := fmt.Fprintln(f, line); err != nil {
+		a.warnf("安装状态记录写入失败（%s）：%v，卸载时可能无法精确恢复 sysctl/防火墙", a.installStateFile(), err)
+	}
 	f.Close()
 	os.Chmod(a.installStateFile(), 0o600)
 }
@@ -236,16 +395,21 @@ func (a *app) optimizeSystem() {
 				fmt.Fprintf(&add, "%s=%s\n", kv.key, kv.val)
 			}
 		}
-		if f, err := os.OpenFile(a.sysctlConf, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
-			f.WriteString(add.String())
+		if f, err := os.OpenFile(a.sysctlConf, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0o644); err == nil {
+			if _, err := f.WriteString(add.String()); err != nil {
+				a.warnf("写入 %s 失败：%v，BBR 等优化项可能未生效", a.sysctlConf, err)
+			}
 			f.Close()
+		} else {
+			a.warnf("打开 %s 失败：%v，BBR 等优化项未写入", a.sysctlConf, err)
 		}
 	}
 	cmdOK("sysctl", "-p")
 	if !a.isAlpine() {
 		dir := filepath.Join(a.systemdDir, "sing-box.service.d")
-		os.MkdirAll(dir, 0o755)
-		os.WriteFile(filepath.Join(dir, "limits.conf"), []byte("[Service]\nLimitNOFILE=1000000\nLimitNPROC=100000\n"), 0o644)
+		if err := writeFileAtomicSys(filepath.Join(dir, "limits.conf"), []byte("[Service]\nLimitNOFILE=1000000\nLimitNPROC=100000\n"), 0o644); err != nil {
+			a.warnf("写入 systemd limits drop-in 失败：%v，文件上限可能不生效", err)
+		}
 	}
 	if strings.Contains(cmdOut("sysctl", "net.ipv4.tcp_congestion_control"), "bbr") {
 		a.logf("BBR 已启用")
@@ -373,7 +537,8 @@ func sha256File(path string) string {
 }
 
 // githubAssetDigest 取 GitHub release 资产的官方 digest（sha256:...），
-// tag 为 "vX.Y.Z" 或 "latest"。取不到返回空（调用方明确警告后降级校验）。
+// tag 为 "vX.Y.Z" 或 "latest"。取不到/格式非法返回空，调用方
+// downloadBinarySHA 对空哈希 fail-closed 拒绝下载，不降级。
 var assetDigestCache = map[string]string{}
 
 func githubAssetDigest(repo, tag, asset string) string {
@@ -386,7 +551,7 @@ func githubAssetDigest(repo, tag, asset string) string {
 		api = "https://api.github.com/repos/" + repo + "/releases/latest"
 	}
 	digest := ""
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := secureHTTPClient(15 * time.Second)
 	if resp, err := client.Get(api); err == nil {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		resp.Body.Close()
@@ -400,7 +565,9 @@ func githubAssetDigest(repo, tag, asset string) string {
 			if json.Unmarshal(body, &rel) == nil {
 				for _, as := range rel.Assets {
 					if as.Name == asset {
-						digest = strings.TrimPrefix(as.Digest, "sha256:")
+						if d := strings.TrimPrefix(as.Digest, "sha256:"); isSHA256Hex(d) {
+							digest = strings.ToLower(d)
+						}
 					}
 				}
 			}
@@ -410,15 +577,27 @@ func githubAssetDigest(repo, tag, asset string) string {
 	return digest
 }
 
+// downloadBinary 无哈希版本已废弃：保留签名但 fail-closed 恒失败，
+// 所有下载必须走 downloadBinarySHA 并提供上游 SHA256。
 func (a *app) downloadBinary(url, dest string, verify func(string) bool) bool {
 	return a.downloadBinarySHA(url, dest, verify, "")
 }
 
-// downloadBinarySHA：expectedSHA 非空时先验哈希再 chmod/执行校验，
-// 镜像只作传输不作信任源；为空（上游校验和取不到）明确警告后降级为
-// 格式/--version 校验。
+// downloadBinarySHA fail-closed：expectedSHA 缺失/格式非法即拒绝下载
+// 与执行（不再警告降级）；哈希先于 chmod/执行校验，镜像只作传输
+// 不作信任源。tmp 为同目录随机名，rename 原子替换（运行中二进制
+// 不触发 ETXTBSY）。
 func (a *app) downloadBinarySHA(url, dest string, verify func(string) bool, expectedSHA string) bool {
 	if url == "" || dest == "" {
+		return false
+	}
+	if u, err := neturl.Parse(url); err != nil || (u.Scheme != "https" && u.Scheme != "http") {
+		a.errf("下载地址非法，拒绝下载：%s", url)
+		return false
+	}
+	if !isSHA256Hex(expectedSHA) {
+		a.errf("未取得上游 SHA256 校验和（%s），拒绝下载/执行未验证内容（fail-closed，不降级）", url)
+		a.fixf("检查网络与 GitHub API 可达性（API 限流/镜像异常都会取不到 digest 或 SHA256SUMS），稍后重试；或手动从上游下载并核对 SHA256 后放到 %s", dest)
 		return false
 	}
 	if verify == nil {
@@ -427,12 +606,13 @@ func (a *app) downloadBinarySHA(url, dest string, verify func(string) bool, expe
 			return err == nil && st.Size() > 0
 		}
 	}
-	if expectedSHA == "" {
-		a.warnf("未取得上游 SHA256 校验和（%s），本次仅做格式/可执行校验，镜像内容未经哈希验证", url)
-	}
 	urls := mirrorURLs(url)
-	os.MkdirAll(filepath.Dir(dest), 0o755)
-	tmp := fmt.Sprintf("%s.tmp.%d", dest, os.Getpid())
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		a.errf("创建下载目录失败 %s：%v", filepath.Dir(dest), err)
+		return false
+	}
+	tmp := atomicTmpPath(dest)
+	defer os.Remove(tmp)
 	for i, u := range urls {
 		if i > 0 {
 			a.warnf("直连下载失败，改试镜像：%s", u)
@@ -441,27 +621,33 @@ func (a *app) downloadBinarySHA(url, dest string, verify func(string) bool, expe
 		if !a.httpDownload(u, tmp) {
 			continue
 		}
-		if expectedSHA != "" && !strings.EqualFold(sha256File(tmp), expectedSHA) {
+		if !strings.EqualFold(sha256File(tmp), expectedSHA) {
 			a.warnf("SHA256 校验不通过，已丢弃该来源：%s", u)
 			continue
 		}
-		os.Chmod(tmp, 0o755)
+		if err := os.Chmod(tmp, 0o755); err != nil {
+			a.warnf("下载文件 chmod 失败：%v", err)
+			continue
+		}
 		if verify(tmp) {
-			if os.Rename(tmp, dest) == nil {
+			if err := os.Rename(tmp, dest); err == nil {
+				syncDir(filepath.Dir(dest))
 				return true
+			} else {
+				a.warnf("下载文件落盘失败 %s -> %s：%v", tmp, dest, err)
 			}
 		}
 		a.warnf("下载校验失败：%s", u)
 	}
-	os.Remove(tmp)
 	return false
 }
 func (a *app) httpDownload(url, dest string) bool {
+	const maxDownload = 64 << 20
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
 			time.Sleep(2 * time.Second)
 		}
-		client := &http.Client{Timeout: 300 * time.Second}
+		client := secureHTTPClient(300 * time.Second)
 		resp, err := client.Get(url)
 		if err != nil {
 			continue
@@ -470,16 +656,28 @@ func (a *app) httpDownload(url, dest string) bool {
 			resp.Body.Close()
 			continue
 		}
-		f, err := os.Create(dest)
+		if strings.HasPrefix(url, "https://") && resp.Request != nil && resp.Request.URL.Scheme != "https" {
+			resp.Body.Close()
+			return false // 降级重定向（CheckRedirect 已拦，双保险）
+		}
+		if resp.ContentLength > maxDownload {
+			resp.Body.Close()
+			return false
+		}
+		f, err := os.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
 		if err != nil {
 			resp.Body.Close()
 			return false
 		}
-		var n int64
-		n, err = io.Copy(f, io.LimitReader(resp.Body, (64<<20)+1))
+		n, err := io.Copy(f, io.LimitReader(resp.Body, maxDownload+1))
 		resp.Body.Close()
-		f.Close()
-		if err == nil && n > 64<<20 {
+		if err == nil {
+			err = f.Sync()
+		}
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err == nil && n > maxDownload {
 			os.Remove(dest)
 			return false // 超 64MB 上限，异常源防填盘
 		}
@@ -506,6 +704,9 @@ func verifyTarGz(p string) bool {
 func verifyExecVersion(p string) bool {
 	return cmdOK(p, "--version")
 }
+
+// maxSingboxBinSize tar 解压后 sing-box 二进制大小上限（防解压炸弹填盘）
+const maxSingboxBinSize = 128 << 20
 
 func (a *app) installSingboxTar(version, workDir string) bool {
 	suffix := ""
@@ -535,14 +736,52 @@ func (a *app) installSingboxTar(version, workDir string) bool {
 		if hdr.Name != base+"/sing-box" || hdr.Typeflag != tar.TypeReg {
 			continue
 		}
-		os.MkdirAll(filepath.Dir(a.binPath), 0o755)
-		out, err := os.OpenFile(a.binPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
-		if err != nil {
+		if hdr.Size <= 0 || hdr.Size > maxSingboxBinSize {
+			a.errf("sing-box tar 内二进制大小异常（%d 字节，上限 %d），拒绝解压", hdr.Size, maxSingboxBinSize)
 			return false
 		}
-		_, err = io.Copy(out, tr)
-		out.Close()
-		return err == nil
+		if err := os.MkdirAll(filepath.Dir(a.binPath), 0o755); err != nil {
+			a.errf("创建 sing-box 目录失败：%v", err)
+			return false
+		}
+		// 解压到同目录随机 tmp、校验可执行后原子 rename：替换运行中
+		// 二进制不触发 ETXTBSY，失败不动现有二进制。
+		tmp := atomicTmpPath(a.binPath)
+		out, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
+		if err != nil {
+			a.errf("创建 sing-box 临时文件失败：%v", err)
+			return false
+		}
+		n, err := io.Copy(out, io.LimitReader(tr, maxSingboxBinSize+1))
+		if err == nil && n > maxSingboxBinSize {
+			err = fmt.Errorf("解压后超过 %d 字节上限", maxSingboxBinSize)
+		}
+		if err == nil {
+			err = out.Chmod(0o755)
+		}
+		if err == nil {
+			err = out.Sync()
+		}
+		if cerr := out.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			os.Remove(tmp)
+			a.errf("sing-box 解压落盘失败：%v", err)
+			return false
+		}
+		if !cmdOK(tmp, "version") {
+			os.Remove(tmp)
+			a.errf("解压出的 sing-box 二进制无法执行（架构/libc 不匹配？），现有二进制未动")
+			return false
+		}
+		if err := os.Rename(tmp, a.binPath); err != nil {
+			os.Remove(tmp)
+			a.errf("sing-box 二进制替换失败 %s：%v", a.binPath, err)
+			return false
+		}
+		syncDir(filepath.Dir(a.binPath))
+		return true
 	}
 }
 
@@ -604,11 +843,10 @@ func (a *app) installSingbox(version string) bool {
 		rc = a.installSingboxTar(version, tmp)
 	}
 	if rc && (a.pkg == "deb" || a.pkg == "rpm") {
-		if data, err := os.ReadFile("/usr/bin/sing-box"); err == nil {
-			os.MkdirAll(filepath.Dir(a.binPath), 0o755)
-			if os.WriteFile(a.binPath, data, 0o755) != nil {
-				rc = false
-			}
+		// 原子 rename 拷贝（不截断运行中二进制，避免 ETXTBSY）；失败上报
+		if err := copyFileAtomicSys("/usr/bin/sing-box", a.binPath, 0o755); err != nil {
+			a.errf("拷贝 /usr/bin/sing-box 到 %s 失败：%v", a.binPath, err)
+			rc = false
 		}
 	}
 	if rc && !cmdOK(a.binPath, "version") {
@@ -642,10 +880,41 @@ func certMatchesSNI(c *x509.Certificate, sni string) bool {
 	return false
 }
 
+// certFatal 证书生成/配对失败即中止（签名保持兼容，沿用本代码库
+// errf+fixf+Exit(1) 机制，不让坏证书流进配置生成）。
+func (a *app) certFatal(what string, err error) {
+	a.errf("%s：%v", what, err)
+	a.fixf("确认 openssl 已安装且 %s/cert 可写（sb -d 或重跑 install 会装依赖），删掉 %s/cert 下残缺的 cert.pem/key.pem/cert_200.pem 后重跑 generate-config", a.configDir, a.configDir)
+	os.Exit(1)
+}
+
+var sniSafeRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]*$`)
+
+func (a *app) certSNI() string {
+	sni := strOr(a.sni, "gateway.icloud.com")
+	if !sniSafeRe.MatchString(sni) {
+		a.certFatal("SNI 含非法字符，拒绝拼进 openssl 参数", fmt.Errorf("%q", sni))
+	}
+	return sni
+}
+
+// runOpenssl 跑 openssl 并把失败输出带回（不吞错）。
+func runOpenssl(args ...string) error {
+	out, err := exec.Command("openssl", args...).CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if len(msg) > 300 {
+			msg = msg[:300]
+		}
+		return fmt.Errorf("openssl %s 失败：%v %s", strings.Join(args[:1], " "), err, msg)
+	}
+	return nil
+}
+
 func (a *app) ensureCert() (string, string) {
 	cert := filepath.Join(a.configDir, "cert/cert.pem")
 	key := filepath.Join(a.configDir, "cert/key.pem")
-	sni := strOr(a.sni, "gateway.icloud.com")
+	sni := a.certSNI()
 	c := parseCertFile(cert)
 	need := c == nil || time.Now().After(c.NotAfter) || !certMatchesSNI(c, sni)
 	if !need {
@@ -654,18 +923,42 @@ func (a *app) ensureCert() (string, string) {
 		}
 	}
 	if need {
-		exec.Command("openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", key, "-out", cert,
-			"-days", "3650", "-nodes", "-subj", "/CN="+sni).Run()
-		os.Chmod(key, 0o600)
-		os.Chmod(cert, 0o644)
+		a.ensureDirs()
+		// 先生成到随机 tmp、验配对+SNI 后再 rename，失败不 clobber 旧证书
+		tmpCert, tmpKey := atomicTmpPath(cert), atomicTmpPath(key)
+		defer os.Remove(tmpCert)
+		defer os.Remove(tmpKey)
+		if err := runOpenssl("req", "-x509", "-newkey", "rsa:2048", "-keyout", tmpKey, "-out", tmpCert,
+			"-days", "3650", "-nodes", "-subj", "/CN="+sni); err != nil {
+			a.certFatal("生成自签证书失败", err)
+		}
+		os.Chmod(tmpKey, 0o600)
+		os.Chmod(tmpCert, 0o644)
+		if _, err := tls.LoadX509KeyPair(tmpCert, tmpKey); err != nil {
+			a.certFatal("新生成的证书与私钥不配对，已中止（旧证书未动）", err)
+		}
+		if nc := parseCertFile(tmpCert); nc == nil || !certMatchesSNI(nc, sni) || time.Now().After(nc.NotAfter) {
+			a.certFatal("新生成的证书校验不通过（SNI/有效期），已中止（旧证书未动）", fmt.Errorf("CN/SAN 与 %s 不符或已过期", sni))
+		}
+		if err := os.Rename(tmpKey, key); err != nil {
+			a.certFatal("证书私钥落盘失败", err)
+		}
+		if err := os.Rename(tmpCert, cert); err != nil {
+			a.certFatal("证书落盘失败", err)
+		}
+		syncDir(filepath.Dir(cert))
 		fmt.Fprintf(a.errOut, "%s[INFO] 已生成自签证书 %s（CN=%s，客户端需 allow insecure / 跳过验证）%s\n", blue, cert, sni, nc)
+	}
+	// 存量证书也做最终配对校验，不配对不放行
+	if _, err := tls.LoadX509KeyPair(cert, key); err != nil {
+		a.certFatal("证书与私钥不配对或缺失，已中止生成", err)
 	}
 	return cert, key
 }
 func (a *app) ensureCert200() string {
 	cert200 := filepath.Join(a.configDir, "cert/cert_200.pem")
 	key := filepath.Join(a.configDir, "cert/key.pem")
-	sni := strOr(a.sni, "gateway.icloud.com")
+	sni := a.certSNI()
 	need := false
 	if c := parseCertFile(cert200); c == nil {
 		need = true
@@ -687,10 +980,31 @@ func (a *app) ensureCert200() string {
 		}
 	}
 	if need {
-		exec.Command("openssl", "req", "-x509", "-new", "-key", key, "-out", cert200,
-			"-days", "200", "-nodes", "-subj", "/CN="+sni, "-addext", "subjectAltName=DNS:"+sni).Run()
-		os.Chmod(cert200, 0o644)
+		a.ensureDirs()
+		if _, err := os.Stat(key); err != nil {
+			a.certFatal("Naive 200 天证书需要已有私钥 "+key+"，但它不存在（先生成主证书）", err)
+		}
+		tmpCert := atomicTmpPath(cert200)
+		defer os.Remove(tmpCert)
+		if err := runOpenssl("req", "-x509", "-new", "-key", key, "-out", tmpCert,
+			"-days", "200", "-nodes", "-subj", "/CN="+sni, "-addext", "subjectAltName=DNS:"+sni); err != nil {
+			a.certFatal("生成 Naive 200 天证书失败", err)
+		}
+		os.Chmod(tmpCert, 0o644)
+		if _, err := tls.LoadX509KeyPair(tmpCert, key); err != nil {
+			a.certFatal("新生成的 Naive 证书与私钥不配对，已中止（旧证书未动）", err)
+		}
+		if nc := parseCertFile(tmpCert); nc == nil || time.Until(nc.NotAfter) < 7*24*time.Hour {
+			a.certFatal("新生成的 Naive 证书校验不通过（有效期），已中止（旧证书未动）", fmt.Errorf("cert_200 有效期异常"))
+		}
+		if err := os.Rename(tmpCert, cert200); err != nil {
+			a.certFatal("Naive 证书落盘失败", err)
+		}
+		syncDir(filepath.Dir(cert200))
 		fmt.Fprintf(a.errOut, "%s[INFO] 已生成 Naive 专用 200 天自签证书 %s（SAN=%s，临期守护自动重签）%s\n", blue, cert200, sni, nc)
+	}
+	if _, err := tls.LoadX509KeyPair(cert200, key); err != nil {
+		a.certFatal("Naive 证书与私钥不配对或缺失，已中止生成", err)
 	}
 	return cert200
 }
@@ -720,15 +1034,17 @@ func certPins(certPath string) (string, string) {
 }
 
 // ---------- 防火墙 ----------
-func addIptablesRule(proto, dport string) {
-	if !lookPath("iptables") {
-		return
+// addIptablesRule 给单个后端（iptables/ip6tables）加放行规则，
+// 返回是否已放行（已有规则也算成功）；失败由调用方上报。
+func addIptablesRule(backend, proto, dport string) bool {
+	if !lookPath(backend) {
+		return false
 	}
-	if cmdOK("iptables", "-C", "INPUT", "-p", proto, "--dport", dport, "-j", "ACCEPT") {
-		return
+	if cmdOK(backend, "-C", "INPUT", "-p", proto, "--dport", dport, "-j", "ACCEPT") {
+		return true
 	}
 	line := ""
-	for _, l := range strings.Split(cmdOut("iptables", "-L", "INPUT", "--line-numbers", "-n"), "\n") {
+	for _, l := range strings.Split(cmdOut(backend, "-L", "INPUT", "--line-numbers", "-n"), "\n") {
 		if strings.Contains(l, "REJECT") || strings.Contains(l, "DROP") {
 			fields := strings.Fields(l)
 			if len(fields) > 0 {
@@ -737,26 +1053,43 @@ func addIptablesRule(proto, dport string) {
 			break
 		}
 	}
-	if line != "" {
-		if cmdOK("iptables", "-I", "INPUT", line, "-p", proto, "--dport", dport, "-j", "ACCEPT") {
-			return
-		}
+	if line != "" && cmdOK(backend, "-I", "INPUT", line, "-p", proto, "--dport", dport, "-j", "ACCEPT") {
+		return true
 	}
-	cmdOK("iptables", "-A", "INPUT", "-p", proto, "--dport", dport, "-j", "ACCEPT")
+	return cmdOK(backend, "-A", "INPUT", "-p", proto, "--dport", dport, "-j", "ACCEPT")
 }
 func (a *app) openFirewall(port, proto string) {
 	a.recordFWState(proto, port)
+	fwOK := false
 	if lookPath("ufw") && strings.Contains(cmdOut("ufw", "status"), "Status: active") {
-		cmdOK("ufw", "allow", port+"/"+proto)
-		a.infof("ufw 已放行 %s/%s", port, proto)
+		if cmdOK("ufw", "allow", port+"/"+proto) {
+			a.infof("ufw 已放行 %s/%s", port, proto)
+			fwOK = true
+		} else {
+			a.warnf("ufw 放行 %s/%s 失败，改走 iptables/ip6tables 直插", port, proto)
+		}
 	} else if lookPath("firewall-cmd") && strings.Contains(cmdOut("firewall-cmd", "--state"), "running") {
-		cmdOK("firewall-cmd", "--permanent", "--add-port="+port+"/"+proto)
-		cmdOK("firewall-cmd", "--reload")
-		a.infof("firewalld 已放行 %s/%s", port, proto)
+		if cmdOK("firewall-cmd", "--permanent", "--add-port="+port+"/"+proto) && cmdOK("firewall-cmd", "--reload") {
+			a.infof("firewalld 已放行 %s/%s", port, proto)
+			fwOK = true
+		} else {
+			a.warnf("firewalld 放行 %s/%s 失败（add-port/reload 任一失败），改走 iptables/ip6tables 直插", port, proto)
+		}
 	} else {
-		a.infof("未检测到启用中的防火墙，尝试 iptables 直插")
+		a.infof("未检测到启用中的防火墙，尝试 iptables/ip6tables 直插")
 	}
-	addIptablesRule(proto, port)
+	// iptables 与 ip6tables 同步放行（v6 入站不漏），逐后端查结果
+	v4 := addIptablesRule("iptables", proto, port)
+	v6 := addIptablesRule("ip6tables", proto, port)
+	if lookPath("iptables") && !v4 {
+		a.warnf("iptables 放行 %s/%s 失败，IPv4 入站可能被拦（手动：iptables -I INPUT -p %s --dport %s -j ACCEPT）", port, proto, proto, port)
+	}
+	if lookPath("ip6tables") && !v6 {
+		a.warnf("ip6tables 放行 %s/%s 失败，IPv6 入站可能被拦（手动：ip6tables -I INPUT -p %s --dport %s -j ACCEPT）", port, proto, proto, port)
+	}
+	if !fwOK && !v4 && !v6 {
+		a.warnf("端口 %s/%s 未能通过任何防火墙后端放行，节点可能连不通；确认云厂商安全组与本机防火墙后重跑 generate-config", port, proto)
+	}
 }
 func (a *app) openProtocolFirewall(proto string, port int) {
 	if proto == "vless-ws-tls" {
@@ -819,7 +1152,9 @@ func (a *app) setupHoppingRedirect(rng string, port int) {
 	}
 	if ok {
 		a.ensureDirs()
-		os.WriteFile(filepath.Join(a.configDir, "hy2-hopping.state"), []byte(fmt.Sprintf("%s %d\n", rng, port)), 0o644)
+		if err := writeFileAtomicSys(filepath.Join(a.configDir, "hy2-hopping.state"), []byte(fmt.Sprintf("%s %d\n", rng, port)), 0o644); err != nil {
+			a.warnf("端口跳跃状态文件写入失败：%v（规则已加，卸载/清理时可能漏删 nat 规则）", err)
+		}
 		a.logf("Hy2 端口跳跃已启用：UDP %s -> %d（nat REDIRECT，重启后需重新生成配置恢复）", rng, port)
 	} else {
 		a.warnf("端口跳跃重定向规则添加失败（无 iptables 或权限不足），跳跃端口将无法连通")
@@ -842,7 +1177,9 @@ func (a *app) ensureOpenRC() {
 	}
 	if !a.hasOpenRC() {
 		a.infof("Alpine 缺 OpenRC，安装 openrc 包...")
-		exec.Command("apk", "add", "--no-cache", "openrc").Run()
+		if err := runCmd("apk", "add", "--no-cache", "openrc"); err != nil {
+			a.warnf("apk add openrc 失败：%v", err)
+		}
 	}
 	if a.hasOpenRC() && !regexp.MustCompile(`(?m)^openrc`).MatchString(cmdOut("rc-service", "--list")) {
 		a.infof("OpenRC 未启动，强行拉起...")
@@ -867,26 +1204,64 @@ func (a *app) writeOpenRCService(name, label, cmd string) {
 }
 func (a *app) writeOpenRCServiceEnv(name, label, cmd, envFile string) {
 	svc := openrcSvcName(name)
-	os.WriteFile(filepath.Join(a.initdDir, svc), []byte(openrcDefinitionEnv(name, label, cmd, a.configDir, envFile)), 0o755)
-	os.Chmod(filepath.Join(a.initdDir, svc), 0o755)
-	cmdOK("rc-update", "add", svc, "default")
+	path := filepath.Join(a.initdDir, svc)
+	if err := writeFileAtomicSys(path, []byte(openrcDefinitionEnv(name, label, cmd, a.configDir, envFile)), 0o755); err != nil {
+		a.errf("OpenRC 服务定义落盘失败 %s：%v", path, err)
+		a.fixf("确认 %s 可写且 OpenRC 已安装（apk add openrc），修好后重跑 generate-config", a.initdDir)
+		os.Exit(1)
+	}
+	if !cmdOK("rc-update", "add", svc, "default") {
+		a.warnf("rc-update add %s default 失败，开机自启可能未注册（手动：rc-update add %s default）", svc, svc)
+	}
 	os.Remove(filepath.Join(a.configDir, "run-"+name+".sh"))
 }
+
+// waitServiceDead 停服务后验进程已死（最多约 5 秒），仍活着上报 false。
+func (a *app) waitServiceDead(name string) bool {
+	for i := 0; i < 50; i++ {
+		if !a.manualRunning(name) {
+			return true
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return !a.manualRunning(name)
+}
+
 func (a *app) openrcRemove(name string) {
 	svc := openrcSvcName(name)
+	pid := a.manualPID(name)
 	cmdOK("rc-service", svc, "stop")
-	cmdOK("rc-update", "del", svc, "default")
-	os.Remove(filepath.Join(a.initdDir, svc))
-	os.Remove(filepath.Join(a.runDir, svc+".pid"))
-	os.Remove(filepath.Join(a.configDir, "run-"+name+".sh"))
-	os.Remove(filepath.Join(a.configDir, name+".pid"))
+	if !a.waitServiceDead(name) {
+		// pidfile 进程仍活：核对 cmdline 属本服务才 SIGKILL，防 pid 复用误杀
+		if pid != "" {
+			if cmdline, err := os.ReadFile("/proc/" + pid + "/cmdline"); err == nil &&
+				(strings.Contains(string(cmdline), a.configDir) || strings.Contains(string(cmdline), svc)) {
+				if n, err := strconv.Atoi(pid); err == nil {
+					syscall.Kill(n, syscall.SIGKILL)
+				}
+			}
+		}
+		if !a.waitServiceDead(name) {
+			a.warnf("%s 停止后进程仍存活（pid %s），服务定义仍将移除，请手动确认进程已死再删 %s", svc, pid, a.configDir)
+		}
+	}
+	if !cmdOK("rc-update", "del", svc, "default") {
+		a.warnf("rc-update del %s default 失败，开机自启项可能残留", svc)
+	}
+	for _, f := range []string{filepath.Join(a.initdDir, svc), filepath.Join(a.runDir, svc+".pid"),
+		filepath.Join(a.configDir, "run-"+name+".sh"), filepath.Join(a.configDir, name+".pid")} {
+		if err := os.Remove(f); err != nil && !os.IsNotExist(err) {
+			a.warnf("移除服务文件失败 %s：%v", f, err)
+		}
+	}
 }
 func (a *app) registerService(key, label, cmd string) {
 	a.registerServiceEnv(key, label, cmd, "")
 }
 
 // registerServiceEnv：envFile 非空时以环境文件注入（Argo Token 走
-// TUNNEL_TOKEN，不进服务定义文本与进程命令行）。
+// TUNNEL_TOKEN，不进服务定义文本与进程命令行）。定义落盘失败中止，
+// enable/reload 失败上报。
 func (a *app) registerServiceEnv(key, label, cmd, envFile string) {
 	a.requireAgent()
 	if a.isAlpine() {
@@ -895,16 +1270,40 @@ func (a *app) registerServiceEnv(key, label, cmd, envFile string) {
 		return
 	}
 	unit := systemdUnitName(key)
-	os.MkdirAll(a.systemdDir, 0o755)
-	os.WriteFile(filepath.Join(a.systemdDir, unit+".service"), []byte(systemdDefinitionEnv(key, cmd, a.configDir, envFile)), 0o644)
-	cmdOK("systemctl", "daemon-reload")
-	cmdOK("systemctl", "enable", unit)
+	path := filepath.Join(a.systemdDir, unit+".service")
+	if err := writeFileAtomicSys(path, []byte(systemdDefinitionEnv(key, cmd, a.configDir, envFile)), 0o644); err != nil {
+		a.errf("systemd 服务定义落盘失败 %s：%v", path, err)
+		a.fixf("确认 %s 可写，修好后重跑 generate-config", a.systemdDir)
+		os.Exit(1)
+	}
+	if !cmdOK("systemctl", "daemon-reload") {
+		a.warnf("systemctl daemon-reload 失败，%s 新定义可能未被 systemd 读到", unit)
+	}
+	if !cmdOK("systemctl", "enable", unit) {
+		a.warnf("systemctl enable %s 失败，开机自启可能未注册（手动：systemctl enable %s）", unit, unit)
+	}
 }
 func (a *app) removeServiceUnit(unit string) {
 	cmdOK("systemctl", "stop", unit)
-	cmdOK("systemctl", "disable", unit)
-	os.Remove(filepath.Join(a.systemdDir, unit+".service"))
-	cmdOK("systemctl", "daemon-reload")
+	// 验进程已死再删 unit 文件；仍活着先 SIGKILL 再等
+	for i := 0; i < 50 && lookPath("systemctl") && cmdOK("systemctl", "is-active", "--quiet", unit); i++ {
+		if i == 20 {
+			cmdOK("systemctl", "kill", "-s", "SIGKILL", unit)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if lookPath("systemctl") && cmdOK("systemctl", "is-active", "--quiet", unit) {
+		a.warnf("%s 停止后仍在运行，unit 文件仍将移除，请手动 systemctl kill %s 确认进程已死", unit, unit)
+	}
+	if lookPath("systemctl") {
+		cmdOK("systemctl", "disable", unit)
+	}
+	if err := os.Remove(filepath.Join(a.systemdDir, unit+".service")); err != nil && !os.IsNotExist(err) {
+		a.warnf("移除 systemd unit 失败 %s：%v", filepath.Join(a.systemdDir, unit+".service"), err)
+	}
+	if lookPath("systemctl") && !cmdOK("systemctl", "daemon-reload") {
+		a.warnf("systemctl daemon-reload 失败（移除 %s 后）", unit)
+	}
 }
 func (a *app) manualRunning(name string) bool {
 	svc := openrcSvcName(name)
@@ -939,8 +1338,14 @@ func (a *app) manualStop(name, label string) {
 	svc := openrcSvcName(name)
 	pid := a.manualPID(name)
 	if _, err := os.Stat(filepath.Join(a.initdDir, svc)); err == nil && a.manualRunning(name) {
-		cmdOK("rc-service", svc, "stop")
-		a.printf("%s 已停止（pid %s）\n", label, pid)
+		if !cmdOK("rc-service", svc, "stop") {
+			a.warnf("%s 停止命令失败（rc-service %s stop）", label, svc)
+		}
+		if a.waitServiceDead(name) {
+			a.printf("%s 已停止（pid %s）\n", label, pid)
+		} else {
+			a.warnf("%s 停止后进程仍存活（pid %s），请手动 kill 后再操作", label, pid)
+		}
 	}
 }
 func (a *app) manualRestart(name, label string) bool {
@@ -990,10 +1395,19 @@ func (a *app) resolveAgentMode() {
 		if cand == "" {
 			continue
 		}
-		if st, err := os.Stat(cand); err != nil || st.Mode()&0o111 == 0 {
+		// 本机候选/PATH 二进制执行前校验：须为普通可执行文件、非
+		// world-writable（防他人可写文件被 root 执行），--version
+		// 输出须含 sb-agent 标识与版本号（不只看退出码）。
+		st, err := os.Stat(cand)
+		if err != nil || !st.Mode().IsRegular() || st.Mode()&0o111 == 0 {
 			continue
 		}
-		if !cmdOK(cand, "--version") {
+		if st.Mode()&0o002 != 0 {
+			a.warnf("跳过 world-writable 的 sb-agent 候选 %s（权限 %o），请 chmod 755 并确认来源", cand, st.Mode().Perm())
+			continue
+		}
+		verOut := strings.TrimSpace(cmdOut(cand, "--version"))
+		if !strings.Contains(verOut, "sb-agent") || versionNumRe.FindString(verOut) == "" {
 			continue
 		}
 		a.ensureDirs()
@@ -1001,8 +1415,14 @@ func (a *app) resolveAgentMode() {
 		candReal, _ := filepath.EvalSymlinks(cand)
 		destReal, _ := filepath.EvalSymlinks(dest)
 		if candReal != destReal {
-			if data, err := os.ReadFile(cand); err == nil {
-				os.WriteFile(dest, data, 0o755)
+			// 原子 rename 拷贝：替换运行中 agent 不触发 ETXTBSY，写错上报
+			if err := copyFileAtomicSys(cand, dest, 0o755); err != nil {
+				a.warnf("拷贝 sb-agent 候选 %s 到 %s 失败：%v，试下一个候选", cand, dest, err)
+				continue
+			}
+			if !strings.Contains(cmdOut(dest, "--version"), "sb-agent") {
+				a.warnf("拷贝后的 sb-agent %s 校验失败，试下一个候选", dest)
+				continue
 			}
 		}
 		a.agentBin = dest
@@ -1112,8 +1532,11 @@ func (a *app) ensureSecretFile(name string, cur *string) {
 	}
 	a.ensureDirs()
 	p := filepath.Join(a.configDir, name)
-	os.WriteFile(p, []byte(*cur), 0o600)
-	os.Chmod(p, 0o600)
+	if err := writeFileAtomicSys(p, []byte(*cur), 0o600); err != nil {
+		a.errf("写入密钥文件失败 %s：%v", p, err)
+		a.fixf("确认 %s 可写后重跑 generate-config", a.configDir)
+		os.Exit(1)
+	}
 }
 func (a *app) ensureSubscribeToken() { a.ensureSecretFile(".subscribe-token", &a.subscribeToken) }
 func (a *app) ensureStatsSecret()    { a.ensureSecretFile(".stats-secret", &a.statsSecret) }
@@ -1155,15 +1578,20 @@ func (a *app) detectArgoType(protocols string) {
 			os.Exit(1)
 		}
 		a.ensureDirs()
-		os.WriteFile(filepath.Join(a.configDir, "tunnel.json"), []byte(a.argoAuth), 0o600)
-		os.Chmod(filepath.Join(a.configDir, "tunnel.json"), 0o600)
+		if err := writeFileAtomicSys(filepath.Join(a.configDir, "tunnel.json"), []byte(a.argoAuth), 0o600); err != nil {
+			a.errf("写入 tunnel.json 失败：%v", err)
+			os.Exit(1)
+		}
 		if a.subscribeArgo == "true" {
 			a.ensureSubscribeToken()
 		}
 		yml := fmt.Sprintf("tunnel: %s\ncredentials-file: %s/tunnel.json\ningress:\n  - hostname: %s\n    service: http://127.0.0.1:%d\n  - service: http_status:404\n",
 			tunnelID, a.configDir, a.argoDomainEff, agentPort)
-		os.WriteFile(filepath.Join(a.configDir, "tunnel.yml"), []byte(yml), 0o644)
-		a.argoRuns = fmt.Sprintf("%s tunnel --edge-ip-version auto --protocol http2 --config %s/tunnel.yml run", a.cloudflaredBin(), a.configDir)
+		if err := writeFileAtomicSys(filepath.Join(a.configDir, "tunnel.yml"), []byte(yml), 0o644); err != nil {
+			a.errf("写入 tunnel.yml 失败：%v", err)
+			os.Exit(1)
+		}
+		a.argoRuns = fmt.Sprintf("%s tunnel --no-autoupdate --edge-ip-version auto --protocol http2 --config %s/tunnel.yml run", a.cloudflaredBin(), a.configDir)
 		a.infof("Argo：Json 模式，隧道域名 %s", a.argoDomainEff)
 	case vArgoToken(a.argoAuth):
 		if a.argoDomain == "" {
@@ -1173,9 +1601,11 @@ func (a *app) detectArgoType(protocols string) {
 		a.argoType, a.argoDomainEff = "token", ""
 		a.ensureDirs()
 		envPath := filepath.Join(a.configDir, ".argo-token")
-		os.WriteFile(envPath, []byte("TUNNEL_TOKEN='"+strings.ReplaceAll(a.argoAuth, "'", "'\\''")+"'\n"), 0o600)
-		os.Chmod(envPath, 0o600)
-		a.argoRuns = fmt.Sprintf("%s tunnel --edge-ip-version auto --protocol http2 run", a.cloudflaredBin())
+		if err := writeFileAtomicSys(envPath, []byte("TUNNEL_TOKEN='"+strings.ReplaceAll(a.argoAuth, "'", "'\\''")+"'\n"), 0o600); err != nil {
+			a.errf("写入 Argo Token 环境文件失败：%v", err)
+			os.Exit(1)
+		}
+		a.argoRuns = fmt.Sprintf("%s tunnel --no-autoupdate --edge-ip-version auto --protocol http2 run", a.cloudflaredBin())
 		a.infof("Argo：Token 模式，订阅走固定域名 %s（面板 ingress 请指向 http://127.0.0.1:%d），ws 走独立临时隧道", a.argoDomain, agentPort)
 	case a.argoAuth == "" && a.argoDomain == "":
 		a.argoType, a.argoDomainEff = "temp", ""
@@ -1199,9 +1629,12 @@ func (a *app) installCloudflared() bool {
 	if !a.argoTunnel {
 		return true
 	}
-	if st, err := os.Stat(a.cloudflaredBin()); err == nil && st.Mode()&0o111 != 0 {
-		a.infof("cloudflared 已安装")
-		return true
+	if st, err := os.Stat(a.cloudflaredBin()); err == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0 && st.Mode()&0o002 == 0 {
+		if strings.Contains(cmdOut(a.cloudflaredBin(), "--version"), "cloudflared") {
+			a.infof("cloudflared 已安装")
+			return true
+		}
+		a.warnf("现有 cloudflared %s 无法执行或标识不符，重新下载（哈希校验）", a.cloudflaredBin())
 	}
 	cfArch := map[string]string{"amd64": "amd64", "arm64": "arm64", "armv7": "arm", "armv6": "arm"}[a.arch]
 	if cfArch == "" {
@@ -1344,14 +1777,8 @@ func (a *app) setupSystemd() {
 		a.infof("Alpine + OpenRC：已生成 /etc/init.d/sing-box 并开机自启，安装后自动启动，sb -s 可启停")
 		return
 	}
-	_, e1 := os.Stat(filepath.Join(a.systemdDir, "sing-box.service"))
-	_, e2 := os.Stat("/lib/systemd/system/sing-box.service")
-	if e1 != nil && e2 != nil {
-		a.registerService("sing-box", "sing-box", fmt.Sprintf("%s run -c %s", a.binPath, a.configFile()))
-	} else {
-		cmdOK("systemctl", "daemon-reload")
-		cmdOK("systemctl", "enable", "sing-box")
-	}
+	// unit 已存在也刷新（覆盖 deb 包自带/旧版定义，确保参数与当前一致）
+	a.registerService("sing-box", "sing-box", fmt.Sprintf("%s run -c %s", a.binPath, a.configFile()))
 }
 func (a *app) startService() {
 	if a.isAlpine() {
@@ -1415,6 +1842,9 @@ type protoRow struct {
 func protoRows(proto map[string]*protoState) []protoRow {
 	merged := map[string]*protoRow{}
 	for key, v := range proto {
+		if v == nil {
+			v = &protoState{}
+		}
 		tag, up, down := normalizeProtoKey(key, v.Up, v.Down)
 		r := merged[tag]
 		if r == nil {
