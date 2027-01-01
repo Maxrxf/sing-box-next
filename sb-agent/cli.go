@@ -5,11 +5,14 @@ package main
 
 import (
 	"bufio"
+	"crypto/ecdh"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -19,11 +22,18 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
-const scriptVersion = "v7.15"
+const scriptVersion = "v7.16"
 const fallbackVersion = "1.14.11"
 const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
+
+// defaultTemplateSHA256 默认模板内容 pin（hex）。为空表示尚未 pin 到确切
+// commit/哈希：此时不 fail-closed 断掉现有功能，改靠模板字段白名单
+// （sanitizeTemplateData）+ 客户端 sing-box check 不过不分发兜底。
+// 一旦填入真实哈希，下载/缓存模板哈希不符即拒绝使用（回退内嵌模板）。
+const defaultTemplateSHA256 = ""
 const defaultAgentURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sb-agent-linux-{arch}"
 
 var protoNames = []string{"xtls-reality", "hysteria2", "anytls-reality", "tuic", "naive", "snell", "vless-ws-tls"}
@@ -68,46 +78,54 @@ type app struct {
 	out          io.Writer
 	errOut       io.Writer
 	// 参数（命令行 > last-args > 环境 > 默认）
-	protocols      string
-	savedProtocols string
-	ports          string
-	portMap        string
-	sni            string
-	serverIP       string // last-args/--server-ip
-	serverIPOver   string
-	hy2Obfs        string
-	hy2Hopping     string
-	hy2Up, hy2Down string
-	hy2Realm       string
-	hy2RealmURL    string
-	hy2RealmToken  string
-	hy2RealmID     string
-	hy2RealmSTUN   string
-	cdn            string
-	cdnPort        string
-	cdnHost        string
-	argo           string // ""=未表态
-	argoDomain     string
-	argoAuth       string
-	nodeName       string
-	nodeManual     bool
-	nodeForceAuto  bool
-	clientTemplate string
-	templateSource string
-	subscribe      string
-	subscribeArgo  string
-	dynamicSub     string
-	autoUpdate     string
-	stats          string
-	subscribeToken string
-	statsSecret    string
-	uuidOverride   string
-	realityPriv    string
-	realityPub     string
-	agentBinFlag   string
-	agentURL       string
-	forceConfig    bool
-	cliPortsSet    bool
+	protocols        string
+	savedProtocols   string
+	protocolIntent   string // last-args PROTOCOLS：生成意图（含被跳过的 ws），与 config 实装区分
+	portMapAligned   string // PORT_MAP 当前对齐的协议串
+	loadedPortMap    string // load/derive 后 PORT_MAP 快照（未改动才按名 remap）
+	configCorrupt    bool   // derive 发现 config 损坏：generate 必须报错而非静默新装
+	configCorruptErr string
+	derivedShortIDs  map[string]string // xtls/anytls 各自 ShortID（config 读回）
+	derivedObfsPass  string            // Hy2 混淆密码（config 读回）
+	derivedWsPath    string            // ws path（config 读回，旧 path 复用不断链）
+	ports            string
+	portMap          string
+	sni              string
+	serverIP         string // last-args/--server-ip
+	serverIPOver     string
+	hy2Obfs          string
+	hy2Hopping       string
+	hy2Up, hy2Down   string
+	hy2Realm         string
+	hy2RealmURL      string
+	hy2RealmToken    string
+	hy2RealmID       string
+	hy2RealmSTUN     string
+	cdn              string
+	cdnPort          string
+	cdnHost          string
+	argo             string // ""=未表态
+	argoDomain       string
+	argoAuth         string
+	nodeName         string
+	nodeManual       bool
+	nodeForceAuto    bool
+	clientTemplate   string
+	templateSource   string
+	subscribe        string
+	subscribeArgo    string
+	dynamicSub       string
+	autoUpdate       string
+	stats            string
+	subscribeToken   string
+	statsSecret      string
+	uuidOverride     string
+	realityPriv      string
+	realityPub       string
+	agentBinFlag     string
+	agentURL         string
+	forceConfig      bool
+	cliPortsSet      bool
 	// 运行时
 	osID, osLike, pkg, arch string
 	argoEnabled, argoTunnel bool
@@ -301,12 +319,11 @@ func vPort(s string) bool {
 func vNonempty(s string) bool { return s != "" }
 
 var (
-	domainRe    = regexp.MustCompile(`^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$`)
 	argoTokenRe = regexp.MustCompile(`^[A-Za-z0-9+/=._-]{120,250}$`)
 )
 
 func vYN(s string) bool     { return len(s) == 1 && strings.ContainsRune("YyNn", rune(s[0])) }
-func vDomain(s string) bool { return domainRe.MatchString(s) }
+func vDomain(s string) bool { return validDomainName(s) }
 func vObfs(s string) bool   { return s == "gecko" || s == "salamander" || s == "none" }
 func vChoice(max byte) func(string) bool {
 	return func(s string) bool { return len(s) == 1 && s[0] >= '0' && s[0] <= max }
@@ -317,6 +334,128 @@ func vArgoJSON(s string) bool {
 	return strings.Contains(s, `"TunnelSecret"`) && strings.Contains(s, `"TunnelID"`)
 }
 func vArgoToken(s string) bool { return argoTokenRe.MatchString(s) }
+
+// ---------- 入口字段校验 helpers ----------
+func hasControl(s string) bool {
+	return strings.ContainsFunc(s, func(r rune) bool { return unicode.IsControl(r) })
+}
+
+// validDomainName 严格域名：标签字母数字/连字符、不以连字符起止、含点、TLD 字母
+func validDomainName(s string) bool {
+	if s == "" || len(s) > 253 || hasControl(s) || strings.ContainsAny(s, " \t@#/?%_*:;\\") {
+		return false
+	}
+	labels := strings.Split(strings.TrimSuffix(s, "."), ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for i, lb := range labels {
+		if lb == "" || len(lb) > 63 || lb[0] == '-' || lb[len(lb)-1] == '-' {
+			return false
+		}
+		for _, ch := range lb {
+			if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '-') {
+				return false
+			}
+		}
+		if i == len(labels)-1 { // TLD 纯字母至少 2
+			if len(lb) < 2 {
+				return false
+			}
+			for _, ch := range lb {
+				if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z') {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func validHostOrIP(s string) bool {
+	s = strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
+	if ip := net.ParseIP(s); ip != nil {
+		return true
+	}
+	if strings.Contains(s, ":") {
+		return false // 含冒号又不是合法 IP（端口应已拆出）
+	}
+	return validDomainName(s)
+}
+
+var uuidRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+func validUUID(s string) bool { return uuidRe.MatchString(s) }
+
+// isReservedPort 本机保留口：agent 分流/ws 回源/ws metrics/统计 clash_api
+func isReservedPort(n int) bool {
+	return n == agentPort || n == argoOriginPort || n == metricsPortWS || n == statsPort
+}
+
+func validShortID(s string) bool {
+	if s == "" || len(s) > 16 || len(s)%2 != 0 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+// realityPubFromPriv 公钥恒由私钥 X25519 推导，不信任任何外部保存的公钥
+func realityPubFromPriv(priv string) string {
+	for _, enc := range []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.StdEncoding} {
+		raw, err := enc.DecodeString(priv)
+		if err != nil || len(raw) != 32 {
+			continue
+		}
+		k, err := ecdh.X25519().NewPrivateKey(raw)
+		if err != nil {
+			return ""
+		}
+		return base64.RawURLEncoding.EncodeToString(k.PublicKey().Bytes())
+	}
+	return ""
+}
+
+func validProtocolList(list string) bool {
+	if list == "" {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, p := range strings.Split(list, ",") {
+		if !isSupported(p) || seen[p] {
+			return false
+		}
+		seen[p] = true
+	}
+	return true
+}
+
+func sameProtoSet(a, b string) bool {
+	as, bs := strings.Split(a, ","), strings.Split(b, ",")
+	if len(as) != len(bs) {
+		return false
+	}
+	set := map[string]bool{}
+	for _, p := range as {
+		set[p] = true
+	}
+	for _, p := range bs {
+		if !set[p] {
+			return false
+		}
+	}
+	return true
+}
+
+func removeProto(list, name string) string {
+	var out []string
+	for _, p := range strings.Split(list, ",") {
+		if p != name {
+			out = append(out, p)
+		}
+	}
+	return strings.Join(out, ",")
+}
 
 // ---------- 协议元数据 ----------
 func protoIndex(name string) int {
@@ -462,11 +601,8 @@ func portsListValid(list, protos string) bool {
 		} else {
 			port = protoCFPorts[protoIndex(name)]
 		}
-		if port == argoOriginPort && name != "vless-ws-tls" {
-			return false
-		}
-		if port == metricsPortWS {
-			return false
+		if isReservedPort(port) {
+			return false // 18080/18081/18083/19090 为本机保留口，任何协议不得占（含 ws 占位）
 		}
 		eff[i] = port
 	}
@@ -606,6 +742,14 @@ func (a *app) parseCDN() {
 	} else {
 		a.cdnHost = raw
 	}
+	if !validHostOrIP(a.cdnHost) {
+		a.errf("CDN 优选地址非法：%s（须域名或 IP，不含空白/控制/注入字符）", a.cdnHost)
+		os.Exit(1)
+	}
+	if !vPort(a.cdnPort) {
+		a.errf("CDN 端口非法：%s（须 1-65535）", a.cdnPort)
+		os.Exit(1)
+	}
 	if a.cdnPort == "80" {
 		a.warnf("CDN_PORT=80 对 TLS 的 WS 无效，已改成 443")
 		a.cdnPort = "443"
@@ -634,7 +778,17 @@ func flagEmoji(cc string) string {
 	return b.String()
 }
 func (a *app) httpGet(url string, timeout time.Duration) string {
-	resp, err := (&http.Client{Timeout: timeout}).Get(url)
+	// 禁止 https->http 降级重定向（模板/IP 探测等不得被中间人降到明文）
+	client := &http.Client{Timeout: timeout, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("too many redirects")
+		}
+		if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+			return fmt.Errorf("https downgrade redirect rejected")
+		}
+		return nil
+	}}
+	resp, err := client.Get(url)
 	if err != nil {
 		return ""
 	}
@@ -668,7 +822,7 @@ func (a *app) detectCountry() {
 	}
 	ccRe := countryCodeRe
 	if !ccRe.MatchString(out) {
-		body := a.httpGet("http://ip-api.com/json/?fields=countryCode", 3*time.Second)
+		body := a.httpGet("https://ip-api.com/json/?fields=countryCode", 3*time.Second)
 		if m := countryJSONRe.FindStringSubmatch(body); m != nil {
 			out = m[1]
 		}
@@ -705,7 +859,7 @@ func stripFlagPrefix(s string) string {
 	return s
 }
 func urlEncodeFragment(s string) string {
-	repl := map[rune]string{' ': "%20", '#': "%23", '&': "%26", '?': "%3F", '%': "%25", '"': "%22", '<': "%3C", '>': "%3E", '\\': "%5C", '^': "%5E", '`': "%60", '{': "%7B", '|': "%7C", '}': "%7D"}
+	repl := map[rune]string{' ': "%20", '#': "%23", '&': "%26", '?': "%3F", '%': "%25", '"': "%22", '<': "%3C", '>': "%3E", '\\': "%5C", '^': "%5E", '`': "%60", '{': "%7B", '|': "%7C", '}': "%7D", '/': "%2F", '@': "%40", ':': "%3A", ';': "%3B", '=': "%3D", '+': "%2B", '$': "%24", ',': "%2C", '[': "%5B", ']': "%5D", '\'': "%27", '(': "%28", ')': "%29", '*': "%2A", '!': "%21"}
 	var b strings.Builder
 	for _, ch := range s {
 		if r, ok := repl[ch]; ok {
@@ -743,9 +897,12 @@ func (a *app) resolveNodeName() {
 
 // ---------- 参数记忆 / 状态反推 ----------
 // lastArgFields：last-args 键 -> 字段指针单表（只存不可反推项，与
-// saveLastArgs 写入的键一一对应；协议/端口/凭证等从 conf/config.json 反推）。
+// saveLastArgs 写入的键一一对应；端口/凭证等从 conf/config.json 反推。
+// PROTOCOLS 存生成意图：ws 因 Argo 关被跳过时 config 里没有它，靠意图
+// 区分"选了但跳过"与"子集没选"，derive 以 config 为准、仅按意图补 ws）。
 func (a *app) lastArgFields() map[string]*string {
 	return map[string]*string{
+		"PROTOCOLS": &a.protocolIntent,
 		"SERVER_IP": &a.serverIP, "HY2_HOPPING": &a.hy2Hopping, "PORT_MAP": &a.portMap,
 		"CDN": &a.cdn, "CDN_PORT": &a.cdnPort, "ARGO": &a.argo, "ARGO_DOMAIN": &a.argoDomain,
 		"ARGO_AUTH": &a.argoAuth, "NODE_NAME": &a.nodeName,
@@ -787,6 +944,8 @@ func parseShellValue(v string) string {
 
 func (a *app) loadLastArgsFile(path string) {
 	a.portMapCanon = false // PORT_MAP 从文件重读，恢复文件内对齐顺序待 derive 重排
+	a.portMapAligned = ""
+	a.protocolIntent = ""
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return
@@ -802,7 +961,12 @@ func (a *app) loadLastArgsFile(path string) {
 		if _, ok := fields[m[1]]; !ok {
 			continue
 		}
-		vals[m[1]] = parseShellValue(m[2])
+		v := parseShellValue(m[2])
+		if hasControl(v) {
+			a.warnf("last-args %s 含控制字符，已忽略该项", m[1])
+			continue
+		}
+		vals[m[1]] = v
 		if m[1] == "ARGO" {
 			hasArgo = true
 		}
@@ -818,7 +982,18 @@ func (a *app) loadLastArgsFile(path string) {
 	if a.argo == "" && a.argoAuth != "" {
 		a.argo = "true"
 	}
-	a.savedProtocols = a.protocols
+	if a.protocolIntent != "" && !validProtocolList(a.protocolIntent) {
+		a.warnf("last-args PROTOCOLS 非法（%s），已忽略，协议以 config 为准", a.protocolIntent)
+		a.protocolIntent = ""
+	}
+	if a.protocolIntent != "" {
+		a.protocols = a.protocolIntent
+		a.savedProtocols = a.protocolIntent
+		a.portMapAligned = a.protocolIntent // PORT_MAP 与意图同序落盘
+	} else {
+		a.savedProtocols = a.protocols
+	}
+	a.loadedPortMap = a.portMap
 	if a.nodeName == "sing-box" {
 		a.nodeName = ""
 	}
@@ -827,7 +1002,8 @@ func (a *app) loadLastArgsFile(path string) {
 
 func (a *app) ensureDirs() {
 	for _, d := range []string{"conf", "sub", "cert", "log"} {
-		os.MkdirAll(filepath.Join(a.configDir, d), 0o755)
+		os.MkdirAll(filepath.Join(a.configDir, d), 0o700)
+		os.Chmod(filepath.Join(a.configDir, d), 0o700)
 	}
 	// 日志可能含 ws path（UUID）等，目录与已有日志收紧到仅 root
 	os.Chmod(filepath.Join(a.configDir, "log"), 0o700)
@@ -838,18 +1014,29 @@ func (a *app) ensureDirs() {
 	}
 }
 
-// deriveStateFromConfig 配置即状态：从 conf/config.json 反推（等价 v6.39 bash+jq）
+// deriveStateFromConfig 配置即状态：从 conf/config.json 反推（等价 v6.39 bash+jq）。
+// config 存在但损坏时置 configCorrupt 标记（不静默当新装），generate 检查后报错。
+// 协议以 config 实装为准；仅当 last-args PROTOCOLS 意图比 config 多一个
+// vless-ws-tls（Argo 关被跳过）时按意图补回 ws，子集安装不复活协议/端口。
 func (a *app) deriveStateFromConfig() {
+	a.configCorrupt, a.configCorruptErr = false, ""
+	a.derivedShortIDs = map[string]string{}
+	a.derivedObfsPass, a.derivedWsPath = "", ""
 	data, err := os.ReadFile(a.configFile())
 	if err != nil {
+		if !os.IsNotExist(err) {
+			a.configCorrupt, a.configCorruptErr = true, err.Error()
+		}
 		return
 	}
 	var root map[string]any
-	if json.Unmarshal(data, &root) != nil {
+	if err := json.Unmarshal(data, &root); err != nil {
+		a.configCorrupt, a.configCorruptErr = true, "JSON 解析失败: "+err.Error()
 		return
 	}
 	inbounds, _ := root["inbounds"].([]any)
 	if len(inbounds) == 0 {
+		a.configCorrupt, a.configCorruptErr = true, "inbounds 为空或缺失"
 		return
 	}
 	var tags, ports []string
@@ -857,13 +1044,22 @@ func (a *app) deriveStateFromConfig() {
 	obfs, up, down := "", "", ""
 	realmURL, realmTok, realmID, realmSTUN := "", "", "", ""
 	hasHy2 := false
+	seenTag := map[string]bool{}
 	for _, iv := range inbounds {
 		in, _ := iv.(map[string]any)
 		tag, _ := in["tag"].(string)
+		if !isSupported(tag) || seenTag[tag] {
+			a.configCorrupt, a.configCorruptErr = true, "未知或重复的 inbound tag: "+tag
+			return
+		}
+		seenTag[tag] = true
 		tags = append(tags, tag)
 		lp, _ := in["listen_port"].(float64)
 		if tag == "vless-ws-tls" && int(lp) == argoOriginPort {
 			ports = append(ports, "")
+		} else if int(lp) < 1 || int(lp) > 65535 {
+			a.configCorrupt, a.configCorruptErr = true, tag+" listen_port 非法"
+			return
 		} else {
 			ports = append(ports, strconv.Itoa(int(lp)))
 		}
@@ -882,20 +1078,45 @@ func (a *app) deriveStateFromConfig() {
 					}
 				}
 			}
+			if uuid == "" {
+				// 纯 snell 无 users，UUID 即 psk
+				uuid, _ = in["psk"].(string)
+			}
 		}
 		tls, _ := in["tls"].(map[string]any)
-		if sni == "" && (tag == "xtls-reality" || tag == "hysteria2" || tag == "tuic") {
+		if sni == "" && (tag == "xtls-reality" || tag == "anytls-reality" || tag == "hysteria2" || tag == "tuic") {
 			sni, _ = tls["server_name"].(string)
 		}
-		if priv == "" {
-			if r, ok := tls["reality"].(map[string]any); ok {
+		if r, ok := tls["reality"].(map[string]any); ok {
+			if priv == "" {
 				priv, _ = r["private_key"].(string)
+			}
+			// ShortID 各协议独立读回（xtls/anytls 不共用）
+			switch sid := r["short_id"].(type) {
+			case []any:
+				if len(sid) > 0 {
+					if str, ok := sid[0].(string); ok && validShortID(str) {
+						a.derivedShortIDs[tag] = str
+					}
+				}
+			case string:
+				if validShortID(sid) {
+					a.derivedShortIDs[tag] = sid
+				}
+			}
+		}
+		if tag == "vless-ws-tls" {
+			if tr, ok := in["transport"].(map[string]any); ok {
+				if path, ok := tr["path"].(string); ok && validWsPath(path) {
+					a.derivedWsPath = path // 旧 path（含旧 UUID 式）复用，不断现有链
+				}
 			}
 		}
 		if tag == "hysteria2" {
 			hasHy2 = true
 			if o, ok := in["obfs"].(map[string]any); ok {
 				obfs, _ = o["type"].(string)
+				a.derivedObfsPass, _ = o["password"].(string)
 			}
 			if obfs == "" {
 				obfs = "none"
@@ -922,56 +1143,66 @@ func (a *app) deriveStateFromConfig() {
 			}
 		}
 	}
-	if len(tags) == 0 {
-		return
-	}
+	origTags := strings.Join(tags, ",")
 	// 存量 config 入站顺序可能是旧协议序（v7.15 重排序前）或字母输入序：
-	// 按协议名归一化为当前表顺序，端口随协议走；last-args PORT_MAP 与
-	// 旧顺序对齐，同步按名重排，存量端口/映射不变、节点顺序变新序。
+	// 按协议名归一化为当前表顺序，端口随协议走。
 	order := make([]int, len(tags))
 	for i := range order {
 		order[i] = i
 	}
 	sort.SliceStable(order, func(x, y int) bool {
-		ix, iy := protoIndex(tags[order[x]]), protoIndex(tags[order[y]])
-		if ix < 0 {
-			ix = len(protoNames)
-		}
-		if iy < 0 {
-			iy = len(protoNames)
-		}
-		return ix < iy
+		return protoIndex(tags[order[x]]) < protoIndex(tags[order[y]])
 	})
 	cTags := make([]string, len(tags))
 	cPorts := make([]string, len(tags))
 	for i, j := range order {
 		cTags[i], cPorts[i] = tags[j], ports[j]
 	}
-	if a.portMap != "" && !a.portMapCanon {
-		a.portMap = trimJoined(strings.Split(remapPortsFor(strings.Join(tags, ","), a.portMap, strings.Join(cTags, ",")), ","))
-		a.portMapCanon = true
-	}
 	tags, ports = cTags, cPorts
 	dProtos := strings.Join(tags, ",")
-	wsKept := hasProto(a.savedProtocols, "vless-ws-tls") && !hasProto(dProtos, "vless-ws-tls")
-	if !wsKept {
-		a.protocols = dProtos
-		a.savedProtocols = dProtos
-		dPorts := strings.Join(ports, ",")
-		if dPorts == defaultPortsFor(dProtos) {
-			a.ports = ""
-		} else {
-			a.ports = dPorts
+	final, finalPorts := dProtos, ports
+	if a.protocolIntent != "" && a.protocolIntent != dProtos &&
+		hasProto(a.protocolIntent, "vless-ws-tls") && !hasProto(dProtos, "vless-ws-tls") &&
+		sameProtoSet(removeProto(a.protocolIntent, "vless-ws-tls"), dProtos) {
+		// 意图只比实装多 ws（Argo 关跳过）：补回 ws 意图，端口按名对齐
+		final = a.protocolIntent
+		finalPorts = strings.Split(remapPortsFor(dProtos, strings.Join(ports, ","), final), ",")
+	}
+	a.protocols, a.savedProtocols = final, final
+	if dPorts := strings.Join(finalPorts, ","); dPorts == defaultPortsFor(final) {
+		a.ports = ""
+	} else {
+		a.ports = dPorts
+	}
+	// PORT_MAP 按名 remap：对齐基准为意图（新格式）或 config 原序（旧格式）
+	if a.portMap != "" && !a.portMapCanon {
+		aligned := a.portMapAligned
+		if aligned == "" {
+			aligned = origTags
+		}
+		if aligned != final {
+			a.portMap = trimJoined(strings.Split(remapPortsFor(aligned, a.portMap, final), ","))
 		}
 	}
+	a.portMapAligned, a.portMapCanon, a.loadedPortMap = final, true, a.portMap
 	if uuid != "" {
 		a.uuidOverride = uuid
+	}
+	if sni == "" && seenTag["naive"] {
+		// naive 服务端 tls 无 server_name：SNI 在 cert_200 SAN（签发时写入）
+		for _, name := range []string{"cert/cert_200.pem", "cert/cert.pem"} {
+			if c := parseCertFile(filepath.Join(a.configDir, name)); c != nil && len(c.DNSNames) > 0 {
+				sni = c.DNSNames[0]
+				break
+			}
+		}
 	}
 	if sni != "" {
 		a.sni = sni
 	}
 	if priv != "" {
 		a.realityPriv = priv
+		a.realityPub = realityPubFromPriv(priv) // 恒由私钥推导，不读 sub/sing-box.json
 	}
 	if hasHy2 {
 		if obfs != "" {
@@ -995,29 +1226,25 @@ func (a *app) deriveStateFromConfig() {
 		a.stats = "false"
 	}
 	if b, err := os.ReadFile(filepath.Join(a.configDir, ".subscribe-token")); err == nil && len(b) > 0 {
-		a.subscribeToken = string(b)
+		a.subscribeToken = strings.TrimSpace(string(b))
 	}
 	if b, err := os.ReadFile(filepath.Join(a.configDir, ".stats-secret")); err == nil && len(b) > 0 {
-		a.statsSecret = string(b)
+		a.statsSecret = strings.TrimSpace(string(b))
 	}
-	if data, err := os.ReadFile(filepath.Join(a.configDir, "sub/sing-box.json")); err == nil {
-		var client map[string]any
-		if json.Unmarshal(data, &client) == nil {
-			if outs, ok := client["outbounds"].([]any); ok {
-				for _, ov := range outs {
-					o, _ := ov.(map[string]any)
-					if tls, ok := o["tls"].(map[string]any); ok {
-						if r, ok := tls["reality"].(map[string]any); ok {
-							if pub, ok := r["public_key"].(string); ok && pub != "" {
-								a.realityPub = pub
-								break
-							}
-						}
-					}
-				}
-			}
+}
+
+// validWsPath ws path 格式：/xxx-vless（后缀兼容 main watcher 按 config 读 path）
+func validWsPath(p string) bool {
+	if !strings.HasPrefix(p, "/") || !strings.HasSuffix(p, "-vless") || len(p) > 128 || hasControl(p) {
+		return false
+	}
+	for _, ch := range p[1:] {
+		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' ||
+			ch == '-' || ch == '_' || ch == '.' || ch == '~') {
+			return false
 		}
 	}
+	return len(p) > len("/-vless")
 }
 
 func shellQuote(s string) string {
@@ -1027,44 +1254,67 @@ func shellQuote(s string) string {
 func (a *app) saveLastArgs() {
 	os.MkdirAll(filepath.Join(a.configDir, "conf"), 0o755)
 	var b strings.Builder
-	b.WriteString("# sing-box 最小状态（自动生成；协议/端口/凭证等从 conf/config.json 反推，此文件只存不可反推项，含 Argo 凭据勿外传）\n")
+	b.WriteString("# sing-box 最小状态（自动生成；端口/凭证等从 conf/config.json 反推，PROTOCOLS 存生成意图，此文件只存不可反推项，含 Argo 凭据勿外传）\n")
 	sip := a.serverIP
 	if sip == "" {
 		sip = a.genServerIP
 	}
-	// quote=单引号转义（值可能含空格/特殊字符）；always=空也写（带默认值）
+	if net.ParseIP(strings.Trim(sip, "[]")) == nil {
+		sip = "" // 占位符/非法 IP 不落盘，下次重新探测
+	} else {
+		sip = net.ParseIP(strings.Trim(sip, "[]")).String()
+	}
+	intent := a.protocolIntent
+	if len(a.protosArr) > 0 {
+		intent = strings.Join(a.protosArr, ",")
+	} else if validProtocolList(a.protocols) {
+		intent = a.protocols
+	}
+	if !validProtocolList(intent) {
+		intent = ""
+	}
+	// 所有值一律 shellQuote（load 的 parseShellValue 兼容带引号/裸值旧格式）；
+	// always=空也写（带默认值）。含控制字符的值拒绝落盘（防换行注入伪造行）。
 	rows := []struct {
 		key, val string
-		quote    bool
 		always   bool
 	}{
-		{"SERVER_IP", sip, false, false},
-		{"HY2_HOPPING", a.hy2Hopping, false, false},
-		{"PORT_MAP", a.portMap, false, false},
-		{"CDN", a.cdn, false, false},
-		{"CDN_PORT", a.cdnPort, false, false},
-		{"SUBSCRIBE", strOr(a.subscribe, "true"), false, true},
-		{"SUBSCRIBE_ARGO", strOr(a.subscribeArgo, "true"), false, true},
-		{"DYNAMIC_SUB", strOr(a.dynamicSub, "false"), false, true},
-		{"AUTO_UPDATE", strOr(a.autoUpdate, "false"), false, true},
-		{"ARGO", strOr(a.argo, "false"), false, true},
-		{"ARGO_DOMAIN", a.argoDomain, false, false},
-		{"ARGO_AUTH", a.argoAuth, true, false},
-		{"NODE_NAME", a.nodeName, true, false},
-		{"AGENT_URL", a.agentURL, true, false},
-		{"CLIENT_TEMPLATE", a.clientTemplate, true, false},
+		{"PROTOCOLS", intent, false},
+		{"SERVER_IP", sip, false},
+		{"HY2_HOPPING", a.hy2Hopping, false},
+		{"PORT_MAP", a.portMap, false},
+		{"CDN", a.cdn, false},
+		{"CDN_PORT", a.cdnPort, false},
+		{"SUBSCRIBE", strOr(a.subscribe, "true"), true},
+		{"SUBSCRIBE_ARGO", strOr(a.subscribeArgo, "true"), true},
+		{"DYNAMIC_SUB", strOr(a.dynamicSub, "false"), true},
+		{"AUTO_UPDATE", strOr(a.autoUpdate, "false"), true},
+		{"ARGO", strOr(a.argo, "false"), true},
+		{"ARGO_DOMAIN", a.argoDomain, false},
+		{"ARGO_AUTH", a.argoAuth, false},
+		{"NODE_NAME", a.nodeName, false},
+		{"AGENT_URL", a.agentURL, false},
+		{"CLIENT_TEMPLATE", a.clientTemplate, false},
 	}
 	for _, r := range rows {
 		if r.val == "" && !r.always {
 			continue
 		}
-		v := r.val
-		if r.quote {
-			v = shellQuote(v)
+		if hasControl(r.val) {
+			a.warnf("last-args %s 含控制字符，拒绝保存该项", r.key)
+			continue
 		}
-		fmt.Fprintf(&b, "%s=%s\n", r.key, v)
+		fmt.Fprintf(&b, "%s=%s\n", r.key, shellQuote(r.val))
 	}
-	os.WriteFile(filepath.Join(a.configDir, "conf/last-args.conf"), []byte(b.String()), 0o600)
+	dst := filepath.Join(a.configDir, "conf/last-args.conf")
+	tmp := dst + ".tmp"
+	if os.WriteFile(tmp, []byte(b.String()), 0o600) == nil {
+		os.Rename(tmp, dst)
+	}
+	if intent != "" {
+		a.protocolIntent = intent
+		a.portMapAligned, a.loadedPortMap = intent, a.portMap
+	}
 }
 func strOr(s, def string) string {
 	if s == "" {
