@@ -1,7 +1,5 @@
 package main
 
-// 主菜单：状态行（协议数/隧道域名/流量/版本）与菜单分发。
-
 import (
 	"encoding/json"
 	"errors"
@@ -14,6 +12,8 @@ import (
 	"syscall"
 	"time"
 )
+
+// 主菜单：状态行（协议数/隧道域名/流量/版本）与菜单分发。
 
 func isTTY(f *os.File) bool {
 	st, err := f.Stat()
