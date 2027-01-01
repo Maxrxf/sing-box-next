@@ -672,10 +672,7 @@ func (a *app) openFirewall(port, proto string) {
 }
 func (a *app) openProtocolFirewall(proto string, port int) {
 	if proto == "vless-ws-tls" {
-		if a.cdnHost != "" && !a.argoEnabled { // Argo 模式 ws 只听回环，优选地址不占公网端口
-			a.openFirewall(strconv.Itoa(port), "tcp")
-		}
-		return
+		return // ws 只走 Argo 回环 18081，不占公网端口、不开防火墙
 	}
 	switch protoTransports[protoIndex(proto)] {
 	case "tcp":
