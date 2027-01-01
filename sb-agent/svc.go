@@ -54,6 +54,12 @@ func svcQuoteArg(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+// isEscapedQuote cmd[i:] 是否为 '\” 转义序列（一个字面单引号）
+func isEscapedQuote(cmd string, i int) bool {
+	return i+3 < len(cmd) && cmd[i] == '\'' && cmd[i+1] == '\\' &&
+		cmd[i+2] == '\'' && cmd[i+3] == '\''
+}
+
 // splitSvcCmd 按空格拆 argv，单引号段（含 '\” 转义）并入当前参数；
 // 双引号/反斜杠按字面字符保留（渲染层再转义），不做 shell 求值。
 func splitSvcCmd(cmd string) []string {
@@ -73,7 +79,7 @@ func splitSvcCmd(cmd string) []string {
 		case c == ' ' || c == '\t':
 			flush()
 			i++
-		case c == '\'' && i+3 < len(cmd) && cmd[i+1] == '\\' && cmd[i+2] == '\'' && cmd[i+3] == '\'':
+		case isEscapedQuote(cmd, i):
 			// '\'' 序列 = 一个字面单引号（svcQuoteArg 转义形）
 			inArg = true
 			cur.WriteByte('\'')
@@ -83,8 +89,7 @@ func splitSvcCmd(cmd string) []string {
 			i++
 			for i < len(cmd) {
 				// 引号段内 '\'' 序列 = 字面单引号，段继续
-				if i+3 < len(cmd) && cmd[i] == '\'' && cmd[i+1] == '\\' &&
-					cmd[i+2] == '\'' && cmd[i+3] == '\'' {
+				if isEscapedQuote(cmd, i) {
 					cur.WriteByte('\'')
 					i += 4
 					continue
@@ -123,14 +128,14 @@ func openrcDQuoteEscape(s string) string {
 	return strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`, "`", "\\`").Replace(s)
 }
 
-func openrcDefinition(key, label, cmd, configDir string) string {
-	return openrcDefinitionEnv(key, label, cmd, configDir, "")
+// svcArgv openrc/systemd 共用：注入 --no-autoupdate 后拆 argv
+func svcArgv(cmd string) []string {
+	return splitSvcCmd(ensureNoAutoupdate(cmd))
 }
 
 func openrcDefinitionEnv(key, label, cmd, configDir, envFile string) string {
-	cmd = ensureNoAutoupdate(cmd)
 	svc := openrcSvcName(key)
-	argv := splitSvcCmd(cmd)
+	argv := svcArgv(cmd)
 	bin, args := "", ""
 	if len(argv) > 0 {
 		bin = argv[0]
@@ -206,14 +211,9 @@ func systemdArg(s string) string {
 	return b.String()
 }
 
-// systemdDefinition：描述与加固参数按 key 模板化
-func systemdDefinition(key, cmd, configDir string) string {
-	return systemdDefinitionEnv(key, cmd, configDir, "")
-}
-
+// systemdDefinitionEnv：描述与加固参数按 key 模板化
 func systemdDefinitionEnv(key, cmd, configDir, envFile string) string {
-	cmd = ensureNoAutoupdate(cmd)
-	argv := splitSvcCmd(cmd)
+	argv := svcArgv(cmd)
 	quoted := make([]string, 0, len(argv))
 	for _, a := range argv {
 		quoted = append(quoted, systemdArg(a))
