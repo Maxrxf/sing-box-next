@@ -8,14 +8,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
-
-var obfsPassRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 // 生成编排：generate-config 全流程（凭证/证书准备、事务暂存、check 后原子提交）。
 // 核心产物由 inbound.go 等逻辑在进程内直接生成。
@@ -130,14 +127,13 @@ func (a *app) prepareClientTemplate() bool {
 				return false
 			}
 			if err := writeFileAtomicSys(cache, data, 0o600); err != nil {
-				a.warnf("客户端模板缓存写入失败（本次仍用新拉模板）：%v", err)
+				a.warnf("客户端模板缓存写入失败（下次重新拉取）：%v", err)
 			} else if err := writeFileAtomicSys(cacheSrc, []byte(defaultTemplateURL), 0o600); err != nil {
-				a.warnf("客户端模板缓存来源写入失败（下次将重新拉取）：%v", err)
+				a.warnf("客户端模板缓存写入失败（下次重新拉取）：%v", err)
 			}
 			a.templateSource = "默认模板 Maxrxf/client_template（已缓存到 client-template.json）"
 			return true
 		}
-		a.warnf("默认客户端模板不可用，改走缓存/内嵌模板")
 	}
 	if _, err := os.Stat(cache); err == nil {
 		src, _ := os.ReadFile(cacheSrc)
@@ -148,14 +144,12 @@ func (a *app) prepareClientTemplate() bool {
 		}
 	}
 	if data, err := os.ReadFile(cache); err == nil && validateTemplateData(data) {
-		a.warnf("默认客户端模板拉取失败，改用缓存模板 conf/client-template.json")
 		if !writeOut(data) {
 			return false
 		}
 		a.templateSource = "缓存模板 client-template.json（默认模板拉取失败）"
 		return true
 	}
-	a.warnf("默认客户端模板拉取失败且无可用缓存，改用脚本内嵌 Maxrxf 模板")
 	if !writeOut([]byte(embeddedTemplate)) {
 		return false
 	}
@@ -251,7 +245,7 @@ func (a *app) seedStaging(stage string) error {
 	for _, rel := range []string{
 		"cert/cert.pem", "cert/key.pem", "cert/cert_200.pem",
 		"conf/client-template.json", ".client-template-source",
-		".argo-token",
+		".argo-token", ".warp.json",
 	} {
 		data, err := os.ReadFile(a.join(rel))
 		if err != nil {
@@ -292,6 +286,7 @@ func (a *app) commitStagedLocked(st *genStaging) error {
 		{"tunnel.json", 0o600, false, false},
 		{"tunnel.yml", 0o644, false, true},
 		{".argo-token", 0o600, true, false},
+		{".warp.json", 0o600, false, false}, // WARP 账号 check 后才落盘，关 WARP 不删存量
 		{"conf/client-template.json", 0o600, true, false},
 		{".client-template-source", 0o600, true, false},
 	} {
@@ -359,8 +354,9 @@ func (a *app) printCheckOut(out []byte, alsoLog bool) {
 
 // checkGeneratedOutputs 落盘前在临时目录校验 server+client（事务化：
 // server check 不过不写 config/subscription/info/last-args，旧文件原样保留）。
-// 返回 client 是否分发；client check 不过只警告，仍分发。
-func (a *app) checkGeneratedOutputs() bool {
+// 返回 (client 是否分发, 是否全成)：client 生成失败不分发且计失败；
+// client check 不过仍分发但计失败，不再只警告后报完成。
+func (a *app) checkGeneratedOutputs() (bool, bool) {
 	if !cmdOK(a.binPath, "version") {
 		a.verifySingboxBin()
 		a.genFatal("重跑 install 修复二进制后重跑 generate-config（凭证沿用）；或 sb -v 更新 sing-box",
@@ -386,7 +382,6 @@ func (a *app) checkGeneratedOutputs() bool {
 		os.RemoveAll(a.genTmp)
 		exitNow(1)
 	}
-	a.logf("服务端配置校验通过（sing-box check）")
 	clientTmp := filepath.Join(a.genTmp, "sing-box.json")
 	if _, err := os.Stat(clientTmp); err != nil {
 		if a.clientTemplate != "" {
@@ -394,15 +389,14 @@ func (a *app) checkGeneratedOutputs() bool {
 			a.fatalf("", "客户端配置生成失败（自定义模板 %s）：现有服务端配置与旧 sing-box.json 均未改动；修好模板后重跑 generate-config 即可", a.clientTemplate)
 		}
 		a.warnf("客户端配置生成失败，旧 sing-box.json（如有）保留未动；服务端配置不受影响")
-		return false
+		return false, false
 	}
 	if out, ok := a.checkConfig(clientTmp); !ok {
 		a.warnf("客户端配置校验未通过，仍分发新 sing-box.json；sing-box check 输出：")
 		a.printCheckOut(out, false)
-		return true
+		return true, false
 	}
-	a.logf("客户端配置校验通过（sing-box check）")
-	return true
+	return true, true
 }
 
 // writeGeneratedOutputs check 通过后持 state 锁一次性落盘：
@@ -413,8 +407,8 @@ func (a *app) checkGeneratedOutputs() bool {
 // 不堵守护采样与 watcher。落盘任一步失败报错退出、不报成功，
 // 防火墙等后续副作用也不执行；已落盘部分重跑 generate-config
 // 可自愈。防火墙/清 hopping 在锁外（iptables 慢，不占 state 锁）。
-func (a *app) writeGeneratedOutputs() {
-	clientOK := a.checkGeneratedOutputs()
+func (a *app) writeGeneratedOutputs() bool {
+	clientDist, ok := a.checkGeneratedOutputs()
 	a.ensureDirs()
 	// generate 是用户显式操作，state 锁多等一会（守护持锁段都
 	// 很短）；超时仍拿不到则中止且不写任何文件。
@@ -431,11 +425,13 @@ func (a *app) writeGeneratedOutputs() {
 		exitNow(1)
 	}
 	// 校验全过后才备份旧配置并一次性落盘（config/sub/info/client/last-args）
+	a.genBackup = ""
 	if data, err := os.ReadFile(a.configFile()); err == nil {
 		bak := a.configFile() + ".bak." + time.Now().Format("20060102150405")
 		if err := writeFileAtomicSys(bak, data, 0o600); err != nil {
 			fail("旧配置备份落盘失败（%s）：%v，未覆盖现有配置", bak, err)
 		}
+		a.genBackup = bak // 启动 FATAL 时 startService 据此回滚
 		if baks := a.sortedBackups(); len(baks) > 1 {
 			for _, old := range baks[1:] {
 				if err := os.Remove(old); err != nil {
@@ -443,7 +439,6 @@ func (a *app) writeGeneratedOutputs() {
 				}
 			}
 		}
-		a.warnf("旧配置已备份（只保留最近 1 个）")
 	}
 	// 暂存副作用（cert/tunnel/token/secret/模板缓存）先于 config
 	// 提交：新 config 引用的证书路径内容先到位
@@ -466,13 +461,12 @@ func (a *app) writeGeneratedOutputs() {
 	if !a.installTmpFile600("info.txt", a.subInfoFile()) {
 		fail("节点信息落盘失败：%s/sub/subscription-info.txt", a.configDir)
 	}
-	if clientOK {
+	if clientDist {
 		if !a.installTmpFile600("sing-box.json", a.clientConfigFile()) {
 			fail("客户端配置落盘失败：%s/sub/sing-box.json（服务端配置已落盘）", a.configDir)
 		}
-		a.logf("已生成完整客户端配置 %s/sub/sing-box.json（模板来源：%s）", a.configDir, a.templateSource)
 	}
-	a.saveLastArgs()
+	ok = a.saveLastArgs() && ok
 	// 旧版临时域名状态文件清理也后移到落盘段（check 失败不动状态）
 	os.Remove(a.argoTempDomainFile())
 	os.Remove(a.argoSubTempDomainFile())
@@ -483,23 +477,23 @@ func (a *app) writeGeneratedOutputs() {
 	for _, logFile := range logRotateFiles {
 		rotateLogFile(logFile(a.paths))
 	}
-	a.clearHoppingRedirect()
+	ok = a.clearHoppingRedirect() && ok
 	for i, proto := range a.protosArr {
 		if proto == "vless-ws-tls" && !a.wsEnabled {
 			continue
 		}
 		if i < len(a.effPorts) {
-			a.openProtocolFirewall(proto, a.effPorts[i])
+			ok = a.openProtocolFirewall(proto, a.effPorts[i]) && ok
 		}
 	}
 	a.logf("已生成 %d 个协议的配置，详情见 %s/sub/subscription-info.txt", len(a.protosArr), a.configDir)
+	return ok
 }
-
-var realmIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 
 // resolveServerIP SERVER_IP：显式/保存值优先（ParseIP 校验），否则 https 探测
 // （删 http 明文回退）；探测结果也过 ParseIP，非法/失败用占位符并警告。
-func (a *app) resolveServerIP() {
+// resolveServerIP 返回链接地址是否拿到真实 IP（占位符计失败）。
+func (a *app) resolveServerIP() bool {
 	explicit := strings.TrimSpace(strOr(a.serverIPOver, a.serverIP))
 	if explicit == "SERVER_IP" {
 		explicit = ""
@@ -511,21 +505,20 @@ func (a *app) resolveServerIP() {
 		}
 		a.genServerIP = ip.String()
 		a.serverIP = a.genServerIP
-		return
+		return true
 	}
 	fetched := strings.TrimSpace(a.httpGet("https://ifconfig.me", 5*time.Second))
 	if ip := net.ParseIP(fetched); ip != nil {
 		a.genServerIP = ip.String()
 		a.serverIP = a.genServerIP
-		return
+		return true
 	}
 	a.warnf("未能探测公网 IP（https://ifconfig.me 无合法 IP 返回），链接地址暂用占位符 SERVER_IP")
 	a.fixf("sb -d 第 7 项手动填服务器 IP，或 --server-ip 指定后重跑 generate-config")
 	a.genServerIP = "SERVER_IP"
 	a.serverIP = ""
+	return false
 }
-
-var hoppingRangeRe = regexp.MustCompile(`^([0-9]+):([0-9]+)$`)
 
 // validateGenerateInputs 生成入口统一字段校验：拒空白/控制/注入字符，
 // 在任何落盘副作用前执行（SNI/UUID/域名/CDN 已在 parseCDN/节点名/realm 等）。
@@ -573,12 +566,12 @@ func (a *app) validateGenerateInputs() {
 		}
 	}
 	if a.hy2Hopping != "" {
-		m := hoppingRangeRe.FindStringSubmatch(a.hy2Hopping)
-		if m == nil {
+		loS, hiS, hopOK := hoppingParts(a.hy2Hopping)
+		if !hopOK {
 			fail("HY2_HOPPING 格式非法：%s（须 起:止 端口范围，如 20000:30000）", a.hy2Hopping)
 		}
-		lo, _ := strconv.Atoi(m[1])
-		hi, _ := strconv.Atoi(m[2])
+		lo, _ := strconv.Atoi(loS)
+		hi, _ := strconv.Atoi(hiS)
 		if lo < 1 || hi > 65535 || lo >= hi {
 			fail("HY2_HOPPING 端口范围非法：%s", a.hy2Hopping)
 		}
@@ -620,7 +613,9 @@ func (a *app) validateGenerateInputs() {
 // normalizeGenInputs 输入归一与校验 -> setupGenStage 暂存与
 // 证书/端口准备 -> buildGenParams 组 genParams -> generate ->
 // writeGeneratedOutputs（check+落盘事务）。
-func (a *app) generateConfig() {
+// generateConfig 返回生成子项是否全成（IP 占位符/client 配置/
+// last-args/防火墙/hopping 任一失败为 false），调用方聚合退出码。
+func (a *app) generateConfig() bool {
 	// genTmp 含私钥/token 暂存副本：任何 fatal（exitError 冒泡）
 	// 路径都必须清理，不滞留 /tmp。成功路径已 RemoveAll，重复无害。
 	a.genTmp = ""
@@ -629,7 +624,7 @@ func (a *app) generateConfig() {
 			os.RemoveAll(a.genTmp)
 		}
 	}()
-	a.normalizeGenInputs()
+	ok := a.normalizeGenInputs()
 	cdnPreferred := a.setupGenStage()
 	p := a.buildGenParams(cdnPreferred)
 	genErr := generate(p, a.genTmp)
@@ -637,19 +632,19 @@ func (a *app) generateConfig() {
 		a.genFatal("检查参数后重跑 generate-config；agent 过旧可 sb update-agent 更新",
 			"配置生成失败：%v", genErr)
 	}
-	a.writeGeneratedOutputs()
+	return a.writeGeneratedOutputs() && ok
 }
 
 // normalizeGenInputs generateConfig 第一段：损坏检查、默认值、
 // 协议/SNI/IP/UUID 归一与字段校验、混淆/realm/token/secret 内存准备
 // （check 通过前不落盘）。
-func (a *app) normalizeGenInputs() {
+func (a *app) normalizeGenInputs() bool {
 	if a.configCorrupt {
 		a.fatalf(fmt.Sprintf("从 %s.bak.* 备份恢复后重跑；确认要全新安装（新凭证）请先卸载或 --fresh", a.configFile()), "现有配置 %s 损坏（%s），已中止生成，未做任何改动", a.configFile(), a.configCorruptErr)
 	}
 	// 旧版临时域名状态文件清理后移到落盘段（writeGeneratedOutputs），
 	// check 失败时不动任何状态
-	a.stage = nil
+	a.stage, a.genBackup = nil, ""
 	if a.argo == triUnset {
 		a.argo = triTrue
 	}
@@ -657,14 +652,14 @@ func (a *app) normalizeGenInputs() {
 	a.genSNI = strOr(a.sni, defaultSNI)
 	a.sni = a.genSNI
 	a.parseCDN()
-	a.resolveServerIP()
+	ipOK := a.resolveServerIP()
 	a.genUUID = a.uuidOverride
 	if a.genUUID == "" {
 		a.genUUID = randUUID()
 	}
 	a.validateProtocols(protocolsStr)
 	a.validateGenerateInputs()
-	if a.derivedObfsPass != "" && obfsPassRe.MatchString(a.derivedObfsPass) {
+	if a.derivedObfsPass != "" && charsetOK(a.derivedObfsPass, "_-", 1, -1) {
 		a.genObfsPass = a.derivedObfsPass // 混淆密码从现有 config 读回复用（字符集同生成侧，防链接 query 注入）
 	} else {
 		raw := make([]byte, 18)
@@ -681,13 +676,10 @@ func (a *app) normalizeGenInputs() {
 		if a.hy2RealmID == "" {
 			a.hy2RealmID = randHex(16) // 独立随机，不用 UUID
 		}
-		if !realmIDRe.MatchString(a.hy2RealmID) {
+		if !headCharsetOK(a.hy2RealmID, "_-", 64) {
 			a.fatalf("", "HY2_REALM_ID 格式不对（1-64 字符，字母数字开头，可含 - _）：%s", a.hy2RealmID)
 		}
 		a.warnf("Hy2 Realm 已开启：经 %s 会合打洞（realm_id=%s），有公网入口时不建议用", a.hy2RealmURL, a.hy2RealmID)
-	}
-	if a.hy2Obfs != "none" {
-		a.warnf("Hy2 混淆 %s 已开启：流量不再是标准 QUIC/HTTP3，靠混淆沉默抗探测", a.hy2Obfs)
 	}
 	// token/secret 只在内存生成/沿用，check 通过后才落盘
 	// （commitStagedLocked）；check 失败旧 token 继续有效
@@ -707,6 +699,7 @@ func (a *app) normalizeGenInputs() {
 			a.fixf("释放该端口后重跑 generate-config，或 sb -d 第 11 项关闭流量统计")
 		}
 	}
+	return ipOK
 }
 
 // setupGenStage generateConfig 第二段：agent 就绪、genTmp/stage
@@ -819,7 +812,15 @@ func (a *app) buildGenParams(cdnPreferred string) *genParams {
 		StatsEnabled:  a.stats.or(false), StatsSecret: a.statsSecret, StatsPort: statsPort,
 	}
 	if a.warp.or(false) {
-		w, err := a.ensureWarp()
+		// WARP 注册/复用在暂存侧做：check 通过前新账号不落真实
+		// configDir（旧配置仍在跑时凭据不先轮换），commit 时提交。
+		var w *warpAccount
+		var err error
+		if a.stage != nil {
+			a.withStageDir(a.stage.stageDir, func() { w, err = a.ensureWarp() })
+		} else {
+			w, err = a.ensureWarp()
+		}
 		if err != nil {
 			a.genFatal("检查外网后重跑 generate-config；或 --warp false 关闭 WARP 出站",
 				"WARP 注册失败：%v", err)
@@ -828,6 +829,10 @@ func (a *app) buildGenParams(cdnPreferred string) *genParams {
 	}
 	p.Hy2Up, _ = strconv.Atoi(a.hy2Up)
 	p.Hy2Down, _ = strconv.Atoi(a.hy2Down)
+	if !vPort(strOr(a.cdnPort, "443")) {
+		a.genFatal("sb -d 改对 CDN 端口或 --cdn-port 传 1-65535 后重跑 generate-config",
+			"CDN 端口非法：%s（须 1-65535）", a.cdnPort)
+	}
 	p.CDNPort, _ = strconv.Atoi(strOr(a.cdnPort, "443"))
 	if a.genCert200 != "" {
 		// 证书内容读暂存侧新证（真实路径此时可能还是旧证，
