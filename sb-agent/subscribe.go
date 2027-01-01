@@ -461,6 +461,11 @@ func newStatsState() *statsState {
 func (d *daemon) loadStatsStateEx() (*statsState, bool) {
 	data, err := os.ReadFile(d.statsStateFile())
 	if err != nil {
+		if !os.IsNotExist(err) {
+			// 读不到的完好文件不覆盖清零：dirty=false 不落盘
+			log.Printf("流量统计状态读取失败（%v），本轮不落盘", err)
+			return newStatsState(), false
+		}
 		return newStatsState(), true
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
@@ -834,16 +839,17 @@ func sampleStats(st *statsState, data *clashConnections) {
 }
 
 func (d *daemon) statsSampleOnce() error {
-	data, err := fetchConnections(d.statsPort, d.readStateFile(d.statsSecretFile()))
-	if err != nil {
-		return err
-	}
-	// 锁只包 load-改-save：与 --once/--reset 子进程互斥，防互相覆盖累计
+	// fetch 也在锁内：锁外 fetch 旧总量后 reset 先落盘，采样再套
+	// 旧数据会误判重启把累计跳回 reset 前（reset 静默失效）。
 	lock, err := acquireStateLock(d.paths)
 	if err != nil {
 		return fmt.Errorf("统计状态锁：%w", err)
 	}
 	defer unlockFlock(lock)
+	data, err := fetchConnections(d.statsPort, d.readStateFile(d.statsSecretFile()))
+	if err != nil {
+		return err
+	}
 	st, dirty := d.loadStatsStateEx()
 	before, _ := json.Marshal(st)
 	sampleStats(st, data)
@@ -860,6 +866,11 @@ func (d *daemon) statsSampleOnce() error {
 }
 
 func (d *daemon) statsReset() error {
+	lock, err := acquireStateLock(d.paths)
+	if err != nil {
+		return fmt.Errorf("统计状态锁：%w", err)
+	}
+	defer unlockFlock(lock)
 	st := newStatsState()
 	if data, err := fetchConnections(d.statsPort, d.readStateFile(d.statsSecretFile())); err == nil {
 		st.OffsetUp = -data.UploadTotal
@@ -872,10 +883,5 @@ func (d *daemon) statsReset() error {
 			}
 		}
 	}
-	lock, err := acquireStateLock(d.paths)
-	if err != nil {
-		return fmt.Errorf("统计状态锁：%w", err)
-	}
-	defer unlockFlock(lock)
 	return d.saveStatsState(st)
 }
