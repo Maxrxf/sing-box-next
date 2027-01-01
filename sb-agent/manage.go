@@ -727,17 +727,18 @@ func (a *app) changeProtocols() int {
 	return a.regenerateAndRestart()
 }
 
-// systemctlToggle enable/disable --now，失败退 start/stop
-func systemctlToggle(unit string, on bool) {
+// systemctlToggle enable/disable --now（持久语义）；失败退
+// start/stop 只改当前状态，返回 false 不静默丢持久。
+func systemctlToggle(unit string, on bool) bool {
+	verb, fallback := "disable", "stop"
 	if on {
-		if !cmdOK("systemctl", "enable", "--now", unit) {
-			cmdOK("systemctl", "start", unit)
-		}
-	} else {
-		if !cmdOK("systemctl", "disable", "--now", unit) {
-			cmdOK("systemctl", "stop", unit)
-		}
+		verb, fallback = "enable", "start"
 	}
+	if cmdOK("systemctl", verb, "--now", unit) {
+		return true
+	}
+	cmdOK("systemctl", fallback, unit)
+	return false
 }
 
 func (a *app) toggleService(svc, label string) int {
@@ -777,11 +778,12 @@ func (a *app) toggleService(svc, label string) int {
 			}
 		}
 		if anyActive {
+			persistOK := true
 			for _, n := range names {
 				if alpine {
-					a.manualStop(n, n)
+					persistOK = a.manualStop(n, n) && persistOK
 				} else {
-					systemctlToggle(n, false)
+					persistOK = systemctlToggle(n, false) && persistOK
 				}
 			}
 			for _, n := range names {
@@ -789,6 +791,10 @@ func (a *app) toggleService(svc, label string) int {
 					a.printf("Argo 停止失败（%s 仍在运行），看日志排查后重试。\n", n)
 					return 1
 				}
+			}
+			if !persistOK {
+				a.println("Argo 已停止，但自启状态未同步（重启后可能复活），检查服务注册后重试。")
+				return 1
 			}
 			a.println("Argo 已停止（sb-agent 保持运行，统计/本地订阅不受影响）")
 			a.dangerf("停止期间 vless-ws-tls 与订阅链接不可达，直连协议不受影响；sb -a 可重新启动")
@@ -800,11 +806,12 @@ func (a *app) toggleService(svc, label string) int {
 			} else if _, err := os.Stat(filepath.Join(a.systemdDir, "sing-box-agent.service")); err == nil {
 				systemctlToggle("sing-box-agent", true)
 			}
+			persistOK := true
 			for _, n := range names {
 				if alpine {
-					a.manualStart(n, n)
+					persistOK = a.manualStart(n, n) && persistOK
 				} else {
-					systemctlToggle(n, true)
+					persistOK = systemctlToggle(n, true) && persistOK
 				}
 			}
 			for _, n := range names {
@@ -813,13 +820,21 @@ func (a *app) toggleService(svc, label string) int {
 					return 1
 				}
 			}
+			if !persistOK {
+				a.println("Argo 已启动，但自启注册失败（重启后不会自动拉起），检查服务注册后重试。")
+				return 1
+			}
 			a.println("Argo 已启动")
 		}
 		return 0
 	}
 	if a.isAlpine() {
 		if a.manualRunning("sing-box") {
-			a.manualStop("sing-box", label)
+			if !a.manualStop("sing-box", label) {
+				a.printf("%s 停止未完全成功（仍运行或自启未删），看日志排查后重试。\n", label)
+				return 1
+			}
+			a.printf("%s 已停止\n", label)
 		} else {
 			if !a.serviceConfigured("sing-box") {
 				a.registerService("sing-box", "sing-box", fmt.Sprintf("%s run -c %s", a.binPath, a.configFile()))
@@ -834,16 +849,23 @@ func (a *app) toggleService(svc, label string) int {
 		return 0
 	}
 	if a.serviceActive(svc) {
-		systemctlToggle(svc, false)
+		persistOK := systemctlToggle(svc, false)
 		if a.serviceActive(svc) {
 			a.printf("%s 停止失败（仍在运行），看日志：journalctl -u %s -n 50\n", label, svc)
 			return 1
 		}
+		if !persistOK {
+			a.printf("%s 已停止，但自启未禁用（重启后可能复活）。\n", label)
+			return 1
+		}
 		a.printf("%s 已停止\n", label)
 	} else {
-		systemctlToggle(svc, true)
-		if a.serviceActive(svc) {
+		persistOK := systemctlToggle(svc, true)
+		if a.serviceActive(svc) && persistOK {
 			a.printf("%s 已启动\n", label)
+		} else if a.serviceActive(svc) {
+			a.printf("%s 已启动，但自启注册失败（重启后不会自动拉起）。\n", label)
+			return 1
 		} else {
 			a.printf("%s 启动失败，看日志：journalctl -u %s -n 50\n", label, svc)
 			return 1
