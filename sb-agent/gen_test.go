@@ -139,3 +139,59 @@ func findOutbound(t *testing.T, out, typ string) map[string]any {
 	t.Fatalf("outbound type %s not found", typ)
 	return nil
 }
+
+// Argo ws 优选模式：连接地址=优选域名，SNI/Host=隧道域名；自有域名模式不变
+func TestGenArgoWSPreferred(t *testing.T) {
+	p := testParams()
+	p.ArgoDomainEff = "abc-def.trycloudflare.com"
+	p.CDNPreferred = "openai.com"
+	out := runGenParams(t, p)
+	links, _ := os.ReadFile(filepath.Join(out, "links.txt"))
+	if !strings.Contains(string(links), "@openai.com:443?") ||
+		!strings.Contains(string(links), "sni=abc-def.trycloudflare.com") ||
+		!strings.Contains(string(links), "host=abc-def.trycloudflare.com") {
+		t.Errorf("preferred ws link wrong:\n%s", links)
+	}
+	if strings.Contains(string(links), "@abc-def.trycloudflare.com") {
+		t.Errorf("preferred ws link address should not be tunnel domain:\n%s", links)
+	}
+	var ws map[string]any
+	client := readJSON(t, filepath.Join(out, "sing-box.json"))
+	for _, ov := range client["outbounds"].([]any) {
+		if o, _ := ov.(map[string]any); strings.HasSuffix(o["tag"].(string), "-vless-ws-tls-argo") {
+			ws = o
+		}
+	}
+	if ws == nil {
+		t.Fatal("ws outbound not found")
+	}
+	if ws["server"] != "openai.com" {
+		t.Errorf("preferred ws outbound server = %v, want openai.com", ws["server"])
+	}
+	if tls, _ := ws["tls"].(map[string]any); tls["server_name"] != "abc-def.trycloudflare.com" {
+		t.Errorf("preferred ws outbound sni = %v", tls["server_name"])
+	}
+	info, _ := os.ReadFile(filepath.Join(out, "info.txt"))
+	if !strings.Contains(string(info), "CDN 优选失效时，把 ws 连接地址改回隧道域名 abc-def.trycloudflare.com 即可") {
+		t.Errorf("info missing preferred fallback note:\n%s", info)
+	}
+	// 临时域名占位符只在 SNI/Host，优选地址不变（watcher 刷新占位符即可）
+	p.ArgoDomainEff = ""
+	out = runGenParams(t, p)
+	links, _ = os.ReadFile(filepath.Join(out, "links.txt"))
+	if !strings.Contains(string(links), "@openai.com:443?") ||
+		!strings.Contains(string(links), "sni=TRY_CLOUDFLARE_WS") {
+		t.Errorf("preferred ws placeholder link wrong:\n%s", links)
+	}
+	// 自有域名模式：CDN+Argo 双链接，Argo 地址仍隧道域名
+	p = testParams()
+	p.ArgoDomainEff = "abc-def.trycloudflare.com"
+	p.CDNHost = "cdn.example.com"
+	p.VlessDomain = "ws.example.com"
+	out = runGenParams(t, p)
+	links, _ = os.ReadFile(filepath.Join(out, "links.txt"))
+	if !strings.Contains(string(links), "@cdn.example.com:443?") ||
+		!strings.Contains(string(links), "@abc-def.trycloudflare.com:443?") {
+		t.Errorf("own-domain dual ws links wrong:\n%s", links)
+	}
+}
