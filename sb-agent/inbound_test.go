@@ -591,7 +591,7 @@ const mockWarpResp = `{"id":"dev1","token":"tok1","config":{
    "endpoint":{"host":"engage.cloudflareclient.com:2408","v4":"162.159.192.1:2408","v6":"[2606:4700:d0::a29f:c001]:2408"}}]}}`
 
 func TestParseWarpRegResponse(t *testing.T) {
-	w, err := parseWarpRegResponse([]byte(mockWarpResp), "priv")
+	w, err := parseWarpRegResponse([]byte(mockWarpResp), "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -642,7 +642,7 @@ func TestEnsureWarpMockRegisterAndReuse(t *testing.T) {
 }
 
 func TestWarpInjectServerConfig(t *testing.T) {
-	w, _ := parseWarpRegResponse([]byte(mockWarpResp), "privkey")
+	w, _ := parseWarpRegResponse([]byte(mockWarpResp), "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=")
 	dir := t.TempDir()
 	g := &genOut{p: &genParams{Warp: w}, dir: dir}
 	if err := g.assembleServerConfig(); err != nil {
