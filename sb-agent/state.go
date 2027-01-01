@@ -155,13 +155,21 @@ func (a *app) loadLastArgsFile(path string) {
 
 func (a *app) ensureDirs() {
 	for _, d := range []string{a.confDir(), a.subDir(), a.certDir(), a.logDir()} {
-		os.MkdirAll(d, 0o700)
-		os.Chmod(d, 0o700)
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			a.warnf("创建目录失败 %s：%v", d, err)
+			continue
+		}
+		// 含凭证/token 的目录收紧失败不能静默降级
+		if err := os.Chmod(d, 0o700); err != nil {
+			a.warnf("目录权限收紧失败 %s（应为 700）：%v", d, err)
+		}
 	}
 	// 日志可能含 ws path（UUID）等，已有日志收紧到仅 root（目录上方已 700）
 	if logs, _ := filepath.Glob(a.logGlob()); logs != nil {
 		for _, l := range logs {
-			os.Chmod(l, 0o600)
+			if err := os.Chmod(l, 0o600); err != nil {
+				a.warnf("日志权限收紧失败 %s（应为 600）：%v", l, err)
+			}
 		}
 	}
 }
@@ -419,8 +427,8 @@ func deriveAnyTLS(a *app, st *deriveState, in *cfgInbound) {
 
 // deriveWS ws path 读回（旧 path 含旧 UUID 式复用，不断现有链）。
 func deriveWS(a *app, _ *deriveState, in *cfgInbound) {
-	if in.Transport != nil && validWsPath(string(in.Transport.Path)) {
-		a.derivedWsPath = string(in.Transport.Path)
+	if in.Transport != nil && validWSPath(string(in.Transport.Path)) {
+		a.derivedWSPath = string(in.Transport.Path)
 	}
 }
 
@@ -640,8 +648,8 @@ func (a *app) deriveStateFromConfig() {
 	a.enforceRealmIDNotUUID() // 存量 realm_id==UUID 强制轮换
 }
 
-// validWsPath ws path 格式：/xxx-vless（后缀兼容 main watcher 按 config 读 path）
-func validWsPath(p string) bool {
+// validWSPath ws path 格式：/xxx-vless（后缀兼容 main watcher 按 config 读 path）
+func validWSPath(p string) bool {
 	if !strings.HasPrefix(p, "/") || !strings.HasSuffix(p, "-vless") || len(p) > 128 || hasControl(p) {
 		return false
 	}
@@ -846,7 +854,9 @@ func (a *app) trimTokenFields() {
 func (a *app) clearStaleArgoFiles() {
 	remove := func(names ...string) {
 		for _, name := range names {
-			os.Remove(name)
+			if err := os.Remove(name); err != nil && !os.IsNotExist(err) {
+				a.warnf("清理旧 Argo 凭据文件失败 %s：%v（旧凭据可能残留）", name, err)
+			}
 		}
 	}
 	switch {
@@ -967,11 +977,11 @@ func (a *app) parseArgs(args []string) (string, string) {
 	a.protocols = defaultProtocols()
 	if len(args) > 0 && args[0] == "--cdn-list" {
 		a.listCDN()
-		os.Exit(0)
+		exitNow(0)
 	}
 	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
 		a.printUsage()
-		os.Exit(0)
+		exitNow(0)
 	}
 	cmd, statsAction := peekCLICommand(args)
 	var rest []string
@@ -1066,7 +1076,7 @@ func (a *app) parseArgs(args []string) (string, string) {
 			i++
 		case arg == "--cdn-list":
 			a.listCDN()
-			os.Exit(0)
+			exitNow(0)
 		case arg == "--argo":
 			// 可选值：紧跟 true|false 才消费，否则无值=开（不报错）
 			if i+1 < len(rest) && (rest[i+1] == "true" || rest[i+1] == "false") {
@@ -1108,7 +1118,7 @@ func (a *app) parseArgs(args []string) (string, string) {
 			a.nodesFull = true
 		case arg == "-h" || arg == "--help":
 			a.printUsage()
-			os.Exit(0)
+			exitNow(0)
 		default:
 			if cmd == "install" || cmd == "generate-config" || cmd == "fast" {
 				a.fatalf("核对参数拼写后重跑；sb --help 看用法", "未知参数：%s（参数打错字不会静默用默认值，已中止）", arg)
