@@ -40,7 +40,7 @@ Hy2 Realm 打洞默认关（无公网入口/NAT 机器用，--hy2-realm true 开
 `, scriptVersion, a.prog, a.prog, a.prog, a.prog, a.prog, a.configDir, a.configDir)
 }
 
-func (a *app) setArgoTemp() { a.setArgoTemp() }
+func (a *app) setArgoTemp() { a.argo, a.argoDomain, a.argoAuth = "true", "", "" }
 func (a *app) setNodeName(v string, manual bool) {
 	a.nodeName, a.nodeManual, a.nodeForceAuto, a.nodeLegacy = v, manual, !manual, false
 }
@@ -918,45 +918,62 @@ func (a *app) customInstall() {
 	}
 	a.protocols, _ = lettersToProtocols(inputVal)
 	hasWS := hasProto(a.protocols, "vless-ws-tls")
-	step++
-	a.println("")
-	a.printf("[步骤 %d] 端口\n", step)
-	a.println("  1. " + cf443Label + "")
-	a.println("  2. 手动指定（逗号分隔，与协议顺序对齐，空位=默认）")
-	defChoice, curPorts := "1", ""
-	if a.ports != "" {
-		defChoice = "2"
-		if a.savedProtocols != "" && a.savedProtocols != a.protocols {
-			curPorts = remapPortsFor(a.savedProtocols, a.ports, a.protocols)
-		} else {
-			curPorts = a.ports
-		}
+	hasHy2 := hasProto(a.protocols, "hysteria2")
+	// SNI 只被 reality 类/hy2/tuic/naive 用；只选 ws/snell 时跳过 SNI 问题
+	needSNI := hasProto(a.protocols, "xtls-reality") || hasProto(a.protocols, "anytls-reality") ||
+		hasHy2 || hasProto(a.protocols, "tuic") || hasProto(a.protocols, "naive")
+	// 直连协议才占公网端口；只选 ws 时端口/NAT 映射都无关
+	hasDirect := a.protocols != "vless-ws-tls"
+	if !hasHy2 {
+		a.hy2Realm = "false"
 	}
-	if !a.askInput(fmt.Sprintf("请选择 [%s]: ", defChoice), defChoice, v12) {
-		return
-	}
-	if inputVal == "1" {
-		a.ports = ""
-	} else {
-		a.printf("协议顺序：%s\n", a.protocols)
-		hint := ""
-		if curPorts != "" {
-			hint = " [" + curPorts + "]"
+	if hasDirect {
+		step++
+		a.println("")
+		a.printf("[步骤 %d] 端口\n", step)
+		a.println("  1. " + cf443Label + "")
+		a.println("  2. 手动指定（逗号分隔，与协议顺序对齐，空位=默认）")
+		defChoice, curPorts := "1", ""
+		if a.ports != "" {
+			defChoice = "2"
+			if a.savedProtocols != "" && a.savedProtocols != a.protocols {
+				curPorts = remapPortsFor(a.savedProtocols, a.ports, a.protocols)
+			} else {
+				curPorts = a.ports
+			}
 		}
-		protos := a.protocols
-		if !a.askInput(fmt.Sprintf("端口列表（如 443,443,8443，空位=默认）%s: ", hint), curPorts, func(s string) bool {
-			return portsListValid(s, protos)
-		}) {
+		if !a.askInput(fmt.Sprintf("请选择 [%s]: ", defChoice), defChoice, v12) {
 			return
 		}
-		a.ports = strings.ReplaceAll(inputVal, " ", "")
-		a.cliPortsSet = true
-		a.savedProtocols = a.protocols
+		if inputVal == "1" {
+			a.ports = ""
+		} else {
+			a.printf("协议顺序：%s\n", a.protocols)
+			hint := ""
+			if curPorts != "" {
+				hint = " [" + curPorts + "]"
+			}
+			protos := a.protocols
+			if !a.askInput(fmt.Sprintf("端口列表（如 443,443,8443，空位=默认）%s: ", hint), curPorts, func(s string) bool {
+				return portsListValid(s, protos)
+			}) {
+				return
+			}
+			a.ports = strings.ReplaceAll(inputVal, " ", "")
+			a.cliPortsSet = true
+			a.savedProtocols = a.protocols
+		}
+	} else {
+		a.ports = ""
 	}
-	step++
-	a.println("")
-	a.printf("[步骤 %d] Argo 隧道（ws 回源 + 订阅对外访问；有域名建议固定隧道）\n", step)
-	for {
+	// 没选 ws 且订阅关/订阅不走 Argo：隧道无用途，跳过引导细节
+	needArgo := hasWS || (a.subscribe != "false" && a.subscribeArgo != "false")
+	if needArgo {
+		step++
+		a.println("")
+		a.printf("[步骤 %d] Argo 隧道（ws 回源 + 订阅对外访问；有域名建议固定隧道）\n", step)
+	}
+	for needArgo {
 		if !hasWS {
 			a.println("（未选 vless-ws-tls，Argo 只给订阅对外访问用）")
 		}
@@ -969,42 +986,49 @@ func (a *app) customInstall() {
 		}
 		break
 	}
-	step++
-	a.println("")
-	a.printf("[步骤 %d] NAT/LXC 端口映射（普通 VPS 回车跳过）\n", step)
-	defNat := "n"
-	if a.portMap != "" {
-		defNat = "y"
+	if !needArgo {
+		a.argo = "false"
 	}
-	if !a.askInput("宿主机是端口映射的吗 [y/N]: ", defNat, vYN) {
-		return
-	}
-	if inputVal == "y" || inputVal == "Y" {
-		if !a.askInput("外网映射起始端口: ", "", vPort) {
+	if hasDirect {
+		step++
+		a.println("")
+		a.printf("[步骤 %d] NAT/LXC 端口映射（普通 VPS 回车跳过）\n", step)
+		defNat := "n"
+		if a.portMap != "" {
+			defNat = "y"
+		}
+		if !a.askInput("宿主机是端口映射的吗 [y/N]: ", defNat, vYN) {
 			return
 		}
-		extBase, _ := strconv.Atoi(inputVal)
-		seq := 0
-		seen := map[int]string{}
-		var maps []string
-		for _, proto := range strings.Split(a.protocols, ",") {
-			if proto == "vless-ws-tls" {
-				maps = append(maps, "")
-			} else if v, ok := seen[protoCFPorts[protoIndex(proto)]]; ok {
-				maps = append(maps, v)
-			} else {
-				ext := strconv.Itoa(extBase + seq)
-				seq++
-				seen[protoCFPorts[protoIndex(proto)]] = ext
-				maps = append(maps, ext)
+		if inputVal == "y" || inputVal == "Y" {
+			if !a.askInput("外网映射起始端口: ", "", vPort) {
+				return
 			}
+			extBase, _ := strconv.Atoi(inputVal)
+			seq := 0
+			seen := map[int]string{}
+			var maps []string
+			for _, proto := range strings.Split(a.protocols, ",") {
+				if proto == "vless-ws-tls" {
+					maps = append(maps, "")
+				} else if v, ok := seen[protoCFPorts[protoIndex(proto)]]; ok {
+					maps = append(maps, v)
+				} else {
+					ext := strconv.Itoa(extBase + seq)
+					seq++
+					seen[protoCFPorts[protoIndex(proto)]] = ext
+					maps = append(maps, ext)
+				}
+			}
+			a.portMap = strings.Join(maps, ",")
+			a.printf("映射列表：%s（与协议顺序对齐，共用内网端口共用外网端口、ws 不占位；逐项微调可用 port-map 工具）\n", a.portMap)
+		} else {
+			a.portMap = ""
 		}
-		a.portMap = strings.Join(maps, ",")
-		a.printf("映射列表：%s（与协议顺序对齐，共用内网端口共用外网端口、ws 不占位；逐项微调可用 port-map 工具）\n", a.portMap)
 	} else {
 		a.portMap = ""
 	}
-	if hasProto(a.protocols, "hysteria2") {
+	if hasHy2 {
 		step++
 		a.println("")
 		a.printf("[步骤 %d] Hy2 Realm 打洞（无公网入口/NAT 机器用，有公网入口回车跳过）\n", step)
@@ -1026,7 +1050,11 @@ func (a *app) customInstall() {
 	}
 	step++
 	a.println("")
-	a.printf("[步骤 %d] 节点名与 SNI\n", step)
+	if needSNI {
+		a.printf("[步骤 %d] 节点名与 SNI\n", step)
+	} else {
+		a.printf("[步骤 %d] 节点名（所选协议不用 SNI，跳过）\n", step)
+	}
 	nodeDef := a.nodeName
 	if nodeDef == "" {
 		nodeDef = a.autoNodeName()
@@ -1035,7 +1063,7 @@ func (a *app) customInstall() {
 		return
 	}
 	a.setNodeName(inputVal, true)
-	if !a.askSNI() {
+	if needSNI && !a.askSNI() {
 		return
 	}
 	a.println("")
@@ -1087,7 +1115,11 @@ func (a *app) customInstall() {
 	if a.hy2Realm == "true" {
 		a.printf("Hy2 Realm：开（%s，与端口跳跃互斥）\n", a.hy2RealmURL)
 	}
-	a.printf("节点名：%s，SNI：%s\n", a.nodeName, a.sni)
+	if needSNI {
+		a.printf("节点名：%s，SNI：%s\n", a.nodeName, a.sni)
+	} else {
+		a.printf("节点名：%s\n", a.nodeName)
+	}
 	if !a.askInput("确认安装吗 [Y/n]: ", "y", vYN) {
 		return
 	}
