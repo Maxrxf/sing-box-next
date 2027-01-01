@@ -51,7 +51,7 @@ func TestAgentVersionURL(t *testing.T) {
 
 func TestValidateHTTPSURL(t *testing.T) {
 	for _, good := range []string{
-		"https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sb-agent-linux-{arch}",
+		"https://github.com/Maxrxf/sing-box-next/releases/latest/download/sb-agent-linux-{arch}",
 		"https://example.com/agent-amd64",
 	} {
 		if err := validateHTTPSURL(good); err != nil {
@@ -70,7 +70,7 @@ func TestValidateHTTPSURL(t *testing.T) {
 }
 
 func TestMirrorURLsHTTPSOnly(t *testing.T) {
-	gh := "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/VERSION"
+	gh := "https://github.com/Maxrxf/sing-box-next/releases/latest/download/VERSION"
 	t.Setenv("SB_GH_MIRROR", "http://mirror.example.com/")
 	if urls := mirrorURLs(gh); len(urls) != 1 {
 		t.Errorf("http mirror should be ignored, got %v", urls)
@@ -86,6 +86,30 @@ func TestMirrorURLsHTTPSOnly(t *testing.T) {
 	t.Setenv("SB_GH_MIRROR", "none")
 	if urls := mirrorURLs(gh); len(urls) != 1 {
 		t.Errorf("mirror none should disable: %v", urls)
+	}
+}
+
+// 默认源走 GitHub Release assets：VERSION/SHA256SUMS 同目录推导
+// 落在 releases/latest/download/ 下，与二进制同 release 发布。
+func TestDefaultReleaseLayout(t *testing.T) {
+	os.Unsetenv("SB_AGENT_VERSION_URL")
+	if got := agentVersionURL(defaultAgentURL); got != "https://github.com/Maxrxf/sing-box-next/releases/latest/download/VERSION" {
+		t.Fatalf("version URL got %q", got)
+	}
+	sums, entry, ok := agentSHAEntry(defaultAgentURL, "arm64")
+	if !ok || sums != "https://github.com/Maxrxf/sing-box-next/releases/latest/download/SHA256SUMS" || entry != "sb-agent-linux-arm64" {
+		t.Fatalf("sums got %q %q %v", sums, entry, ok)
+	}
+	if got := normalizeAgentURL(legacyDefaultAgentURL); got != defaultAgentURL {
+		t.Fatalf("legacy default not migrated: %q", got)
+	}
+	if got := normalizeAgentURL("https://example.com/agent-{arch}"); got != "https://example.com/agent-{arch}" {
+		t.Fatalf("custom URL must stay: %q", got)
+	}
+	t.Setenv("SB_GH_MIRROR", "https://mirror.example.com/")
+	urls := mirrorURLs("https://github.com/Maxrxf/sing-box-next/releases/latest/download/sb-agent-linux-amd64")
+	if len(urls) != 2 || urls[1] != "https://mirror.example.com/https://github.com/Maxrxf/sing-box-next/releases/latest/download/sb-agent-linux-amd64" {
+		t.Fatalf("release mirror fallback got %v", urls)
 	}
 }
 
