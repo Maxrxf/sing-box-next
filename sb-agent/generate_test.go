@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -265,5 +266,70 @@ func TestJSONDepthLimit(t *testing.T) {
 	out := marshalOrdered(toOrdered(v))
 	if !strings.Contains(string(out), "null") {
 		t.Error("over-deep toOrdered should degrade to null, not crash")
+	}
+}
+
+// 默认模板缓存 TTL：新鲜缓存零请求、过期拉取刷新、过期+拉取
+// 失败用旧缓存不续期、来源不一致新鲜也作废。
+func TestTemplateCacheTTL(t *testing.T) {
+	tpl := `{"outbounds":["<OUTBOUND_REPLACE>",{"type":"selector","tag":"proxy","outbounds":["<NODE_REPLACE>"]},{"type":"direct","tag":"direct"}]}`
+	hits := 0
+	srv := newTLSTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Write([]byte(tpl))
+	}))
+	oldURL := defaultTemplateURL
+	defaultTemplateURL = srv.URL + "/sing-box"
+	t.Cleanup(func() { defaultTemplateURL = oldURL })
+
+	a := testApp(t)
+	a.genTmp = t.TempDir()
+	a.ensureDirs()
+	cache := a.clientTemplateCacheFile()
+	writeFile(t, cache, tpl)
+	writeFile(t, a.clientTemplateSourceFile(), defaultTemplateURL)
+
+	// 新鲜缓存：零请求
+	if !a.prepareClientTemplate() || hits != 0 {
+		t.Fatalf("fresh cache: ok hits=%d src=%s", hits, a.templateSource)
+	}
+	if !strings.Contains(a.templateSource, "24h") {
+		t.Errorf("fresh source label: %s", a.templateSource)
+	}
+	// 过期缓存：拉取一次并刷新 mtime
+	old := time.Now().Add(-48 * time.Hour)
+	os.Chtimes(cache, old, old)
+	if !a.prepareClientTemplate() || hits != 1 {
+		t.Fatalf("stale cache: hits=%d src=%s", hits, a.templateSource)
+	}
+	if st, _ := os.Stat(cache); time.Since(st.ModTime()) > time.Hour {
+		t.Error("cache mtime not refreshed after download")
+	}
+	// 过期 + 拉取失败：用旧缓存且不续期
+	os.Chtimes(cache, old, old)
+	defaultTemplateURL = srv.URL + "/missing"
+	writeFile(t, a.clientTemplateSourceFile(), defaultTemplateURL)
+	// /missing 也返回 tpl，换成关掉的服务模拟失败
+	srv.Close()
+	if !a.prepareClientTemplate() {
+		t.Fatal("stale cache fallback should succeed")
+	}
+	if !strings.Contains(a.templateSource, "拉取失败") {
+		t.Errorf("fallback label: %s", a.templateSource)
+	}
+	if st, _ := os.Stat(cache); time.Since(st.ModTime()) < 24*time.Hour {
+		t.Error("fallback must not renew cache mtime")
+	}
+	// 来源不一致：新鲜也作废，走内嵌兜底
+	writeFile(t, a.clientTemplateSourceFile(), "https://example.com/other")
+	os.Chtimes(cache, time.Now(), time.Now())
+	if !a.prepareClientTemplate() {
+		t.Fatal("source mismatch should fall back to embedded")
+	}
+	if _, err := os.Stat(cache); !os.IsNotExist(err) {
+		t.Error("mismatched cache should be removed")
+	}
+	if !strings.Contains(a.templateSource, "内嵌") {
+		t.Errorf("embedded label: %s", a.templateSource)
 	}
 }
