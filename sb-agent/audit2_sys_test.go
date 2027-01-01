@@ -76,11 +76,11 @@ func TestEnsureNoAutoupdate(t *testing.T) {
 		if got := ensureNoAutoupdate(cmd); !strings.Contains(got, "tunnel --no-autoupdate ") {
 			t.Errorf("ensureNoAutoupdate(%q) = %q", cmd, got)
 		}
-		oc := openrcDefinition("argo", "Argo", cmd, "/etc/sing-box")
+		oc := openrcDefinitionEnv("argo", "Argo", cmd, "/etc/sing-box", "")
 		if !strings.Contains(oc, "--no-autoupdate") {
 			t.Errorf("openrc missing --no-autoupdate:\n%s", oc)
 		}
-		unit := systemdDefinition("argo", cmd, "/etc/sing-box")
+		unit := systemdDefinitionEnv("argo", cmd, "/etc/sing-box", "")
 		if !strings.Contains(unit, "--no-autoupdate") {
 			t.Errorf("systemd missing --no-autoupdate:\n%s", unit)
 		}
@@ -212,16 +212,16 @@ func TestSvcArgQuotingNoFlagInjection(t *testing.T) {
 	if len(argv) != 5 || argv[3] != "--server-ip=1.2.3.4 --auto-update=true" {
 		t.Fatalf("argv split wrong: %q", argv)
 	}
-	unit := systemdDefinition("agent", cmd, "/etc/sing-box")
+	unit := systemdDefinitionEnv("agent", cmd, "/etc/sing-box", "")
 	if !strings.Contains(unit, `ExecStart=/etc/sing-box/sb-agent --config-dir /etc/sing-box "--server-ip=1.2.3.4 --auto-update=true" --watch=true`) {
 		t.Errorf("systemd ExecStart not quoted as single arg:\n%s", unit)
 	}
-	oc := openrcDefinition("agent", "sb-agent 守护进程", cmd, "/etc/sing-box")
+	oc := openrcDefinitionEnv("agent", "sb-agent 守护进程", cmd, "/etc/sing-box", "")
 	if !strings.Contains(oc, `command_args="--config-dir /etc/sing-box '--server-ip=1.2.3.4 --auto-update=true' --watch=true"`) {
 		t.Errorf("openrc command_args not quoted as single arg:\n%s", oc)
 	}
 	// systemd %/$ 转义（specifier/变量展开不得生效）
-	unit = systemdDefinition("agent", "/bin/agent "+svcQuoteArg("--x=%n$HOME"), "/etc/sing-box")
+	unit = systemdDefinitionEnv("agent", "/bin/agent "+svcQuoteArg("--x=%n$HOME"), "/etc/sing-box", "")
 	if !strings.Contains(unit, "--x=%%n$$HOME") {
 		t.Errorf("systemd %%/$ not escaped:\n%s", unit)
 	}
