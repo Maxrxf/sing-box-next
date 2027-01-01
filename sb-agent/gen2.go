@@ -213,9 +213,19 @@ func (g *genOut) assembleServerConfig() error {
 	inbounds := g.inbounds
 	root := jObj{
 		{"log", jObj{{"level", "warn"}, {"timestamp", true}}},
+		// ntp：Reality 防重放靠时间，无系统 NTP 的小鸡也准；只校 sing-box
+		// 内部时钟不写系统，走 direct 不经 warp
+		{"ntp", jObj{
+			{"enabled", true},
+			{"server", "time.apple.com"},
+			{"server_port", 123},
+			{"interval", "30m0s"},
+			{"detour", "direct"},
+		}},
 		{"inbounds", inbounds},
 	}
 	if g.p.Warp != nil {
+		root = append(root, jPair{"http_clients", warpHTTPClientsObj()})
 		root = append(root, jPair{"endpoints", []any{warpEndpointObj(g.p.Warp)}})
 	}
 	root = append(root, jPair{"outbounds", []any{jObj{{"type", "direct"}, {"tag", "direct"}}}})
