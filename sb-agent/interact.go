@@ -59,7 +59,10 @@ func (a *app) askSNI() bool {
 	return true
 }
 func (a *app) askCDNChoice() bool {
-	def := strOr(a.cdn, "1")
+	def := a.cdn
+	if def == "" || def == "off" {
+		def = "1"
+	}
 	if !a.askInput(fmt.Sprintf("优选序号 1-%d 或域名/IP[:端口] [%s]: ", len(cdnDomains), def), def, vNonempty) {
 		return false
 	}
@@ -338,6 +341,21 @@ func (a *app) showNodes() int {
 		} else {
 			a.println("订阅链接：无（Argo 未开启；sb -d 开启 Argo 后自动带上）")
 		}
+		if a.argo == "true" && a.vlessDomain == "" && a.cdn != "off" {
+			a.parseCDN()
+			wsDomain := ""
+			if a.argoAuth != "" && strings.Contains(a.argoAuth, `"TunnelSecret"`) {
+				wsDomain = a.argoDomain // Json 固定隧道 ws 域名
+			} else {
+				b, _ := os.ReadFile(filepath.Join(a.configDir, ".argo-domain"))
+				wsDomain = strings.TrimSpace(string(b))
+			}
+			if wsDomain == "" {
+				wsDomain = "（临时隧道域名待守护回填）"
+			}
+			a.printf("ws 连接地址：%s（CDN 优选，SNI/Host=隧道域名 %s）\n", strOr(a.cdnHost, cdnDomains[0]), wsDomain)
+			a.printf("  注：CDN 优选失效时，把 ws 连接地址改回隧道域名 %s 即可（sb -d 第 4 项可换优选地址或关闭优选）\n", wsDomain)
+		}
 		a.println("")
 	}
 	if data, err := os.ReadFile(infoFile); err == nil {
@@ -373,9 +391,9 @@ func (a *app) argoGuideSelect(allowCDN bool) bool {
 	def := "3"
 	argoGuideCDN = false
 	switch {
-	case a.argo == "false" && a.cdn == "":
+	case a.argo == "false" && (a.cdn == "" || a.cdn == "off"):
 		def = "4"
-	case a.cdn != "" && allowCDN:
+	case a.cdn != "" && a.cdn != "off" && a.vlessDomain != "" && allowCDN:
 		def = "5"
 	case a.argoAuth != "":
 		if vArgoJSON(a.argoAuth) {
@@ -473,9 +491,17 @@ func (a *app) changeParams() int {
 	if nodeLabel == "" {
 		nodeLabel = "sing-box（旧默认，重新生成时自动生成国旗+主机名）"
 	}
-	cdnLabel := strOr(a.cdn, "关")
-	if a.vlessDomain != "" {
-		cdnLabel += "（域名 " + a.vlessDomain + "）"
+	a.parseCDN() // 序号归一化为域名显示
+	var cdnLabel string
+	switch {
+	case a.vlessDomain != "" && a.cdn != "" && a.cdn != "off":
+		cdnLabel = a.cdn + "（自有域名 " + a.vlessDomain + "）"
+	case a.cdn == "off":
+		cdnLabel = "关（Argo ws 连接地址=隧道域名）"
+	case a.cdn == "":
+		cdnLabel = "默认优选 " + cdnDomains[0] + "（Argo ws 连接地址，SNI/Host=隧道域名）"
+	default:
+		cdnLabel = a.cdn + "（Argo ws 连接地址，SNI/Host=隧道域名）"
 	}
 	a.println("【协议/端口】")
 	a.printf(" 1. 端口            当前: %s\n", a.portsLabel())
@@ -543,13 +569,22 @@ func (a *app) changeParams() int {
 			a.setNodeName(inputVal, true)
 		}
 	case "4":
-		a.println(" 0. 关闭 CDN  1. 开启/更换优选")
-		if !a.askInput("选择: ", "1", v01) {
+		a.println(" 0. 关闭优选（Argo ws 连接地址回隧道域名）")
+		a.println(" 1. 更换优选地址（Argo ws 连接地址，SNI/Host=隧道域名）")
+		a.println(" 2. 自有域名 CDN（橙色云朵 + Origin Rule 回源）")
+		if !a.askInput("选择: ", "1", vChoice('2')) {
 			return 0
 		}
-		if inputVal == "0" {
-			a.cdn, a.cdnHost = "", ""
-		} else {
+		switch inputVal {
+		case "0":
+			a.cdn, a.cdnHost, a.vlessDomain = "off", "", ""
+		case "1":
+			a.listCDN()
+			if !a.askCDNChoice() {
+				return 0
+			}
+			a.vlessDomain = ""
+		case "2":
 			a.listCDN()
 			if !a.askCDNChoice() {
 				return 0
@@ -840,7 +875,7 @@ func (a *app) fastInstall(preloaded bool) {
 	a.println("极速安装：全选 7 协议 + CF443系端口 + Argo（默认临时隧道，WS 靠它连通），其余全用默认值。")
 	a.protocols = defaultProtocols()
 	a.ports, a.portMap = "", ""
-	a.cdn, a.cdnHost = "", ""
+	a.cdn, a.cdnHost, a.vlessDomain = "", "", ""
 	if a.argo == "false" {
 		a.println("参数记忆里 Argo 是关的，极速安装沿用关闭（ws 将被跳过；想开用 sb -d 或重跑 install --argo true）。")
 	} else if a.argoAuth != "" {
@@ -936,7 +971,9 @@ func (a *app) customInstall() {
 			}
 			break
 		}
-		a.cdn = ""
+		if a.argo != "true" && a.vlessDomain == "" {
+			a.cdn = "" // 关 Argo 时优选无处附着，清掉避免生成无域名 CDN 入站
+		}
 		if a.argo != "true" && a.protocols == "vless-ws-tls" {
 			a.println("只选了 vless-ws-tls，关闭 Argo 没法装，请重新选。")
 			continue
@@ -1047,8 +1084,13 @@ func (a *app) customInstall() {
 	if a.argo != "true" {
 		a.println("Argo：关（ws 与订阅无隧道，sb -d 可开启）")
 	}
-	if a.cdn != "" {
-		a.printf("CDN 优选：%s（域名 %s，需 Origin Rule 回源到 WS 端口）\n", a.cdn, a.vlessDomain)
+	switch {
+	case a.vlessDomain != "" && a.cdn != "" && a.cdn != "off":
+		a.printf("CDN 优选：%s（自有域名 %s，需 Origin Rule 回源到 WS 端口）\n", a.cdn, a.vlessDomain)
+	case a.cdn == "off":
+		a.println("CDN 优选：关（Argo ws 连接地址=隧道域名）")
+	case a.argo == "true":
+		a.printf("CDN 优选：%s（Argo ws 连接地址，SNI/Host=隧道域名）\n", strOr(a.cdn, "默认 "+cdnDomains[0]))
 	}
 	if a.argo == "true" && a.subscribeArgo == "true" {
 		a.println("订阅：经 Argo 隧道对外（独立 token 链接，装完在节点信息里看）")
