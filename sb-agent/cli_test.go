@@ -25,7 +25,7 @@ func TestParseArgsInstall(t *testing.T) {
 	if cmd != "install" {
 		t.Fatalf("cmd=%s", cmd)
 	}
-	if a.protocols != "xtls-reality,hysteria2,tuic" || a.ports != "443,,8443" || a.portMap != "59876,59876," {
+	if a.protocols != "xtls-reality,hysteria2,anytls-reality" || a.ports != "443,,8443" || a.portMap != "59876,59876," {
 		t.Fatalf("protos/ports/map: %s %s %s", a.protocols, a.ports, a.portMap)
 	}
 	if a.argo != "false" || a.dynamicSub != "true" || a.hy2Realm != "true" ||
@@ -123,7 +123,7 @@ func TestPortsAndLetters(t *testing.T) {
 	if portsListValid("18083", "xtls-reality") {
 		t.Fatal("reserved port accepted")
 	}
-	if got, ok := lettersToProtocols("bcd"); !ok || got != "xtls-reality,hysteria2,tuic" {
+	if got, ok := lettersToProtocols("bcd"); !ok || got != "xtls-reality,hysteria2,anytls-reality" {
 		t.Fatalf("letters bcd: %s %v", got, ok)
 	}
 	if _, ok := lettersToProtocols("bb"); ok {
@@ -135,7 +135,7 @@ func TestPortsAndLetters(t *testing.T) {
 			t.Fatalf("non-letter protocols accepted: %q", bad)
 		}
 	}
-	if got, ok := lettersToProtocols("bcdf"); !ok || got != "xtls-reality,hysteria2,tuic,anytls-reality" {
+	if got, ok := lettersToProtocols("bcdf"); !ok || got != "xtls-reality,hysteria2,anytls-reality,naive" {
 		t.Fatalf("letters bcdf: %s %v", got, ok)
 	}
 	if got, ok := lettersToProtocols("a"); !ok || got != defaultProtocols() {
@@ -143,6 +143,13 @@ func TestPortsAndLetters(t *testing.T) {
 	}
 	if protocolsToLetters(defaultProtocols()) != "a" {
 		t.Fatal("all letters != a")
+	}
+	// 输入顺序归一化为协议表顺序（ws 末尾 h）
+	if got, ok := lettersToProtocols("hcb"); !ok || got != "xtls-reality,hysteria2,vless-ws-tls" {
+		t.Fatalf("letters hcb: %s %v", got, ok)
+	}
+	if defaultPortsFor(defaultProtocols()) != "443,443,8443,8443,2053,2083,2096" {
+		t.Fatalf("default ports: %s", defaultPortsFor(defaultProtocols()))
 	}
 }
 
@@ -180,5 +187,38 @@ func TestParseCDNOff(t *testing.T) {
 	a.parseCDN()
 	if a.cdnHost != cdnDomains[1] || a.cdn != cdnDomains[1] {
 		t.Errorf("cdn index: cdn=%q host=%q", a.cdn, a.cdnHost)
+	}
+}
+
+// 存量旧序 config（v7.15 重排序前）反推：协议归一化新序，
+// 端口与 PORT_MAP 按协议名迁移，naive/snell 旧端口保留不被新默认覆盖。
+func TestDeriveLegacyOrderMigration(t *testing.T) {
+	a := testApp(t)
+	os.MkdirAll(filepath.Join(a.configDir, "conf"), 0o755)
+	cfg := `{"inbounds":[
+		{"type":"vless","tag":"xtls-reality","listen_port":443,"users":[{"uuid":"11111111-2222-3333-4444-555555555555"}]},
+		{"type":"hysteria2","tag":"hysteria2","listen_port":443,"users":[{"password":"x"}]},
+		{"type":"tuic","tag":"tuic","listen_port":8443,"users":[{"uuid":"11111111-2222-3333-4444-555555555555","password":"x"}]},
+		{"type":"vless","tag":"vless-ws-tls","listen_port":18081,"users":[{"uuid":"11111111-2222-3333-4444-555555555555"}]},
+		{"type":"anytls","tag":"anytls-reality","listen_port":8443,"users":[{"password":"x"}]},
+		{"type":"naive","tag":"naive","listen_port":2083,"users":[{"username":"x","password":"x"}]},
+		{"type":"snell","tag":"snell","listen_port":2053,"users":[{"password":"x"}]}
+	]}`
+	os.WriteFile(a.configFile(), []byte(cfg), 0o600)
+	a.portMap = "59876,59876,59877,,59877,59878,59879" // 旧序对齐
+	a.deriveStateFromConfig()
+	if a.protocols != defaultProtocols() {
+		t.Fatalf("protocols=%s", a.protocols)
+	}
+	if a.ports != "443,443,8443,8443,2083,2053," {
+		t.Fatalf("ports=%q", a.ports)
+	}
+	if a.portMap != "59876,59876,59877,59877,59878,59879" {
+		t.Fatalf("portMap=%q", a.portMap)
+	}
+	// derive 重复调用不二次重排
+	a.deriveStateFromConfig()
+	if a.portMap != "59876,59876,59877,59877,59878,59879" {
+		t.Fatalf("portMap after re-derive=%q", a.portMap)
 	}
 }
