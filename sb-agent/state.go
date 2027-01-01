@@ -61,6 +61,7 @@ func (a *app) resetLastArgState() {
 		}
 	}
 	a.cdnHost = ""
+	a.genBackup, a.genSnaps = "", nil // 新一轮 load=上次 generate 已结算，释放回滚快照
 	a.nodeManual, a.nodeForceAuto, a.warpForce, a.cliPortsSet = false, false, false, false
 	a.serverIPOver = fresh.serverIPOver
 	a.protocols, a.savedProtocols = defaultProtocols(), ""
@@ -130,12 +131,21 @@ func (a *app) loadLastArgsFile(path string) {
 			hasArgo = true // 见键即记：值非法也不走 auth 推断误开隧道
 		}
 		v := parseShellValue(rawVal)
+		bad := ""
 		if hasControl(v) {
-			a.warnf("last-args %s 含控制字符，已忽略该项", key)
-			continue
+			bad = "含控制字符"
+		} else if !validLastArgValue(key, v) {
+			bad = "值非法"
 		}
-		if !validLastArgValue(key, v) {
-			a.warnf("last-args %s 值非法，已忽略该项", key)
+		if bad != "" {
+			// 三态非法 fail-closed：显式置关，不留默认 true 重开
+			// 隧道/订阅，也不走 ARGO_AUTH 推断；重复键后写覆盖。
+			if fields[key].triField != nil {
+				a.warnf("last-args %s %s，已按关闭处理（只认 true/false）", key, bad)
+				vals[key] = "false"
+			} else {
+				a.warnf("last-args %s %s，已忽略该项", key, bad)
+			}
 			continue
 		}
 		vals[key] = v
@@ -983,26 +993,26 @@ var specialFlags = []string{
 	"-h", "--help",
 }
 
-// knownFlags 参数解析认得的全部 flag：判断某个 flag 后面是不是缺值时，
-// 紧跟已知 flag 即视为缺值（--uuid --sni x 里的 --sni 不是 uuid 的值）。
-// 由 strFlags/boolFlags/specialFlags 三表派生，不再单独维护清单。
-var knownFlags = func() map[string]bool {
-	m := map[string]bool{}
-	for k := range strFlags() {
-		m[k] = true
-	}
-	for k := range boolFlags() {
-		m[k] = true
+// isKnownFlag 参数解析认得的 flag：紧跟已知 flag 即视为缺值
+// （--uuid --sni x 里的 --sni 不是 uuid 的值）。扫 settingDefs
+// 与 specialFlags，不建常驻 map。
+func isKnownFlag(s string) bool {
+	for _, d := range settingDefs {
+		if d.flag == s && d.kind != kindNone {
+			return true
+		}
 	}
 	for _, k := range specialFlags {
-		m[k] = true
+		if k == s {
+			return true
+		}
 	}
-	return m
-}()
+	return false
+}
 
 // flagValue 取 rest[i] 这个 flag 的值；缺值返回 ok=false。
 func flagValue(rest []string, i int) (string, bool) {
-	if i+1 >= len(rest) || knownFlags[rest[i+1]] {
+	if i+1 >= len(rest) || isKnownFlag(rest[i+1]) {
 		return "", false
 	}
 	return rest[i+1], true
@@ -1128,11 +1138,7 @@ func (a *app) parseArgs(args []string) (string, string) {
 		case arg == "--argo-temp":
 			a.setArgoTemp()
 		case arg == "--agent-url":
-			if v := need(arg, i); v == "-" {
-				a.agentURL = ""
-			} else {
-				a.agentURL = v
-			}
+			a.agentURL = need(arg, i) // "-" 禁用哨兵原样落盘，守护据此跳过自动更新
 			i++
 		case arg == "--client-template":
 			if v := need(arg, i); v == "-" || v == "default" {
