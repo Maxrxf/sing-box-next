@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -19,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // 订阅服务：/<token>/sub 按 UA 分格式、Host 动态渲染、ws/订阅分流与限流。
@@ -53,7 +55,7 @@ func newDaemon() *daemon {
 		},
 		FlushInterval: -1, // 立即 flush，ws 帧不攒批
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			daemonLogf("ws proxy: %v", err) // 不记 path（含 UUID）
+			log.Printf("ws proxy: %v", err) // 不记 path（含 UUID）
 			http.Error(w, "bad gateway", http.StatusBadGateway)
 		},
 	}
@@ -725,9 +727,9 @@ func (d *daemon) loadStatsStateEx() (*statsState, bool, error) {
 			backup += "-" + time.Now().Format("20060102150405")
 		}
 		if rerr := os.Rename(d.statsStateFile(), backup); rerr != nil {
-			daemonLogf("流量统计状态损坏（%v）且备份失败（%v），将从零累计", err, rerr)
+			log.Printf("流量统计状态损坏（%v）且备份失败（%v），将从零累计", err, rerr)
 		} else {
-			daemonLogf("流量统计状态损坏（%v），已备份到 %s 并从零累计", err, backup)
+			log.Printf("流量统计状态损坏（%v），已备份到 %s 并从零累计", err, backup)
 		}
 		return newStatsState(), true, nil
 	}
@@ -1118,7 +1120,7 @@ func logPortOwnerReject(err error) {
 		return
 	}
 	ownerRejectLast = time.Now()
-	daemonLogf("临时域名未采信：%v", err)
+	log.Printf("临时域名未采信：%v", err)
 }
 
 func fetchConnections(port int, secret string) (*clashConnections, error) {
@@ -1171,20 +1173,7 @@ func validateConnections(data *clashConnections) error {
 	return nil
 }
 
-// isSpaceRune unicode.IsSpace 精确等价（Latin-1 空白 + Unicode
-// 空白表），手工判定免直引 unicode 包。
-func isSpaceRune(r rune) bool {
-	if r <= 0xff {
-		return r == '\t' || r == '\n' || r == '\v' || r == '\f' || r == '\r' || r == ' ' || r == 0x85 || r == 0xa0
-	}
-	switch r {
-	case 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000:
-		return true
-	}
-	return r >= 0x2000 && r <= 0x200a
-}
-
-// isASCIISpace isSpaceRune 的 ASCII 子集（'\t'..'\r' 与 ' '）。
+// isASCIISpace unicode.IsSpace 的 ASCII 子集（'\t'..'\r' 与 ' '）。
 func isASCIISpace(c byte) bool {
 	return c == ' ' || (c >= '\t' && c <= '\r')
 }
@@ -1197,7 +1186,7 @@ func connTag(typ string) string {
 	}
 	// 等价 strings.Fields(typ)[0]，但不分配（每连接每采样调用）。
 	// ASCII 快路径手工扫描：std=-l 构建下 TrimLeftFunc/IndexFunc
-	// 传 isSpaceRune 函数值无法去虚化，实测 sampleStats
+	// 传 unicode.IsSpace 函数值无法去虚化，实测 sampleStats
 	// 慢近一倍（15µs vs 8µs/50 连接）；clash_api type 恒 ASCII。
 	// 扫描中遇非 ASCII 字节（可能是 NBSP 等 unicode 空白）回退
 	// 原 unicode 空白逻辑，语义逐字等价。
@@ -1210,8 +1199,8 @@ func connTag(typ string) string {
 		j++
 	}
 	if j < len(typ) && typ[j] >= 0x80 {
-		typ = strings.TrimLeftFunc(typ, isSpaceRune)
-		if k := strings.IndexFunc(typ, isSpaceRune); k >= 0 {
+		typ = strings.TrimLeftFunc(typ, unicode.IsSpace)
+		if k := strings.IndexFunc(typ, unicode.IsSpace); k >= 0 {
 			typ = typ[:k]
 		}
 	} else {
