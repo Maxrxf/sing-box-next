@@ -67,61 +67,77 @@ func validateTemplateData(data []byte) bool {
 	return hasOutbound && hasNode
 }
 
-// 内嵌等价模板兜底（dns/tun+mixed/分组/分流骨架，自有编写）。
-// clash_api 只听回环 127.0.0.1:9090 且不设 secret：secret 写死在模板会变成
-// 所有安装共用的已知值，比无 secret 更差；回环监听下本机进程可达是客户端
-// dashboard 的固有取舍。
+// 内嵌兜底模板：Maxrxf/client_template 原文（拉取失败时用；含 http_clients、无 block 出站，1.14 check 通过）。
 const embeddedTemplate = `{
-  "log": {"level": "warn", "timestamp": true},
-  "experimental": {
-    "cache_file": {"enabled": true, "store_fakeip": true, "store_dns": true},
-    "clash_api": {"external_controller": "127.0.0.1:9090", "default_mode": "rule"}
-  },
+  "log": {"level": "error", "output": "box.log", "timestamp": true},
   "dns": {
     "servers": [
-      {"type": "tls", "tag": "google", "detour": "auto", "server": "8.8.8.8"},
-      {"type": "https", "tag": "local", "server": "223.5.5.5"},
-      {"type": "fakeip", "tag": "fakeip", "inet4_range": "198.18.0.0/15"}
+      {"type": "h3", "tag": "Remote", "detour": "Manual", "domain_resolver": "Hosts", "server": "cloudflare-dns.com"},
+      {"type": "h3", "tag": "Local", "domain_resolver": "Hosts", "server": "dns.alidns.com"},
+      {"type": "hosts", "tag": "Hosts", "predefined": {"dns.alidns.com": ["223.5.5.5", "223.6.6.6", "2400:3200::1", "2400:3200:baba::1"], "cloudflare-dns.com": ["1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"]}},
+      {"type": "fakeip", "tag": "FakeIP", "inet4_range": "198.18.0.0/15", "inet6_range": "fc00::/18"}
     ],
     "rules": [
-      {"clash_mode": "Direct", "action": "route", "server": "local"},
-      {"clash_mode": "Global", "action": "route", "server": "google"},
-      {"query_type": ["AAAA"], "action": "reject"},
-      {"rule_set": "geosite-cn", "action": "route", "server": "local"},
-      {"query_type": ["A"], "action": "route", "server": "fakeip"}
+      {"clash_mode": "Global", "server": "Remote"},
+      {"clash_mode": "Direct", "server": "Local"},
+      {"query_type": ["HTTPS", "SVCB"], "action": "reject"},
+      {"rule_set": ["category-ads-all", "openai@ads"], "action": "reject"},
+      {"rule_set": "bilibili@!cn", "server": "FakeIP", "rewrite_ttl": 1},
+      {"rule_set": "geolocation-cn", "server": "Local"},
+      {"rule_set": "geolocation-!cn", "server": "Remote"},
+      {"type": "logical", "mode": "and", "rules": [{"query_type": ["A", "AAAA"]}, {"rule_set": "geolocation-!cn", "invert": true}], "action": "evaluate", "server": "Remote", "timeout": "2s"},
+      {"match_response": true, "rule_set": "geoip-cn", "server": "Local"},
+      {"query_type": ["A", "AAAA"], "server": "FakeIP", "rewrite_ttl": 1}
     ],
-    "strategy": "prefer_ipv4"
+    "strategy": "prefer_ipv6", "cache_capacity": 8192,
+    "optimistic": {"enabled": true, "timeout": "3d"},
+    "reverse_mapping": true, "client_subnet": "202.96.0.0/11"
   },
+  "ntp": {"enabled": true, "server": "time.cloudflare.com", "server_port": 123},
+  "http_clients": [{"tag": "Manual", "detour": "Manual"}],
   "inbounds": [
-    {"type": "tun", "tag": "tun-in", "address": ["172.19.0.1/30"], "auto_route": true, "strict_route": true,
-     "platform": {"http_proxy": {"enabled": true, "server": "127.0.0.1", "server_port": 7890}}},
-    {"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 7890}
+    {"type": "tun", "tag": "tun-in", "address": ["172.18.0.1/30", "fdfe:dcba:9876::1/126"], "auto_route": true, "strict_route": true, "platform": {"http_proxy": {"enabled": true, "server": "127.0.0.1", "server_port": 2080}}},
+    {"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 2080}
   ],
   "outbounds": [
+    {"type": "direct", "tag": "Direct"},
     "<OUTBOUND_REPLACE>",
-    {"type": "urltest", "tag": "auto", "outbounds": ["<NODE_REPLACE>"],
-     "url": "http://www.gstatic.com/generate_204", "interval": "5m0s", "tolerance": 50},
-    {"type": "selector", "tag": "proxy", "outbounds": ["auto", "direct", "<NODE_REPLACE>"]},
-    {"type": "direct", "tag": "direct"},
-    {"type": "block", "tag": "block"}
+    {"type": "selector", "tag": "Manual", "outbounds": ["Direct", "Automatic", "<NODE_REPLACE>"], "default": "Automatic"},
+    {"type": "urltest", "tag": "Automatic", "outbounds": ["<NODE_REPLACE>"], "url": "http://www.gstatic.com/generate_204", "interval": "5m0s", "tolerance": 50},
+    {"type": "selector", "tag": "Bilibili@!cn", "outbounds": ["Manual", "<NODE_REPLACE>"]},
+    {"type": "selector", "tag": "Microsoft", "outbounds": ["Manual", "Direct", "<NODE_REPLACE>"]},
+    {"type": "selector", "tag": "Google", "outbounds": ["Manual", "<NODE_REPLACE>"]},
+    {"type": "selector", "tag": "Telegram", "outbounds": ["Manual", "<NODE_REPLACE>"]},
+    {"type": "selector", "tag": "ChatGPT", "outbounds": ["Manual", "<NODE_REPLACE>"]}
   ],
   "route": {
     "rules": [
-      {"action": "sniff"},
-      {"clash_mode": "Direct", "outbound": "direct"},
-      {"clash_mode": "Global", "outbound": "proxy"},
-      {"protocol": "dns", "action": "hijack-dns"},
-      {"rule_set": ["geosite-cn", "geoip-cn"], "outbound": "direct"},
-      {"ip_is_private": true, "outbound": "direct"}
+      {"clash_mode": "Global", "outbound": "Manual"},
+      {"clash_mode": "Direct", "outbound": "Direct"},
+      {"ip_is_private": true, "outbound": "Direct"},
+      {"type": "logical", "mode": "or", "rules": [{"domain_suffix": "mtalk.google.com"}, {"rule_set": ["geoip-telegram", "geoip-cn"]}], "invert": true, "action": "sniff"},
+      {"type": "logical", "mode": "or", "rules": [{"port": 53}, {"protocol": "dns"}], "action": "hijack-dns"},
+      {"protocol": "bittorrent", "outbound": "Direct"},
+      {"type": "logical", "mode": "or", "rules": [{"port": 853}, {"network": "udp", "port": 443}, {"protocol": "stun"}], "action": "reject", "no_drop": true},
+      {"rule_set": "bilibili@!cn", "outbound": "Bilibili@!cn"},
+      {"rule_set": ["geolocation-cn", "microsoft@cn", "google@cn", "private", "cn"], "outbound": "Direct"},
+      {"rule_set": "microsoft", "outbound": "Microsoft"},
+      {"rule_set": "google", "outbound": "Google"},
+      {"rule_set": "telegram", "outbound": "Telegram"},
+      {"rule_set": "openai", "outbound": "ChatGPT"},
+      {"inbound": "mixed-in", "action": "resolve"},
+      {"type": "logical", "mode": "and", "rules": [{"rule_set": "geoip-cn"}, {"rule_set": "geolocation-!cn", "invert": true}], "outbound": "Direct"},
+      {"rule_set": "geoip-telegram", "outbound": "Telegram"}
     ],
     "rule_set": [
-      {"type": "remote", "tag": "geosite-cn", "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs", "update_interval": "24h0m0s"},
-      {"type": "remote", "tag": "geoip-cn", "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-cn.srs", "update_interval": "24h0m0s"}
+      {"type": "remote", "tag": ["category-ads-all", "geolocation-!cn", "geolocation-cn", "bilibili@!cn", "microsoft@cn", "openai@ads", "google@cn", "microsoft", "telegram", "private", "google", "openai", "cn"], "format": "binary", "url": "https://raw.githubusercontent.com/nekolsd/sing-geosite/rule-set/{tag}.srs"},
+      {"type": "remote", "tag": "geoip-telegram", "format": "binary", "url": "https://raw.githubusercontent.com/nekolsd/geoip/release/srs/telegram.srs"},
+      {"type": "remote", "tag": "geoip-cn", "format": "binary", "url": "https://raw.githubusercontent.com/nekolsd/geoip/release/srs/cn.srs"}
     ],
-    "final": "auto",
-    "auto_detect_interface": true,
-    "default_domain_resolver": "local"
-  }
+    "final": "Manual", "auto_detect_interface": true,
+    "default_http_client": "Manual", "default_domain_resolver": "Local"
+  },
+  "experimental": {"cache_file": {"enabled": true, "store_fakeip": true, "store_dns": true}}
 }
 `
 
