@@ -14,6 +14,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -664,6 +665,125 @@ func TestDispatchRateLimit(t *testing.T) {
 	d.dispatchHandler(rec, httptest.NewRequest(http.MethodGet, "http://placeholder/x", nil))
 	if rec.Code != http.StatusTooManyRequests {
 		t.Errorf("dispatch over limit code = %d, want 429", rec.Code)
+	}
+}
+
+// 非 ws 请求不触碰 wsPath 锁：锁被占时洪泛请求仍先被限流 shed
+// （429），不排队等 mutex；wsPath 刷新读文件期间并发请求返回
+// 旧缓存，不堵在文件 IO 后。
+func TestDispatchNonWSBypassesWSPathLock(t *testing.T) {
+	d := newDaemon()
+	d.wsProxy = true
+	d.limiter = newRateLimiter(0, 0)
+	d.wsPathMu.Lock()
+	done := make(chan int, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		d.dispatchHandler(rec, httptest.NewRequest(http.MethodGet, "http://placeholder/x", nil))
+		done <- rec.Code
+	}()
+	select {
+	case code := <-done:
+		if code != http.StatusTooManyRequests {
+			t.Errorf("non-ws over limit code = %d, want 429", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("non-ws request blocked on wsPath lock before rate limit")
+	}
+	d.wsPathMu.Unlock()
+
+	// config 是 FIFO：刷新者读文件阻塞时，第二请求应立即得旧缓存
+	d.configDir = t.TempDir()
+	os.MkdirAll(filepath.Join(d.configDir, "conf"), 0o755)
+	if err := syscall.Mkfifo(d.configFile(), 0o600); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	d.wsPathCached, d.wsPathAt = "/old-vless", time.Time{}
+	refreshed := make(chan string, 1)
+	go func() { refreshed <- d.currentWSPath() }()
+	// 等刷新者占位（wsPathAt 更新）后，第二请求不排队
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		d.wsPathMu.Lock()
+		claimed := !d.wsPathAt.IsZero()
+		d.wsPathMu.Unlock()
+		if claimed || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	got := make(chan string, 1)
+	go func() { got <- d.currentWSPath() }()
+	select {
+	case p := <-got:
+		if p != "/old-vless" {
+			t.Errorf("concurrent ws path during refresh = %q, want stale cache", p)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("concurrent ws path blocked behind refresh file IO")
+	}
+	// 放行刷新者：写入新 config 后缓存更新
+	w, err := os.OpenFile(d.configFile(), os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.WriteString(`{"inbounds":[{"listen_port":18081,"transport":{"type":"ws","path":"/new-vless"}}]}`)
+	w.Close()
+	select {
+	case p := <-refreshed:
+		if p != "/new-vless" {
+			t.Errorf("refreshed ws path = %q, want /new-vless", p)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("ws path refresh did not finish")
+	}
+}
+
+// cert 重启在 state 锁外：重启命令执行期间（最坏 60 秒）
+// generate 落盘段能拿到 state 锁，不被堵；重启成功后 pending 清除。
+func TestCertRestartOutsideStateLock(t *testing.T) {
+	dir := t.TempDir()
+	binDir := t.TempDir()
+	marker := filepath.Join(dir, "restart-started")
+	script := "#!/bin/sh\ntouch \"" + marker + "\"\nsleep 3\n"
+	for _, name := range []string{"systemctl", "rc-service"} {
+		os.WriteFile(filepath.Join(binDir, name), []byte(script), 0o755)
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	d := newDaemon()
+	d.configDir = dir
+	os.MkdirAll(filepath.Join(dir, "sub"), 0o755)
+	d.certPending = &certPendingState{oldPEM: []byte("OLDPEM"), newPEM: []byte("NEWPEM"), synced: true}
+	os.WriteFile(d.certPendingFile(), []byte("OLDPEM"), 0o600)
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.renewCert200Checked()
+		done <- err
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("cert restart command did not start")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// 重启进行中 state 锁应可拿（generate 不被堵 60 秒）
+	lock, err := tryFlockFile(d.stateLockFile(), 0)
+	if err != nil {
+		t.Fatalf("state lock held during cert restart: %v", err)
+	}
+	unlockFlock(lock)
+	if err := <-done; err != nil {
+		t.Fatalf("renewCert200Checked: %v", err)
+	}
+	if d.certPending != nil {
+		t.Error("pending should clear after successful restart")
+	}
+	if _, err := os.Stat(d.certPendingFile()); !os.IsNotExist(err) {
+		t.Error("pending marker should be removed after successful restart")
 	}
 }
 
