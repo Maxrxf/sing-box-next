@@ -25,7 +25,7 @@ import (
 	"unicode"
 )
 
-const scriptVersion = "v7.21"
+const scriptVersion = "v7.22"
 const fallbackVersion = "1.14.11"
 const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
 const defaultAgentURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sb-agent-linux-{arch}"
@@ -111,6 +111,8 @@ type app struct {
 	subscribeArgo    string
 	dynamicSub       string
 	autoUpdate       string
+	warp             string
+	warpForce        bool // sb -d 重新注册 WARP（不持久化）
 	stats            string
 	subscribeToken   string
 	statsSecret      string
@@ -198,6 +200,7 @@ func newApp() *app {
 	a.subscribeArgo = envOr("SUBSCRIBE_ARGO", "true")
 	a.dynamicSub = envOr("DYNAMIC_SUB", "false")
 	a.autoUpdate = envOr("AUTO_UPDATE", "false")
+	a.warp = envOr("WARP", "false")
 	a.stats = envOr("STATS", "true")
 	a.hy2Obfs = envOr("HY2_OBFS", "gecko")
 	a.hy2Hopping = os.Getenv("HY2_HOPPING")
@@ -936,7 +939,7 @@ func (a *app) lastArgFields() map[string]*string {
 		"CDN": &a.cdn, "CDN_PORT": &a.cdnPort, "ARGO": &a.argo, "ARGO_DOMAIN": &a.argoDomain,
 		"ARGO_AUTH": &a.argoAuth, "NODE_NAME": &a.nodeName,
 		"CLIENT_TEMPLATE": &a.clientTemplate, "AGENT_URL": &a.agentURL, "SUBSCRIBE": &a.subscribe,
-		"SUBSCRIBE_ARGO": &a.subscribeArgo, "DYNAMIC_SUB": &a.dynamicSub, "AUTO_UPDATE": &a.autoUpdate,
+		"SUBSCRIBE_ARGO": &a.subscribeArgo, "DYNAMIC_SUB": &a.dynamicSub, "AUTO_UPDATE": &a.autoUpdate, "WARP": &a.warp,
 	}
 }
 
@@ -984,7 +987,8 @@ func (a *app) resetLastArgState() {
 	a.nodeName, a.nodeManual, a.nodeForceAuto = fresh.nodeName, false, false
 	a.clientTemplate, a.agentURL = fresh.clientTemplate, fresh.agentURL
 	a.subscribe, a.subscribeArgo = fresh.subscribe, fresh.subscribeArgo
-	a.dynamicSub, a.autoUpdate = fresh.dynamicSub, fresh.autoUpdate
+	a.dynamicSub, a.autoUpdate, a.warp = fresh.dynamicSub, fresh.autoUpdate, fresh.warp
+	a.warpForce = false
 	a.serverIPOver = fresh.serverIPOver
 	a.protocols, a.savedProtocols = defaultProtocols(), ""
 	a.portMapCanon, a.portMapAligned, a.loadedPortMap = false, "", ""
@@ -1037,7 +1041,7 @@ func validLastArgValue(key, v string) bool {
 	switch key {
 	case "NODE_NAME", "ARGO_AUTH": // 节点名可含空格；Argo 凭据 Json 可含空格（消费侧再验）
 		return true
-	case "SUBSCRIBE", "SUBSCRIBE_ARGO", "DYNAMIC_SUB", "AUTO_UPDATE", "ARGO":
+	case "SUBSCRIBE", "SUBSCRIBE_ARGO", "DYNAMIC_SUB", "AUTO_UPDATE", "ARGO", "WARP":
 		return v == "true" || v == "false"
 	case "HY2_UP", "HY2_DOWN":
 		n, err := strconv.Atoi(v)
@@ -1432,6 +1436,7 @@ func (a *app) saveLastArgs() {
 		{"SUBSCRIBE_ARGO", strOr(a.subscribeArgo, "true"), true},
 		{"DYNAMIC_SUB", strOr(a.dynamicSub, "false"), true},
 		{"AUTO_UPDATE", strOr(a.autoUpdate, "false"), true},
+		{"WARP", strOr(a.warp, "false"), true},
 		{"ARGO", strOr(a.argo, "false"), true},
 		{"ARGO_DOMAIN", a.argoDomain, false},
 		{"ARGO_AUTH", a.argoAuth, false},
