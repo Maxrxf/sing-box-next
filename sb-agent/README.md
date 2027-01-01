@@ -1,6 +1,6 @@
 # sb-agent
 
-sing-box 安装脚本的 Go 本体（v7.14，sb-agent v2.0.10）：菜单/向导/参数解析/下载/
+sing-box 安装脚本的 Go 本体（v7.15，sb-agent v2.0.11）：菜单/向导/参数解析/下载/
 防火墙/sysctl/服务注册/卸载/配置生成/常驻守护全部在此。bash 脚本只剩引导层
 （探测架构、找或下载 agent、exec 传参）；sb 快捷指令直接指向本二进制
 （无参数进菜单，-n/-d/-r/-s/-a/-t/-v/-u/-l 与旧 sb 一致；守护模式由服务定义
@@ -41,6 +41,9 @@ SHA256SUMS。无二进制且下载失败时报错并给获取方式。
   --argo-restart-cmd 逗号分隔 argv 传入重启命令，Token 模式重启 ws 临时隧道 argo-ws）；
   冷却 5 分钟、连续 3 次停手，固定隧道与 metrics 无响应（手动停）不自愈。
 
-- 协议选择输入只接受字母：a=全选 b=xtls-reality c=hysteria2 d=tuic
-  e=vless-ws-tls f=anytls-reality g=naive h=snell（如 --protocols bcdf）；
+- 协议选择输入只接受字母：a=全选 b=xtls-reality c=hysteria2
+  d=anytls-reality e=tuic f=naive g=snell h=vless-ws-tls（如 --protocols bcdf）；
+  默认端口 xtls/hy2 443、anytls/tuic 8443、naive 2053、snell 2083，
+  ws Argo 回环占端口列表末位。存量 config 按协议名反推并归一化新序，
+  端口与 PORT_MAP 按名迁移不变；
   全名/别名报错并提示字母对照。向导/菜单/文案仍展示全名+字母。
