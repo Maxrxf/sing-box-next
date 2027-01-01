@@ -25,6 +25,10 @@ func systemdUnitName(key string) string {
 // openrcDefinition：命令都是简单 argv，拆首词为 command、余下为 command_args；
 // 首词无路径时解析为绝对路径，避免 OpenRC 环境 PATH 差异；args 转义防注入。
 func openrcDefinition(key, label, cmd, configDir string) string {
+	return openrcDefinitionEnv(key, label, cmd, configDir, "")
+}
+
+func openrcDefinitionEnv(key, label, cmd, configDir, envFile string) string {
 	svc := openrcSvcName(key)
 	bin, args := cmd, ""
 	if i := strings.Index(cmd, " "); i >= 0 {
@@ -37,26 +41,36 @@ func openrcDefinition(key, label, cmd, configDir string) string {
 	}
 	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`, "`", "\\`")
 	args = r.Replace(args)
+	envLine := ""
+	if envFile != "" {
+		envLine = fmt.Sprintf("if [ -r \"%s\" ]; then set -a; . \"%s\"; set +a; fi\n", envFile, envFile)
+	}
 	return fmt.Sprintf(`#!/sbin/openrc-run
 # sing-box-openrc：%s，由安装脚本生成，别手动改（重跑 generate-config 会覆盖）。
 name="%s"
 description="%s"
 command="%s"
 command_args="%s"
-command_background="yes"
+supervisor="supervise-daemon"
+respawn_delay=5
+respawn_max=0
 pidfile="/run/%s.pid"
 directory="%s"
 output_log="%s/log/%s.log"
 error_log="%s/log/%s.log"
-
+%s
 depend() {
     need net
 }
-`, label, svc, label, bin, args, svc, configDir, configDir, key, configDir, key)
+`, label, svc, label, bin, args, svc, configDir, configDir, key, configDir, key, envLine)
 }
 
 // systemdDefinition：描述与加固参数按 key 模板化
 func systemdDefinition(key, cmd, configDir string) string {
+	return systemdDefinitionEnv(key, cmd, configDir, "")
+}
+
+func systemdDefinitionEnv(key, cmd, configDir, envFile string) string {
 	var desc, after, extra string
 	switch key {
 	case "sing-box":
@@ -72,6 +86,10 @@ func systemdDefinition(key, cmd, configDir string) string {
 		after = "network.target"
 		extra = "NoNewPrivileges=yes\nTimeoutStartSec=0\nRestartSec=5s"
 	}
-	return fmt.Sprintf("[Unit]\nDescription=%s\nAfter=%s\n\n[Service]\nType=simple\nWorkingDirectory=%s\nExecStart=%s\nRestart=on-failure\n%s\n\n[Install]\nWantedBy=multi-user.target\n",
-		desc, after, configDir, cmd, extra)
+	envLine := ""
+	if envFile != "" {
+		envLine = "EnvironmentFile=" + envFile + "\n"
+	}
+	return fmt.Sprintf("[Unit]\nDescription=%s\nAfter=%s\n\n[Service]\nType=simple\nWorkingDirectory=%s\n%sExecStart=%s\nRestart=on-failure\n%s\n\n[Install]\nWantedBy=multi-user.target\n",
+		desc, after, configDir, envLine, cmd, extra)
 }
