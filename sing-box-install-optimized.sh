@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box 安装脚本 v7.8 —— 七个协议
+# sing-box 安装脚本 v7.9 —— 七个协议
 # 菜单/向导/参数/下载/防火墙/sysctl/服务/卸载全在 sb-agent（Go）；本脚本只
 #   探测架构、找到或下载 agent、exec 传参。sb 快捷指令直接指向 agent 二进制。
 #   一行安装：bash <(curl -fsSL https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sing-box-install-optimized.sh) -l
