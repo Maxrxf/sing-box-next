@@ -810,3 +810,105 @@ func TestFetchConnectionsImpostorNoSecret(t *testing.T) {
 		t.Error("request (with secret) was sent to impostor")
 	}
 }
+
+// v7.30 补测：订阅负向矩阵（错 token/子路径/format/方法/文件缺失/HEAD）。
+func TestServeSubscribeNegative(t *testing.T) {
+	d := newDaemon()
+	d.subscribe = true
+	dir := t.TempDir()
+	d.configDir = dir
+	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".subscribe-token"), []byte("tok123"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sub", "subscription.b64"), []byte("QUJD"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		method, path string
+		wantHit      bool
+		wantCode     int
+	}{
+		{http.MethodGet, "/wrong/sub", false, 0},
+		{http.MethodGet, "/tok123", false, 0},
+		{http.MethodGet, "/tok123/", false, 0},
+		{http.MethodGet, "/tok123/other", false, 0},
+		{http.MethodGet, "/tok123/sub?format=bad", false, 0},
+		{http.MethodGet, "/tok123/sub?format=base64", false, 0},
+		{http.MethodPost, "/tok123/sub", false, 0},
+		{http.MethodGet, "/tok123/sub", true, 200},
+		{http.MethodHead, "/tok123/sub", true, 200},
+		{http.MethodGet, "/tok123/sub?format=txt", true, 404}, // txt 文件缺失
+	}
+	for _, c := range cases {
+		rec := httptest.NewRecorder()
+		hit := d.serveSubscribe(rec, httptest.NewRequest(c.method, "http://placeholder"+c.path, nil))
+		if hit != c.wantHit {
+			t.Errorf("%s %s hit=%v want %v", c.method, c.path, hit, c.wantHit)
+			continue
+		}
+		if c.wantHit && rec.Code != c.wantCode {
+			t.Errorf("%s %s code=%d want %d", c.method, c.path, rec.Code, c.wantCode)
+		}
+		if c.method == http.MethodHead && rec.Body.Len() != 0 {
+			t.Errorf("HEAD 不应有 body，得 %d 字节", rec.Body.Len())
+		}
+	}
+	d.subscribe = false
+	rec := httptest.NewRecorder()
+	if d.serveSubscribe(rec, httptest.NewRequest(http.MethodGet, "http://placeholder/tok123/sub", nil)) {
+		t.Error("subscribe 关闭时不应命中")
+	}
+}
+
+// v7.30 补测：rotateLogFile 真截断（尾部行对齐、未超阈值不动、无换行）。
+func TestRotateLogFileTruncate(t *testing.T) {
+	dir := t.TempDir()
+	// 未超阈值不动
+	small := filepath.Join(dir, "small.log")
+	if err := os.WriteFile(small, []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rotateLogFile(small)
+	if data, _ := os.ReadFile(small); string(data) != "hello\n" {
+		t.Fatalf("小文件被改动: %q", data)
+	}
+	// 超阈值：尾部保留且行对齐（首行完整）、末尾标记保留
+	big := filepath.Join(dir, "big.log")
+	line := strings.Repeat("x", 99) + "\n" // 100 字节/行
+	var b strings.Builder
+	for b.Len() <= logRotateMaxSize {
+		b.WriteString(line)
+	}
+	b.WriteString("TAIL-MARKER\n")
+	if err := os.WriteFile(big, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rotateLogFile(big)
+	data, err := os.ReadFile(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) > logRotateKeepSize {
+		t.Fatalf("截断后 %d 字节 > 保留上限 %d", len(data), logRotateKeepSize)
+	}
+	if !strings.HasSuffix(string(data), "TAIL-MARKER\n") {
+		t.Fatal("尾部标记丢失")
+	}
+	if first := strings.SplitN(string(data), "\n", 2)[0]; first != strings.Repeat("x", 99) {
+		t.Fatalf("首行未行对齐: %q", first)
+	}
+	// 无换行超大文件：保留尾部上限、不崩
+	nonl := filepath.Join(dir, "nonl.log")
+	if err := os.WriteFile(nonl, []byte(strings.Repeat("y", logRotateMaxSize+100)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rotateLogFile(nonl)
+	if st, err := os.Stat(nonl); err != nil || st.Size() > logRotateKeepSize {
+		t.Fatalf("无换行截断后 size=%v err=%v", st, err)
+	}
+	// 不存在文件：跳过不崩
+	rotateLogFile(filepath.Join(dir, "nope.log"))
+}
