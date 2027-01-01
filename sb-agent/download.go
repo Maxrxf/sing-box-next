@@ -341,6 +341,14 @@ func (a *app) installSingboxTar(version, workDir string) bool {
 	if !a.downloadBinarySHA(fmt.Sprintf("https://github.com/SagerNet/sing-box/releases/download/v%s/%s.tar.gz", version, base), tarPath, verifyTarGz, githubAssetDigest("SagerNet/sing-box", "v"+version, base+".tar.gz")) {
 		return false
 	}
+	return a.extractSingboxTar(tarPath, base)
+}
+
+// extractSingboxTar 从已校验 tar.gz 只提取 base/sing-box 普通
+// 文件（异名/符号链接/目录条目一律跳过，防路径穿越与链接
+// 攻击），大小上限防解压炸弹，验可执行后原子 rename 落位；
+// 任一步失败现有 binPath 不动。独立成函数供守卫单测直测。
+func (a *app) extractSingboxTar(tarPath, base string) bool {
 	f, err := os.Open(tarPath)
 	if err != nil {
 		return false
@@ -739,7 +747,7 @@ func downloadAgentBinary(agentURL, dest, wantAgentVer string) bool {
 	url := strings.ReplaceAll(agentURL, "{arch}", arch)
 	destVer := agentVersionOf(dest)
 	verify := func(p string) bool {
-		out := cmdOut(p, "--version")
+		out := cmdOutTimeout(10*time.Second, p, "--version")
 		if !strings.Contains(out, "sb-agent") {
 			return false
 		}
@@ -835,7 +843,7 @@ func (a *app) doUpdateAgent() int {
 		a.fixf("改用 https:// 地址（--agent-url https://.../sb-agent-linux-{arch}，同目录须有 VERSION 与 SHA256SUMS），或去掉 --agent-url 恢复默认 Release")
 		return 1
 	}
-	a.infof("当前 %s（%s），检查 Release 最新版...", scriptVersion, version)
+	a.infof("当前 %s（%s），检查 Release 最新版...", scriptVersion, agentVersion)
 	updated, msg := updateAgentCore(a.agentURL, a.paths)
 	if !updated {
 		if strings.HasPrefix(msg, "已是最新版") {
