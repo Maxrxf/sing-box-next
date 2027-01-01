@@ -5,6 +5,7 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -393,7 +394,7 @@ func randInt(lo, hi int) int { // 闭区间 [lo,hi]，crypto/rand
 	if _, err := rand.Read(b[:]); err != nil {
 		return (lo + hi) / 2
 	}
-	return lo + int((uint32(b[0])<<24|uint32(b[1])<<16|uint32(b[2])<<8|uint32(b[3]))%uint32(hi-lo+1))
+	return lo + int(binary.BigEndian.Uint32(b[:])%uint32(hi-lo+1))
 }
 
 // padRange 以默认 [defLo,defHi] 为中心温和扰动：边界各 ±pct%，且保证 lo<hi、
