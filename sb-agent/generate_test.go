@@ -79,7 +79,7 @@ func TestCommitStagedLocked(t *testing.T) {
 	a.subscribeToken = "newsubtoken"
 	a.stats, a.statsSecret = "true", "newstatssecret"
 
-	if err := a.commitStagedLocked(&genStaging{app: a, stageDir: stage}); err != nil {
+	if err := a.commitStagedLocked(&genStaging{stageDir: stage}); err != nil {
 		t.Fatal(err)
 	}
 	for rel, want := range map[string]string{
@@ -242,8 +242,8 @@ func TestAudit2ClientCheckFailStillDistributed(t *testing.T) {
 }
 
 func TestTemplateHTTPBanned(t *testing.T) {
-	a := &app{out: &strings.Builder{}, errOut: &strings.Builder{}, logFile: os.DevNull,
-		configDir: t.TempDir(), genTmp: t.TempDir(), clientTemplate: "http://example.com/tpl"}
+	a := &app{runtimeState: runtimeState{out: &strings.Builder{}, errOut: &strings.Builder{}, logFile: os.DevNull},
+		paths: paths{configDir: t.TempDir()}, genCtx: genCtx{genTmp: t.TempDir()}, settings: settings{clientTemplate: "http://example.com/tpl"}}
 	if a.prepareClientTemplate() {
 		t.Error("http template should be rejected")
 	}
