@@ -8,6 +8,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -99,7 +100,48 @@ func agentArch() string {
 	return ""
 }
 
-// downloadAgentBinary 下载并原子替换 dest；verify 验 --version 可执行
+// parseSHA256SUMS 从 "hex  filename" 清单取指定文件哈希。
+func parseSHA256SUMS(body, name string) string {
+	for _, line := range strings.Split(body, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && strings.TrimPrefix(fields[1], "*") == name && len(fields[0]) == 64 {
+			return strings.ToLower(fields[0])
+		}
+	}
+	return ""
+}
+
+// fetchAgentSHA 从 agent 下载 URL 同目录的 SHA256SUMS 取对应架构哈希；
+// 推导不出或拉不到返回空（downloadBinarySHA 会明确警告后降级）。
+func fetchAgentSHA(agentURL, arch string) string {
+	sumsURL := ""
+	switch {
+	case strings.Contains(agentURL, "sb-agent-linux-{arch}"):
+		sumsURL = strings.Replace(agentURL, "sb-agent-linux-{arch}", "SHA256SUMS", 1)
+	case strings.Contains(agentURL, "sb-agent-linux-"+arch):
+		sumsURL = strings.Replace(agentURL, "sb-agent-linux-"+arch, "SHA256SUMS", 1)
+	default:
+		return ""
+	}
+	for _, u := range mirrorURLs(sumsURL) {
+		client := &http.Client{Timeout: 15 * time.Second}
+		resp, err := client.Get(u)
+		if err != nil {
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			continue
+		}
+		if sha := parseSHA256SUMS(string(body), "sb-agent-linux-"+arch); sha != "" {
+			return sha
+		}
+	}
+	return ""
+}
+
+// downloadAgentBinary 下载并原子替换 dest；先验 SHA256SUMS 哈希，verify 验 --version 可执行
 // 且（版本文件给了 agent 版时）版本串匹配。失败不动现有 dest。
 func downloadAgentBinary(agentURL, dest, wantAgentVer string) bool {
 	arch := agentArch()
@@ -115,7 +157,7 @@ func downloadAgentBinary(agentURL, dest, wantAgentVer string) bool {
 		return wantAgentVer == "" || strings.Contains(out, wantAgentVer)
 	}
 	a := &app{out: os.Stdout, errOut: os.Stderr, logFile: os.DevNull}
-	return a.downloadBinary(url, dest, verify)
+	return a.downloadBinarySHA(url, dest, verify, fetchAgentSHA(agentURL, arch))
 }
 
 // updateAgentCore 检查并（有新版时）更新；返回 (已更新, 错误说明)
