@@ -217,6 +217,8 @@ func TestSvcDefinitions(t *testing.T) {
 		"Description=sing-box service\nDocumentation=https://sing-box.sagernet.org/",
 		"ExecStart=/usr/local/bin/sing-box run -c /etc/sing-box/conf/config.json",
 		"ExecReload=/bin/kill -HUP $MAINPID", "LimitNOFILE=1000000",
+		// ProtectSystem=strict 下 WARP cache.db（conf/cache.db）须可写
+		"ProtectSystem=strict", "ReadWritePaths=/etc/sing-box",
 		"WantedBy=multi-user.target",
 	} {
 		if !strings.Contains(unit, want) {
