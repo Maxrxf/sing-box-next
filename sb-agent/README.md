@@ -1,6 +1,6 @@
 # sb-agent
 
-sing-box 安装脚本的 Go 本体（v7.27，sb-agent v2.0.23）：菜单/向导/参数解析/下载/
+sing-box 安装脚本的 Go 本体（v7.28，sb-agent v2.0.24）：菜单/向导/参数解析/下载/
 防火墙/sysctl/服务注册/卸载/配置生成/常驻守护全部在此。bash 脚本只剩引导层
 （探测架构、找或下载 agent、exec 传参）；sb 快捷指令直接指向本二进制
 （无参数进菜单，-n/-d/-r/-s/-a/-t/-v/-u/-l 与旧 sb 一致；守护模式由服务定义
@@ -18,17 +18,20 @@ sing-box 安装脚本的 Go 本体（v7.27，sb-agent v2.0.23）：菜单/向导
 - stats：读 clash_api /connections 聚合，状态 .stats-state.json（格式与旧版一致）；
   --once / --reset 供 sb -t 调用。
 
-构建（静态二进制）：
-  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o sb-agent .
-  CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags='-s -w' -o sb-agent-arm64 .
+构建（静态二进制，发布由 GitHub Actions 工作流 .github/workflows/release.yml
+在 tag v* 时自动完成；本地 release.sh 只做打 tag 前校验）：
+  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags nethttpomithttp2 -gcflags=-l -ldflags='-s -w' -o sb-agent-linux-amd64 .
+  CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -tags nethttpomithttp2 -gcflags=-l -ldflags='-s -w' -o sb-agent-linux-arm64 .
 
 引导层获取二进制顺序：--agent-bin/SB_AGENT_BIN > 脚本同目录 sb-agent-linux-<arch>、
 sb-agent > /etc/sing-box/sb-agent > PATH > --agent-url 下载（支持 {arch} 占位符，
 GitHub 直连失败试镜像 SB_GH_MIRROR；armv7/armv6 无官方二进制，本地没有直接提示
---agent-bin，不下载不存在的资产）。下载先验同目录 SHA256SUMS 哈希再执行，
-取不到校验和明确警告后降级 --version 校验。sing-box/cloudflared 下载验上游
-release digest，agent 自动更新（sb update-agent / 守护 --auto-update）同验
-SHA256SUMS。无二进制且下载失败时报错并给获取方式。
+--agent-bin，不下载不存在的资产）。默认下载源为 GitHub Release
+（releases/latest/download/sb-agent-linux-{arch}，二进制不存仓库）；
+VERSION/SHA256SUMS 为同 release assets，按同目录约定推导。下载先验
+SHA256SUMS 哈希再执行，取不到校验和 fail-closed 拒绝。sing-box/cloudflared
+下载验上游 release digest，agent 自动更新（sb update-agent / 守护
+--auto-update）同验 SHA256SUMS。无二进制且下载失败时报错并给获取方式。
 - WARP 出站默认关（--warp true / sb -d 第 15 项）：agent 内置注册
   Cloudflare WARP 存 .warp.json（600，复用、可重新注册），注入 wireguard
   endpoint + SagerNet geosite 远程规则集（流媒体+AI，每日更新）分流，
