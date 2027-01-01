@@ -136,7 +136,7 @@ func (a *app) configDirProcesses() []int {
 		if err != nil {
 			continue
 		}
-		switch filepath.Base(exe) {
+		switch strings.TrimSuffix(filepath.Base(exe), " (deleted)") {
 		case "sing-box", "cloudflared", "sb-agent":
 		default:
 			continue
@@ -158,7 +158,7 @@ func (a *app) pidfileRunning(name string) bool {
 		return false
 	}
 	if exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); err == nil {
-		switch filepath.Base(exe) {
+		switch strings.TrimSuffix(filepath.Base(exe), " (deleted)") {
 		case "sing-box", "cloudflared", "sb-agent":
 		default:
 			return false // pid 已被无关进程复用，pidfile 过期
@@ -179,11 +179,11 @@ func (a *app) menuServiceRunning(name string) bool {
 			exe, _ := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
 			switch name {
 			case "sing-box":
-				if filepath.Base(exe) == "sing-box" {
+				if strings.TrimSuffix(filepath.Base(exe), " (deleted)") == "sing-box" {
 					return true
 				}
 			case "argo", "argo-ws":
-				if filepath.Base(exe) == "cloudflared" {
+				if strings.TrimSuffix(filepath.Base(exe), " (deleted)") == "cloudflared" {
 					return true
 				}
 			}
