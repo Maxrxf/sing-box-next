@@ -3,10 +3,10 @@ package main
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // 已装管理：节点展示、改参数菜单、增删协议、服务启停。
@@ -33,6 +33,17 @@ func (a *app) installSbShortcut() {
 	}
 	a.ensureDirs()
 	os.MkdirAll(filepath.Dir(a.sbPath), 0o755)
+	// 已有 sb 不是我们的（非指向 agent 的软链、探版不是 sb-agent）
+	// 不 clobber 别家工具，警告后跳过。
+	if target, err := os.Readlink(a.sbPath); err == nil {
+		if target != a.agentBin {
+			a.warnf("%s 已存在且指向 %s（非本脚本），sb 快捷指令未创建", a.sbPath, target)
+			return
+		}
+	} else if _, err := os.Stat(a.sbPath); err == nil && agentVersionOf(a.sbPath) == "" {
+		a.warnf("%s 已存在且不是 sb-agent（别家工具？），sb 快捷指令未创建", a.sbPath)
+		return
+	}
 	os.Remove(a.sbPath)
 	if err := os.Symlink(a.agentBin, a.sbPath); err != nil {
 		// 软链失败（如跨文件系统限制）退回复制
@@ -45,7 +56,16 @@ func (a *app) installSbShortcut() {
 	a.logf("创建快捷指令 [ sb ] 成功：sb 菜单 / sb -n 节点 / sb -d 改参数 / sb -r 增删协议 / sb -t 流量统计")
 }
 func (a *app) removeSbShortcut() {
-	os.Remove(a.sbPath)
+	// 只删自己的：软链指向 configDir 内 agent，或探版是 sb-agent。
+	if target, err := os.Readlink(a.sbPath); err == nil {
+		if strings.HasPrefix(target, a.configDir+"/") {
+			os.Remove(a.sbPath)
+		}
+		return
+	}
+	if agentVersionOf(a.sbPath) != "" {
+		os.Remove(a.sbPath)
+	}
 }
 
 func (a *app) showNodes() int {
@@ -107,9 +127,12 @@ func (a *app) showNodes() int {
 		a.println("")
 	}
 	if a.nodesFull {
-		if data, err := os.ReadFile(infoFile); err == nil {
-			fmt.Fprint(a.out, string(data))
+		data, err := os.ReadFile(infoFile)
+		if err != nil {
+			a.printf("节点信息文件不可读（%s）：%v，请重跑 generate-config 重新生成。\n", infoFile, err)
+			return 1
 		}
+		fmt.Fprint(a.out, string(data))
 		if data, err := os.ReadFile(a.subB64File()); err == nil {
 			a.println("")
 			a.println("订阅 base64（贴给客户端导入）：")
@@ -128,11 +151,14 @@ func (a *app) showNodes() int {
 	a.printf("端口：%s | SNI：%s | 节点名：%s\n", a.portsLabel(), strOr(a.sni, defaultSNI), strOr(a.nodeName, "自动（国旗+主机名）"))
 	a.println("")
 	a.println("链接：")
-	if data, err := os.ReadFile(txtFile); err == nil {
-		fmt.Fprint(a.out, string(data))
-		if !strings.HasSuffix(string(data), "\n") {
-			a.println("")
-		}
+	data, err := os.ReadFile(txtFile)
+	if err != nil {
+		a.printf("链接文件不可读（%s）：%v，请重跑 generate-config 重新生成。\n", txtFile, err)
+		return 1
+	}
+	fmt.Fprint(a.out, string(data))
+	if !strings.HasSuffix(string(data), "\n") {
+		a.println("")
 	}
 	a.println("")
 	a.printf("参数明细：%s（sb -n --full 全量显示，含 base64 与伪装说明）\n", infoFile)
@@ -679,6 +705,12 @@ func (a *app) toggleService(svc, label string) int {
 					systemctlToggle(n, false)
 				}
 			}
+			for _, n := range names {
+				if active(n) {
+					a.printf("Argo 停止失败（%s 仍在运行），看日志排查后重试。\n", n)
+					return 1
+				}
+			}
 			a.println("Argo 已停止（sb-agent 保持运行，统计/本地订阅不受影响）")
 			a.dangerf("停止期间 vless-ws-tls 与订阅链接不可达，直连协议不受影响；sb -a 可重新启动")
 		} else {
@@ -694,6 +726,12 @@ func (a *app) toggleService(svc, label string) int {
 					a.manualStart(n, n)
 				} else {
 					systemctlToggle(n, true)
+				}
+			}
+			for _, n := range names {
+				if !active(n) {
+					a.printf("Argo 启动失败（%s 未运行），看隧道日志排查。\n", n)
+					return 1
 				}
 			}
 			a.println("Argo 已启动")
@@ -718,6 +756,10 @@ func (a *app) toggleService(svc, label string) int {
 	}
 	if a.serviceActive(svc) {
 		systemctlToggle(svc, false)
+		if a.serviceActive(svc) {
+			a.printf("%s 停止失败（仍在运行），看日志：journalctl -u %s -n 50\n", label, svc)
+			return 1
+		}
 		a.printf("%s 已停止\n", label)
 	} else {
 		systemctlToggle(svc, true)
@@ -751,7 +793,7 @@ func (a *app) doStatus() {
 		}
 		return
 	}
-	out, err := exec.Command("systemctl", "status", "sing-box", "--no-pager", "-l").CombinedOutput()
+	out, err := cmdCombined(15*time.Second, "systemctl", "status", "sing-box", "--no-pager", "-l")
 	if err != nil && len(out) == 0 {
 		a.println("systemd 未运行 sing-box")
 		return
