@@ -25,7 +25,7 @@ import (
 	"unicode"
 )
 
-const scriptVersion = "v7.24"
+const scriptVersion = "v7.25"
 const fallbackVersion = "1.14.11"
 const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
 const defaultAgentURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sb-agent-linux-{arch}"
