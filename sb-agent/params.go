@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,7 +22,7 @@ import (
 // app 核心：版本/默认地址常量、app 状态结构、日志与输出。
 // bash 只剩引导层（下载 agent 后 exec），sb 快捷指令直接指向 agent 二进制。
 
-const scriptVersion = "v7.37"
+const scriptVersion = "v7.38"
 const fallbackVersion = "1.14.11"
 const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
 
@@ -195,6 +194,7 @@ type genCtx struct {
 	genNodeEnc       string
 	wsEnabled        bool
 	genTmp           string
+	genBackup        string      // 本次 generate 落盘前备份的旧 config（启动失败回滚用）
 	stage            *genStaging // 当前 generate 暂存（菜单内多次 generate 逐次重置）
 }
 
@@ -505,9 +505,105 @@ func validHostOrIP(s string) bool {
 	return validDomainName(s)
 }
 
-var uuidRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+// 手写字符集校验替代 regexp（整包移除省体积）：与原正则逐一对应，
+// $ 为文本末尾（非行尾），\s=[\t\n\f\r ]，字符类均为 ASCII。
+func isDigitB(c byte) bool { return c >= '0' && c <= '9' }
+func isAlnumB(c byte) bool {
+	return isDigitB(c) || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
 
-func validUUID(s string) bool { return uuidRe.MatchString(s) }
+// charsetOK 全串为字母数字+extra 且长度在 [min,max]（max<0 不限）
+func charsetOK(s, extra string, min, max int) bool {
+	if len(s) < min || max >= 0 && len(s) > max {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isAlnumB(s[i]) && !strings.ContainsRune(extra, rune(s[i])) {
+			return false
+		}
+	}
+	return true
+}
+
+// headCharsetOK 首字符字母数字、其余字母数字+extra，长度 1..max（max<0 不限）
+func headCharsetOK(s, extra string, max int) bool {
+	if s == "" || !isAlnumB(s[0]) || max >= 0 && len(s) > max {
+		return false
+	}
+	return charsetOK(s[1:], extra, 0, -1)
+}
+
+func isWSB(c byte) bool { return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r' }
+
+// trimLeftWS 去行首 \s（原 ^\s* 前缀）
+func trimLeftWS(s string) string { return strings.TrimLeft(s, " \t\n\f\r") }
+
+func skipWS(s string, i int) int {
+	for i < len(s) && isWSB(s[i]) {
+		i++
+	}
+	return i
+}
+
+// hasLinePrefix (?m)^prefix
+func hasLinePrefix(s, prefix string) bool {
+	return strings.HasPrefix(s, prefix) || strings.Contains(s, "\n"+prefix)
+}
+
+// hoppingParts ^([0-9]+):([0-9]+)$
+func hoppingParts(s string) (string, string, bool) {
+	lo, hi, ok := strings.Cut(s, ":")
+	return lo, hi, ok && isAllDigits(lo) && isAllDigits(hi)
+}
+
+func validHopping(s string) bool { _, _, ok := hoppingParts(s); return ok }
+
+// scanJSONField 找 "key"\s*:\s*"([^"]*)" 首个捕获满足 valid 者
+// （valid=nil 不限；某处结构/捕获不合时继续找下一处，同 FindStringSubmatch）。
+func scanJSONField(s, key string, valid func(string) bool) (string, bool) {
+	pat := "\"" + key + "\""
+	for from := 0; ; {
+		i := strings.Index(s[from:], pat)
+		if i < 0 {
+			return "", false
+		}
+		i += from
+		j := skipWS(s, i+len(pat))
+		if j < len(s) && s[j] == ':' {
+			j = skipWS(s, j+1)
+			if j < len(s) && s[j] == '"' {
+				if k := strings.IndexByte(s[j+1:], '"'); k >= 0 {
+					if v := s[j+1 : j+1+k]; valid == nil || valid(v) {
+						return v, true
+					}
+				}
+			}
+		}
+		from = i + 1
+	}
+}
+
+func validCountryCode(s string) bool {
+	return len(s) == 2 && s[0] >= 'A' && s[0] <= 'Z' && s[1] >= 'A' && s[1] <= 'Z'
+}
+
+// validUUID ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$
+func validUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return false
+			}
+		} else if !isDigitB(c) && !(c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
+}
 
 // isReservedPort 本机保留口：agent 分流/ws 回源/ws metrics/统计 clash_api
 func isReservedPort(n int) bool {
@@ -611,11 +707,13 @@ func remapPortsFor(oldList, oldPorts, newList string) string {
 }
 
 func portsListValid(list, protos string) bool {
-	list = strings.ReplaceAll(list, " ", "")
 	parr := strings.Split(protos, ",")
 	var ports []string
 	if list != "" {
 		ports = strings.Split(list, ",")
+		for i := range ports {
+			ports[i] = strings.TrimSpace(ports[i]) // 只容忍逗号旁空白，数字内部空格仍非法
+		}
 	}
 	if len(ports) > len(parr) {
 		return false
@@ -677,6 +775,9 @@ func (a *app) prepareEffectivePorts() {
 			a.portsArr = append(a.portsArr, "")
 		}
 	}
+	for i := range a.portsArr {
+		a.portsArr[i] = strings.TrimSpace(a.portsArr[i])
+	}
 	if !portsListValid(strings.Join(a.portsArr, ","), cur) {
 		a.fatalf("", "端口列表非法：%s（--ports 需与协议顺序对齐、空位=默认、1-65535、同传输不重复）", a.ports)
 	}
@@ -684,16 +785,33 @@ func (a *app) prepareEffectivePorts() {
 	for i, proto := range a.protosArr {
 		port := cfPortOf(proto)
 		if i < len(a.portsArr) && a.portsArr[i] != "" {
-			port, _ = strconv.Atoi(a.portsArr[i])
+			port, _ = strconv.Atoi(a.portsArr[i]) // 已校验+去空白，不会落 0
 		}
 		a.effPorts = append(a.effPorts, port)
 	}
 	a.ports = trimJoined(a.portsArr)
+	// hopping 的 UDP REDIRECT 会劫走范围内其它 UDP 协议（tuic/naive）
+	// 的包：范围覆盖其监听口时拒绝（hy2 自身口在范围内无害）。
+	if a.hy2Hopping != "" && a.protosInclude("hysteria2") {
+		if loS, hiS, ok := hoppingParts(a.hy2Hopping); ok {
+			lo, _ := strconv.Atoi(loS)
+			hi, _ := strconv.Atoi(hiS)
+			for i, proto := range a.protosArr {
+				if proto != "hysteria2" && transportOf(proto) != "tcp" &&
+					a.effPorts[i] >= lo && a.effPorts[i] <= hi {
+					a.fatalf("", "HY2_HOPPING 范围 %s 覆盖 %s 的 UDP 监听口 %d，跳跃重定向会劫走其流量；缩小范围或给 %s 换端口", a.hy2Hopping, proto, a.effPorts[i], proto)
+				}
+			}
+		}
+	}
 }
 
 func (a *app) normalizePortMap() {
 	if a.portMap == "" {
 		return
+	}
+	for i := range a.mapArr {
+		a.mapArr[i] = strings.TrimSpace(a.mapArr[i])
 	}
 	canon := map[int]string{}
 	for i, proto := range a.protosArr {
@@ -739,10 +857,37 @@ func (a *app) portsLabel() string {
 }
 
 // ---------- CDN ----------
-var (
-	cdnIPv6Re     = regexp.MustCompile(`^\[([0-9a-fA-F:]+)\](:([0-9]+))?$`)
-	cdnHostPortRe = regexp.MustCompile(`^([^:]+):([0-9]+)$`)
-)
+// parseCDNIPv6 ^\[([0-9a-fA-F:]+)\](:([0-9]+))?$，返回 host/端口
+func parseCDNIPv6(raw string) (string, string, bool) {
+	if !strings.HasPrefix(raw, "[") {
+		return "", "", false
+	}
+	end := strings.IndexByte(raw, ']')
+	if end <= 1 { // 捕获非空
+		return "", "", false
+	}
+	host := raw[1:end]
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if !isDigitB(c) && c != ':' && !(c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return "", "", false
+		}
+	}
+	rest := raw[end+1:]
+	if rest == "" {
+		return host, "", true
+	}
+	if rest[0] == ':' && isAllDigits(rest[1:]) {
+		return host, rest[1:], true
+	}
+	return "", "", false
+}
+
+// parseCDNHostPort ^([^:]+):([0-9]+)$（host 不含冒号，故恰一个冒号）
+func parseCDNHostPort(raw string) (string, string, bool) {
+	host, port, ok := strings.Cut(raw, ":")
+	return host, port, ok && host != "" && isAllDigits(port)
+}
 
 func isAllDigits(s string) bool {
 	return s != "" && strings.Trim(s, "0123456789") == ""
@@ -752,32 +897,36 @@ func (a *app) parseCDN() {
 	if a.cdnPort == "" {
 		a.cdnPort = "443"
 	}
-	if a.cdn == "" {
-		return
+	// CDN_PORT 无条件校验：CDN 未设置时默认优选仍用它组 ws 链接，
+	// 非法值曾一路落到 Atoi 失败变端口 0。
+	if !vPort(a.cdnPort) {
+		a.fatalf("", "CDN 端口非法：%s（须 1-65535）", a.cdnPort)
 	}
 	if a.cdn == "off" || a.cdn == "none" {
 		a.cdn = "off" // 明确关闭优选：Argo ws 连接地址回隧道域名（与未设置=默认优选区分）
 		return
 	}
 	raw := a.cdn
-	if isAllDigits(raw) {
+	if raw == "" {
+		// 未设置=默认优选，端口校验/80 归一照走下方尾段
+	} else if isAllDigits(raw) {
 		n, _ := strconv.Atoi(raw)
 		if n >= 1 && n <= len(cdnDomains) {
 			a.cdnHost = cdnDomains[n-1]
 		} else {
 			a.fatalf("", "CDN 序号超出范围：%s（1-%d）", raw, len(cdnDomains))
 		}
-	} else if m := cdnIPv6Re.FindStringSubmatch(raw); m != nil {
-		a.cdnHost = m[1]
-		if m[3] != "" {
-			a.cdnPort = m[3]
+	} else if host, port, ok := parseCDNIPv6(raw); ok {
+		a.cdnHost = host
+		if port != "" {
+			a.cdnPort = port
 		}
-	} else if m := cdnHostPortRe.FindStringSubmatch(raw); m != nil {
-		a.cdnHost, a.cdnPort = m[1], m[2]
+	} else if host, port, ok := parseCDNHostPort(raw); ok {
+		a.cdnHost, a.cdnPort = host, port
 	} else {
 		a.cdnHost = raw
 	}
-	if !validHostOrIP(a.cdnHost) {
+	if a.cdnHost != "" && !validHostOrIP(a.cdnHost) {
 		a.fatalf("", "CDN 优选地址非法：%s（须域名或 IP，不含空白/控制/注入字符）", a.cdnHost)
 	}
 	if !vPort(a.cdnPort) {
@@ -792,7 +941,9 @@ func (a *app) parseCDN() {
 	default:
 		a.warnf("CDN_PORT=%s 不在 Cloudflare 支持的 HTTPS 端口里（443/2053/2083/2087/2096/8443），CDN 链接可能连不上", a.cdnPort)
 	}
-	a.cdn = a.cdnHost
+	if a.cdnHost != "" {
+		a.cdn = a.cdnHost
+	}
 }
 func (a *app) listCDN() {
 	a.println("CDN 优选候选（--cdn 序号 / 域名）：")
@@ -845,12 +996,6 @@ func (a *app) httpGetCtx(ctx context.Context, url string, timeout time.Duration)
 	return string(data)
 }
 
-var (
-	countryCodeRe  = regexp.MustCompile(`^[A-Z]{2}$`)
-	countryJSONRe  = regexp.MustCompile(`"countryCode"\s*:\s*"([A-Z]{2})"`)
-	lastArgsLineRe = regexp.MustCompile(`^([A-Z_0-9]+)=(.*)$`)
-)
-
 // detectCountry 并行探测国家码：4 个源同时发、按优先级取结果
 // （cloudflare > ip-api > ipinfo > ifconfig）。高优先级源成功即返回，
 // 不等低优先级；最坏耗时约单个源的 3s 超时（旧串行最坏约 12s）。
@@ -870,8 +1015,8 @@ func (a *app) detectCountry() {
 			return ""
 		},
 		func(body string) string { // ip-api JSON
-			if m := countryJSONRe.FindStringSubmatch(body); m != nil {
-				return m[1]
+			if v, ok := scanJSONField(body, "countryCode", validCountryCode); ok {
+				return v
 			}
 			return ""
 		},
@@ -894,7 +1039,7 @@ func (a *app) detectCountry() {
 	for i, url := range urls {
 		go func(idx int, url string) {
 			cc := parsers[idx](a.httpGetCtx(ctx, url, 3*time.Second))
-			if !countryCodeRe.MatchString(cc) {
+			if !validCountryCode(cc) {
 				cc = ""
 			}
 			ch <- result{idx, cc}
