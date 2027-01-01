@@ -86,7 +86,7 @@ func TestTemplateHTTPBanned(t *testing.T) {
 	}
 }
 
-func TestRenewCert200IfNeeded(t *testing.T) {
+func TestRenewCert200Checked(t *testing.T) {
 	if _, err := os.Stat("/usr/bin/openssl"); err != nil {
 		if !lookPath("openssl") {
 			t.Skip("no openssl")
@@ -106,10 +106,12 @@ func TestRenewCert200IfNeeded(t *testing.T) {
 	oldPEM, _ := os.ReadFile(filepath.Join(dir, "cert/cert_200.pem"))
 	os.WriteFile(filepath.Join(dir, "sub/subscription.txt"),
 		[]byte("naive+https://u:p@1.2.3.4:2083?tls_certificate="+jqURI(string(oldPEM))+"#n\n"), 0o600)
-	oldCfg := cfg
+	oldCfg, oldPending := cfg, certPending
 	cfg.configDir = dir
-	defer func() { cfg = oldCfg }()
-	if !renewCert200IfNeeded() {
+	defer func() { cfg, certPending = oldCfg, oldPending }()
+	// 重启 sing-box 在测试环境多半失败并保留 pending，renewed
+	// 仍应为 true（错误不吞、由调度器重试）；此处只断言重签触发。
+	if renewed, _ := renewCert200Checked(); !renewed {
 		t.Fatal("renew should trigger for 1-day cert")
 	}
 	c := parseCertFile(filepath.Join(dir, "cert/cert_200.pem"))
@@ -120,7 +122,7 @@ func TestRenewCert200IfNeeded(t *testing.T) {
 	if strings.Contains(string(txt), jqURI(string(oldPEM))) {
 		t.Error("subscription still contains old cert")
 	}
-	if renewCert200IfNeeded() {
+	if renewed, _ := renewCert200Checked(); renewed {
 		t.Error("fresh cert should not renew again")
 	}
 }
