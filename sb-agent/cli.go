@@ -25,7 +25,7 @@ import (
 	"unicode"
 )
 
-const scriptVersion = "v7.20"
+const scriptVersion = "v7.21"
 const fallbackVersion = "1.14.11"
 const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
 const defaultAgentURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sb-agent-linux-{arch}"
@@ -932,6 +932,7 @@ func (a *app) lastArgFields() map[string]*string {
 	return map[string]*string{
 		"PROTOCOLS": &a.protocolIntent,
 		"SERVER_IP": &a.serverIP, "HY2_HOPPING": &a.hy2Hopping, "PORT_MAP": &a.portMap,
+		"HY2_UP": &a.hy2Up, "HY2_DOWN": &a.hy2Down,
 		"CDN": &a.cdn, "CDN_PORT": &a.cdnPort, "ARGO": &a.argo, "ARGO_DOMAIN": &a.argoDomain,
 		"ARGO_AUTH": &a.argoAuth, "NODE_NAME": &a.nodeName,
 		"CLIENT_TEMPLATE": &a.clientTemplate, "AGENT_URL": &a.agentURL, "SUBSCRIBE": &a.subscribe,
@@ -977,6 +978,7 @@ func parseShellValue(v string) string {
 func (a *app) resetLastArgState() {
 	fresh := newApp()
 	a.protocolIntent, a.serverIP, a.hy2Hopping, a.portMap = "", fresh.serverIP, fresh.hy2Hopping, fresh.portMap
+	a.hy2Up, a.hy2Down = fresh.hy2Up, fresh.hy2Down
 	a.cdn, a.cdnPort, a.cdnHost = fresh.cdn, fresh.cdnPort, ""
 	a.argo, a.argoDomain, a.argoAuth = fresh.argo, fresh.argoDomain, fresh.argoAuth
 	a.nodeName, a.nodeManual, a.nodeForceAuto = fresh.nodeName, false, false
@@ -1005,7 +1007,7 @@ func (a *app) clearDerivedState() {
 	a.protocols, a.savedProtocols, a.ports = defaultProtocols(), "", ""
 	a.uuidOverride, a.realityPriv, a.realityPub = "", "", ""
 	a.sni = fresh.sni
-	a.hy2Obfs, a.hy2Up, a.hy2Down = fresh.hy2Obfs, fresh.hy2Up, fresh.hy2Down
+	a.hy2Obfs = fresh.hy2Obfs // hy2Up/Down 属 last-args 字段，由 resetLastArgState 管，derive 无值时保留
 	a.hy2Realm, a.hy2RealmURL = fresh.hy2Realm, fresh.hy2RealmURL
 	a.hy2RealmToken, a.hy2RealmID, a.hy2RealmSTUN = fresh.hy2RealmToken, fresh.hy2RealmID, fresh.hy2RealmSTUN
 	a.stats = fresh.stats
@@ -1037,6 +1039,9 @@ func validLastArgValue(key, v string) bool {
 		return true
 	case "SUBSCRIBE", "SUBSCRIBE_ARGO", "DYNAMIC_SUB", "AUTO_UPDATE", "ARGO":
 		return v == "true" || v == "false"
+	case "HY2_UP", "HY2_DOWN":
+		n, err := strconv.Atoi(v)
+		return err == nil && n >= 0 && n <= 100000
 	case "SERVER_IP":
 		return net.ParseIP(strings.Trim(v, "[]")) != nil
 	case "AGENT_URL", "CLIENT_TEMPLATE":
@@ -1243,10 +1248,12 @@ func (a *app) deriveStateFromConfig() {
 			if obfs == "" {
 				obfs = "none"
 			}
-			if v, ok := in["up_mbps"].(float64); ok {
+			// 存量入站带宽是旧服务端语义（up=服务端上行=客户端下行），
+			// 读回时互换为客户端语义；新版入站不再写带宽。
+			if v, ok := in["down_mbps"].(float64); ok {
 				up = strconv.Itoa(int(v))
 			}
-			if v, ok := in["down_mbps"].(float64); ok {
+			if v, ok := in["up_mbps"].(float64); ok {
 				down = strconv.Itoa(int(v))
 			}
 			if r, ok := in["realm"].(map[string]any); ok {
@@ -1334,7 +1341,14 @@ func (a *app) deriveStateFromConfig() {
 		if obfs != "" {
 			a.hy2Obfs = obfs
 		}
-		a.hy2Up, a.hy2Down = up, down
+		if up == "" && down == "" {
+			// 新版入站无带宽：从客户端配置 outbound 读回（客户端语义直读），
+			// 再没有则保留 last-args 已加载值，不清零。
+			up, down = a.derivedHy2ClientBW()
+		}
+		if up != "" || down != "" {
+			a.hy2Up, a.hy2Down = up, down
+		}
 		if realmURL != "" {
 			a.hy2Realm = "true"
 			a.hy2RealmURL, a.hy2RealmToken, a.hy2RealmID, a.hy2RealmSTUN = realmURL, realmTok, realmID, realmSTUN
@@ -1409,6 +1423,8 @@ func (a *app) saveLastArgs() {
 		{"PROTOCOLS", intent, false},
 		{"SERVER_IP", sip, false},
 		{"HY2_HOPPING", a.hy2Hopping, false},
+		{"HY2_UP", a.hy2Up, false},
+		{"HY2_DOWN", a.hy2Down, false},
 		{"PORT_MAP", a.portMap, false},
 		{"CDN", a.cdn, false},
 		{"CDN_PORT", a.cdnPort, false},
@@ -1447,6 +1463,35 @@ func strOr(s, def string) string {
 		return def
 	}
 	return s
+}
+
+// derivedHy2ClientBW 从客户端配置 sub/sing-box.json 的 hy2 outbound
+// 读回带宽上报（客户端语义：up=客户端上行、down=客户端下行）。
+func (a *app) derivedHy2ClientBW() (string, string) {
+	data, err := os.ReadFile(filepath.Join(a.configDir, "sub/sing-box.json"))
+	if err != nil {
+		return "", ""
+	}
+	var root map[string]any
+	if json.Unmarshal(data, &root) != nil {
+		return "", ""
+	}
+	outs, _ := root["outbounds"].([]any)
+	for _, o := range outs {
+		m, _ := o.(map[string]any)
+		if m["type"] != "hysteria2" {
+			continue
+		}
+		var up, down string
+		if v, ok := m["up_mbps"].(float64); ok && v > 0 {
+			up = strconv.Itoa(int(v))
+		}
+		if v, ok := m["down_mbps"].(float64); ok && v > 0 {
+			down = strconv.Itoa(int(v))
+		}
+		return up, down
+	}
+	return "", ""
 }
 
 func (a *app) loadLastArgs() {
