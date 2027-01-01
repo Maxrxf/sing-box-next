@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-const scriptVersion = "v7.7"
+const scriptVersion = "v7.8"
 const fallbackVersion = "1.14.11"
 const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
 const defaultAgentURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sb-agent-linux-{arch}"
@@ -30,7 +30,7 @@ var protoLetters = []string{"b", "c", "d", "e", "f", "g", "h"}
 var protoTransports = []string{"tcp", "udp", "udp", "tcp", "tcp", "both", "tcp"}
 var protoCFPorts = []int{443, 443, 8443, 2096, 8443, 2083, 2053}
 
-const cf443Label = "CF443系默认（xtls/hy2 443、tuic/anytls 8443、ws 2096、naive 2083、snell 2053）"
+const cf443Label = "CF443系默认（xtls/hy2 443、tuic/anytls 8443、naive 2083、snell 2053；ws 走 Argo 回环不占公网端口）"
 
 var cdnDomains = []string{"openai.com", "staticdelivery.nexusmods.com", "www.shopify.com", "cdn.204910.best", "xin.usfox.qzz.io", "saas.sin.fan", "nrt.xxxxxxxx.nyc.mn", "cf.877771.xyz", "nrtcfdns.zone.id", "cloudflare-ip.mofashi.ltd", "cfyx.aliyun.20237737.xyz"}
 
@@ -85,7 +85,6 @@ type app struct {
 	argo           string // ""=未表态
 	argoDomain     string
 	argoAuth       string
-	vlessDomain    string
 	nodeName       string
 	nodeManual     bool
 	nodeForceAuto  bool
@@ -125,7 +124,6 @@ type app struct {
 	mapArr      []string
 	effPorts    []int
 	genSNI      string
-	genVlessDom string
 	genServerIP string
 	genUUID     string
 	genObfsPass string
@@ -182,7 +180,6 @@ func newApp() *app {
 	a.hy2RealmSTUN = envOr("HY2_REALM_STUN", "turn.cloudflare.com:3478,stun.nextcloud.com:3478,stun.sip.us:3478,global.stun.twilio.com:3478")
 	a.ports = os.Getenv("PORTS")
 	a.portMap = os.Getenv("PORT_MAP")
-	a.vlessDomain = os.Getenv("VLESS_HOST_DOMAIN")
 	a.cdn = os.Getenv("CDN")
 	a.cdnPort = envOr("CDN_PORT", "443")
 	a.argo = envOr("ARGO", "true")
@@ -555,7 +552,7 @@ func (a *app) normalizePortMap() {
 		}
 		if proto == "vless-ws-tls" {
 			if a.mapArr[i] != "" {
-				a.warnf("vless-ws-tls 走 CDN/Argo 不占 NAT 映射位，已忽略其外网端口 %s", a.mapArr[i])
+				a.warnf("vless-ws-tls 走 Argo 不占 NAT 映射位，已忽略其外网端口 %s", a.mapArr[i])
 				a.mapArr[i] = ""
 			}
 			continue
@@ -762,7 +759,7 @@ func (a *app) lastArgFields() map[string]*string {
 		"HY2_REALM": &a.hy2Realm, "HY2_REALM_URL": &a.hy2RealmURL, "HY2_REALM_TOKEN": &a.hy2RealmToken,
 		"HY2_REALM_ID": &a.hy2RealmID, "HY2_REALM_STUN": &a.hy2RealmSTUN, "PORT_MAP": &a.portMap,
 		"CDN": &a.cdn, "CDN_PORT": &a.cdnPort, "ARGO": &a.argo, "ARGO_DOMAIN": &a.argoDomain,
-		"ARGO_AUTH": &a.argoAuth, "VLESS_HOST_DOMAIN": &a.vlessDomain, "NODE_NAME": &a.nodeName,
+		"ARGO_AUTH": &a.argoAuth, "NODE_NAME": &a.nodeName,
 		"CLIENT_TEMPLATE": &a.clientTemplate, "AGENT_URL": &a.agentURL, "SUBSCRIBE": &a.subscribe,
 		"SUBSCRIBE_ARGO": &a.subscribeArgo, "DYNAMIC_SUB": &a.dynamicSub, "AUTO_UPDATE": &a.autoUpdate,
 		"SUBSCRIBE_TOKEN": &a.subscribeToken, "STATS": &a.stats, "STATS_SECRET": &a.statsSecret,
@@ -1081,7 +1078,6 @@ func (a *app) saveLastArgs() {
 		{"ARGO", strOr(a.argo, "false"), false, true},
 		{"ARGO_DOMAIN", a.argoDomain, false, false},
 		{"ARGO_AUTH", a.argoAuth, true, false},
-		{"VLESS_HOST_DOMAIN", a.vlessDomain, false, false},
 		{"NODE_NAME", a.nodeName, true, false},
 		{"AGENT_URL", a.agentURL, true, false},
 		{"CLIENT_TEMPLATE", a.clientTemplate, true, false},
