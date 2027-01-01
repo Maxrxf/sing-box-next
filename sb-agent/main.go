@@ -60,7 +60,7 @@ import (
 	"time"
 )
 
-const version = "sb-agent v2.0.22"
+const version = "sb-agent v2.0.23"
 
 type config struct {
 	configDir          string
@@ -81,6 +81,14 @@ type config struct {
 }
 
 var cfg config
+
+// 包级共享 http.Client（Client 本身并发安全）：本地回环请求
+// （metrics/统计）3s、DoH 复核 5s 两档，超时语义与原逐次新建
+// 一致，省重复分配并复用连接池。
+var (
+	localHTTPClient = &http.Client{Timeout: 3 * time.Second}
+	dohHTTPClient   = &http.Client{Timeout: 5 * time.Second}
+)
 
 // ---------- 文件锁（防守护/CLI 并发写状态）----------
 //
@@ -548,12 +556,30 @@ func renderSnellLink(line, serverIP, host string) string {
 	return "snell://" + base64.StdEncoding.EncodeToString([]byte(s)) + suffix
 }
 
+// serverFieldRe 缓存 renderSingBoxJSON 的正则：模式含 serverIP
+// 不能纯包级静态，按 IP 缓存一份，IP 变了才重编译（原每请求
+// MustCompile）。Regexp 并发安全，锁只护缓存槽位。
+var (
+	serverFieldReMu sync.Mutex
+	serverFieldReIP string
+	serverFieldRe   *regexp.Regexp
+)
+
+func cachedServerFieldRe(serverIP string) *regexp.Regexp {
+	serverFieldReMu.Lock()
+	defer serverFieldReMu.Unlock()
+	if serverFieldRe == nil || serverFieldReIP != serverIP {
+		serverFieldRe = regexp.MustCompile(`"server"(\s*:\s*)"\[?` + regexp.QuoteMeta(serverIP) + `\]?"`)
+		serverFieldReIP = serverIP
+	}
+	return serverFieldRe
+}
+
 // renderSingBoxJSON 把 outbounds 里 server 等于当前服务器 IP 的字段换成 host
 // （文本级替换保格式；ws Argo/CDN 出站 server 是域名、realm 无 server，不受影响；
 // JSON 里 IPv6 不加方括号）。
 func renderSingBoxJSON(data []byte, host string) []byte {
-	serverIP := normalizedServerIP()
-	re := regexp.MustCompile(`"server"(\s*:\s*)"\[?` + regexp.QuoteMeta(serverIP) + `\]?"`)
+	re := cachedServerFieldRe(normalizedServerIP())
 	return re.ReplaceAll(data, []byte(`"server"$1"`+host+`"`))
 }
 
@@ -761,8 +787,7 @@ func fetchTempDomainFrom(port int) string {
 		logPortOwnerReject(port, err)
 		return ""
 	}
-	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/quicktunnel", port))
+	resp, err := localHTTPClient.Get(fmt.Sprintf("http://127.0.0.1:%d/quicktunnel", port))
 	if err != nil {
 		return ""
 	}
@@ -807,6 +832,45 @@ func refreshTempDomain(domain string) error {
 	return refreshTempDomainFiles(cfg.configDir, domain)
 }
 
+// errCollector firstErr 模式收敛：只记第一个错误，后续错误不覆盖
+// （refreshTempDomainFiles 与 syncCertRenewLocked 共用；两处都是
+// 逐文件尽力处理、任一失败整体报首错待下周期重试）。
+type errCollector struct{ err error }
+
+func (c *errCollector) add(err error) {
+	if c.err == nil {
+		c.err = err
+	}
+}
+
+// addUnlessNotExist 文件不存在是正常跳过（未生成订阅等），不记错。
+func (c *errCollector) addUnlessNotExist(err error) {
+	if !errors.Is(err, os.ErrNotExist) {
+		c.add(err)
+	}
+}
+
+// recomputeB64 由 subscription.txt 字节重算 subscription.b64。
+// txtBytes 非 nil 时直接用调用方已持有的、与磁盘一致的 txt 字节
+// （写成功的新内容/未改动或写失败时磁盘上的旧内容），省重读；
+// nil 时现读 txt（调用方没读到/没处理 txt 的路径）：txt 不存在
+// 是正常跳过返回 nil，其余读错与 b64 写错原样返回（与原两处
+// 内联逻辑逐字等价，写错不做 NotExist 过滤）。
+func recomputeB64(dir string, txtBytes []byte) error {
+	if txtBytes == nil {
+		data, err := os.ReadFile(filepath.Join(dir, "sub/subscription.txt"))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		txtBytes = data
+	}
+	encoded := base64.StdEncoding.EncodeToString(txtBytes)
+	return writeFileAtomic(filepath.Join(dir, "sub/subscription.b64"), []byte(encoded), 0o600)
+}
+
 // refreshTempDomainFiles 共享实现（守护 watcher 与 CLI applyTempDomain 共用）。
 // 任一文件写失败都返回错误且不更新 .argo-domain：watcher 下一周期
 // 见域名仍不一致会自动重试（替换本身幂等），不再吞错假装刷新成功。
@@ -845,50 +909,47 @@ func refreshTempDomainFiles(configDir, domain string) error {
 			return cand
 		})
 	}
-	var firstErr error
+	var errs errCollector
+	// txtBytes 恒为与磁盘一致的 subscription.txt 字节（写成功取
+	// 新内容，未改动/占位符未清/写失败取磁盘旧内容），供
+	// recomputeB64 省重读且失败时 b64 不超前于 txt；txt 没读到
+	// 时保持 nil，recomputeB64 现读兜底（与原重读语义一致）。
+	var txtBytes []byte
 	for _, name := range []string{"sub/subscription.txt", "sub/subscription-info.txt", "sub/sing-box.json"} {
 		path := filepath.Join(configDir, name)
 		info, err := os.Stat(path)
 		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) && firstErr == nil {
-				firstErr = err
-			}
+			errs.addUnlessNotExist(err)
 			continue // 文件不存在（未生成订阅等）跳过
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
+			errs.add(err)
 			continue
+		}
+		if name == "sub/subscription.txt" {
+			txtBytes = data
 		}
 		updated := sweepStale(replacer.Replace(string(data)))
 		if strings.Contains(updated, "TRY_CLOUDFLARE_WS") ||
 			strings.Contains(updated, "TRY_CLOUDFLARE_SUB") {
 			// 占位符没换干净不报成功：不更新 .argo-domain，下周期重试
-			if firstErr == nil {
-				firstErr = fmt.Errorf("%s 仍含临时域名占位符，拒绝确认刷新", name)
-			}
+			errs.add(fmt.Errorf("%s 仍含临时域名占位符，拒绝确认刷新", name))
 			continue
 		}
 		if updated == string(data) {
 			continue
 		}
-		if err := writeFileAtomic(path, []byte(updated), info.Mode().Perm()); err != nil && firstErr == nil {
-			firstErr = err
+		if err := writeFileAtomic(path, []byte(updated), info.Mode().Perm()); err != nil {
+			errs.add(err)
+		} else if name == "sub/subscription.txt" {
+			txtBytes = []byte(updated)
 		}
 	}
-	if data, err := os.ReadFile(filepath.Join(configDir, "sub/subscription.txt")); err == nil {
-		encoded := base64.StdEncoding.EncodeToString(data)
-		if err := writeFileAtomic(filepath.Join(configDir, "sub/subscription.b64"), []byte(encoded), 0o600); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	} else if !errors.Is(err, os.ErrNotExist) && firstErr == nil {
-		firstErr = err
-	}
-	if firstErr != nil {
-		log.Printf("Argo 临时域名刷新失败（.argo-domain 未更新，下周期重试）：%v", firstErr)
-		return firstErr
+	errs.add(recomputeB64(configDir, txtBytes))
+	if errs.err != nil {
+		log.Printf("Argo 临时域名刷新失败（.argo-domain 未更新，下周期重试）：%v", errs.err)
+		return errs.err
 	}
 	if err := writeFileAtomic(filepath.Join(configDir, ".argo-domain"), []byte(domain), 0o644); err != nil {
 		log.Printf("Argo 临时域名刷新失败（写 .argo-domain，下周期重试）：%v", err)
@@ -1213,8 +1274,7 @@ func fetchConnections(port int, secret string) (*clashConnections, error) {
 	if secret != "" {
 		req.Header.Set("Authorization", "Bearer "+secret)
 	}
-	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := localHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -1325,11 +1385,16 @@ func statsSampleOnce() error {
 	st, dirty := loadStatsStateEx()
 	before, _ := json.Marshal(st)
 	sampleStats(st, data)
-	after, _ := json.Marshal(st)
+	after, afterErr := json.Marshal(st)
 	if !dirty && bytes.Equal(before, after) {
 		return nil // 无变化跳过落盘（空闲时每 5 秒不再写盘）
 	}
-	return saveStatsState(st)
+	if afterErr != nil {
+		return afterErr
+	}
+	// 复用 after 落盘，省 saveStatsState 再 Marshal 一遍（同字节、
+	// 同 0600 原子写，零语义变化）
+	return writeFileAtomic(statsStatePath(), after, 0o600)
 }
 
 func statsReset() error {
@@ -1358,7 +1423,25 @@ func statsReset() error {
 const (
 	logRotateMaxSize  = 5 * 1024 * 1024 // 触发阈值 5MB
 	logRotateKeepSize = 1 * 1024 * 1024 // 截断后保留尾部 1MB
+	logRotateChunk    = 64 * 1024       // 分块搬运上限，不整段分配尾部/追加量
 )
+
+// copyRangeChunked 把 [src, src+n) 分块（每块 ≤len(buf)）搬到 dst。
+func copyRangeChunked(f *os.File, src, dst, n int64, buf []byte) bool {
+	for n > 0 {
+		chunk := min(int64(len(buf)), n)
+		if _, err := f.ReadAt(buf[:chunk], src); err != nil {
+			return false
+		}
+		if _, err := f.WriteAt(buf[:chunk], dst); err != nil {
+			return false
+		}
+		src += chunk
+		dst += chunk
+		n -= chunk
+	}
+	return true
+}
 
 var logRotateFiles = []string{"log/sing-box.log", "log/argo.log", "log/argo-ws.log", "log/agent.log"}
 
@@ -1379,32 +1462,44 @@ func rotateLogFile(path string) {
 		return
 	}
 	size := info.Size()
-	tail := make([]byte, logRotateKeepSize)
-	if _, err := f.ReadAt(tail, size-logRotateKeepSize); err != nil {
+	buf := make([]byte, logRotateChunk)
+	// 先分块扫一遍尾部：找首个换行对齐行边界（丢弃尾部第一行
+	// 残缺部分），同时验整段可读——读失败在动笔前返回，文件
+	// 原样不动（与原整段 ReadAt 失败语义一致）。
+	tailStart := size - logRotateKeepSize
+	newlineAt := int64(-1)
+	for off := tailStart; off < size; {
+		chunk := min(int64(len(buf)), size-off)
+		if _, err := f.ReadAt(buf[:chunk], off); err != nil {
+			return
+		}
+		if newlineAt < 0 {
+			if i := bytes.IndexByte(buf[:chunk], '\n'); i >= 0 {
+				newlineAt = off - tailStart + int64(i)
+			}
+		}
+		off += chunk
+	}
+	if newlineAt >= 0 && newlineAt+1 < logRotateKeepSize {
+		tailStart += newlineAt + 1
+	}
+	written := size - tailStart
+	if !copyRangeChunked(f, tailStart, 0, written, buf) {
 		return
 	}
-	// 对齐到行边界：丢弃尾部第一行残缺部分
-	if i := bytes.IndexByte(tail, '\n'); i >= 0 && i+1 < len(tail) {
-		tail = tail[i+1:]
-	}
-	if _, err := f.WriteAt(tail, 0); err != nil {
-		return
-	}
-	written := int64(len(tail))
-	// 搬运轮转期间新追加的内容，避免截断时丢掉
+	// 搬运轮转期间新追加的内容，避免截断时丢掉。追加量再大也
+	// 分块搬；中途失败 written 不前进，下面的 Truncate 会把
+	// 已搬的半截一并切掉（与原整段搬失败语义一致）。
 	for {
 		cur, err := f.Stat()
 		if err != nil || cur.Size() <= size {
 			break
 		}
-		extra := make([]byte, cur.Size()-size)
-		if _, err := f.ReadAt(extra, size); err != nil {
+		extra := cur.Size() - size
+		if !copyRangeChunked(f, size, written, extra, buf) {
 			break
 		}
-		if _, err := f.WriteAt(extra, written); err != nil {
-			break
-		}
-		written += int64(len(extra))
+		written += extra
 		size = cur.Size()
 	}
 	if err := f.Truncate(written); err != nil {
@@ -1434,7 +1529,6 @@ func resolveDomainHealthy(domain string) bool {
 // dohResolveOK：DoH 查 A，Status=0 且有 Answer 算健康；A 无记录再查 AAAA
 // （防只有 AAAA 的域名误判）。NXDOMAIN（Status=3）/请求失败均不健康。
 func dohResolveOK(domain string) bool {
-	client := &http.Client{Timeout: 5 * time.Second}
 	for _, qtype := range []string{"A", "AAAA"} {
 		u := dohEndpoint + "?name=" + url.QueryEscape(domain) + "&type=" + qtype
 		req, err := http.NewRequest(http.MethodGet, u, nil)
@@ -1442,7 +1536,7 @@ func dohResolveOK(domain string) bool {
 			return false
 		}
 		req.Header.Set("Accept", "application/dns-json")
-		resp, err := client.Do(req)
+		resp, err := dohHTTPClient.Do(req)
 		if err != nil {
 			return false
 		}
@@ -1594,11 +1688,6 @@ var certPending *struct {
 	synced         bool // sub/ 产物已同步，只剩重启 sing-box
 }
 
-func renewCert200IfNeeded() bool {
-	renewed, _ := renewCert200Checked()
-	return renewed
-}
-
 // renewCert200Checked 返回 (本次是否新重签, 错误)；错误非空时调度器
 // 缩短到 10 分钟重试。没装 naive/未临期是 (false, nil) 正常路径。
 // 重签+同步全程持 state 锁，与 generate 落盘段、watcher 互斥
@@ -1747,43 +1836,50 @@ func syncCertRenewLocked() error {
 		return nil
 	}
 	oldPEM, newPEM := certPending.oldPEM, certPending.newPEM
-	var firstErr error
+	// 循环外预算三种形态（整 PEM / jqURI 编码 / 逐行）并拼成
+	// 单趟 Replacer：pair 顺序即原逐趟 ReplaceAll 顺序（整 PEM
+	// 先于 jqURI 先于逐行），同位置多形态可匹配时 Replacer 按
+	// pair 顺序优先，整 PEM/jqURI 形态起始更早而整段消费，
+	// 内含的旧行不会被二次替换——与原顺序等价。原逐文件重复
+	// 算 jqURI/切行一并省掉。
+	oldStr, newStr := string(oldPEM), string(newPEM)
+	var pairs []string
+	if oldStr != "" {
+		pairs = append(pairs, oldStr, newStr, jqURI(oldStr), jqURI(newStr))
+	}
+	oldLines := strings.Split(strings.TrimSpace(oldStr), "\n")
+	newLines := strings.Split(strings.TrimSpace(newStr), "\n")
+	for i, ol := range oldLines {
+		if i < len(newLines) && ol != "" {
+			pairs = append(pairs, ol, newLines[i])
+		}
+	}
+	replacer := strings.NewReplacer(pairs...)
+	var errs errCollector
+	var txtBytes []byte // 与磁盘一致的 txt 字节，同 refreshTempDomainFiles
 	for _, name := range []string{"sub/subscription.txt", "sub/sing-box.json", "sub/subscription-info.txt"} {
 		fp := filepath.Join(cfg.configDir, name)
 		data, err := os.ReadFile(fp)
 		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) && firstErr == nil {
-				firstErr = err
-			}
+			errs.addUnlessNotExist(err)
 			continue
 		}
-		s := string(data)
-		s = strings.ReplaceAll(s, string(oldPEM), string(newPEM))
-		s = strings.ReplaceAll(s, jqURI(string(oldPEM)), jqURI(string(newPEM)))
-		oldLines := strings.Split(strings.TrimSpace(string(oldPEM)), "\n")
-		newLines := strings.Split(strings.TrimSpace(string(newPEM)), "\n")
-		for i, ol := range oldLines {
-			if i < len(newLines) && ol != "" {
-				s = strings.ReplaceAll(s, ol, newLines[i])
-			}
+		if name == "sub/subscription.txt" {
+			txtBytes = data
 		}
+		s := replacer.Replace(string(data))
 		if s != string(data) {
-			if err := writeFileAtomic(fp, []byte(s), 0o600); err != nil && firstErr == nil {
-				firstErr = err
+			if err := writeFileAtomic(fp, []byte(s), 0o600); err != nil {
+				errs.add(err)
+			} else if name == "sub/subscription.txt" {
+				txtBytes = []byte(s)
 			}
 		}
 	}
-	if txt, err := os.ReadFile(filepath.Join(cfg.configDir, "sub/subscription.txt")); err == nil {
-		if err := writeFileAtomic(filepath.Join(cfg.configDir, "sub/subscription.b64"),
-			[]byte(base64.StdEncoding.EncodeToString(txt)), 0o600); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	} else if !errors.Is(err, os.ErrNotExist) && firstErr == nil {
-		firstErr = err
-	}
-	if firstErr != nil {
-		log.Printf("cert_200 已重签但订阅产物同步失败（下周期重试）：%v", firstErr)
-		return firstErr
+	errs.add(recomputeB64(cfg.configDir, txtBytes))
+	if errs.err != nil {
+		log.Printf("cert_200 已重签但订阅产物同步失败（下周期重试）：%v", errs.err)
+		return errs.err
 	}
 	certPending.synced = true
 	return nil
@@ -1806,23 +1902,4 @@ func restartSingBoxForCert(certPath string) error {
 	}
 	certPending = nil
 	return nil
-}
-
-// finishCertRenew 同步订阅产物里的旧证书并重启 sing-box；任一步失败
-// 保留 certPending 返回错误。锁只包文件同步段，不包重启命令。
-func finishCertRenew(certPath string) error {
-	lock, err := acquireStateLock(cfg.configDir)
-	if err != nil {
-		log.Printf("cert_200 同步失败（拿不到状态锁，下周期重试）：%v", err)
-		return err
-	}
-	err = syncCertRenewLocked()
-	unlockFlock(lock)
-	if err != nil {
-		return err
-	}
-	if certPending == nil {
-		return nil
-	}
-	return restartSingBoxForCert(certPath)
 }
