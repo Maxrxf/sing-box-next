@@ -23,8 +23,8 @@ func (a *app) printUsage() {
   bash %s install [参数]  非交互安装，如 --protocols b,c,d --ports 443,443,8443（空位=默认 CF 端口）
   sb                      主菜单（安装后可用）
   sb -n 节点  sb -d 改参数  sb -r 增删协议  sb -s 启停 sing-box
-  sb -a 启停 Argo  sb -t 流量统计（sb -t reset 重置）  sb -v 更新 sing-box（尝试最新版含预发布，失败回退稳定版）  sb -u 卸载  sb -l 极速安装
-  bash %s generate-config | port-map | update | uninstall | status | --cdn-list
+  sb -a 启停 Argo  sb -t 流量统计（sb -t reset 重置）  sb -v 更新 sing-box  sb update-agent 更新 agent  sb -u 卸载  sb -l 极速安装
+  bash %s generate-config | port-map | update | update-agent | uninstall | status | --cdn-list
 节点名默认自动生成「IP 国旗 emoji + 主机名」，手动指定加 --node-name <名字>
 完整客户端配置生成到 %s/sub/sing-box.json（外部模板+出站注入），换模板加 --client-template <URL|本地路径>
 Argo 隧道默认开启临时隧道（所有安装路径，ws 与订阅随之可用）；--argo false / --no-argo 关，sb -a 停，sb -d 可改固定隧道/关。已配固定隧道或明确关过的机器重跑沿用原设置
@@ -131,7 +131,7 @@ func (a *app) parseArgs(args []string) (string, string) {
 			a.ports, a.nodeName = "", ""
 			a.nodeManual, a.nodeForceAuto, a.nodeLegacy = false, true, false
 			a.clientTemplate, a.agentURL, a.subscribeToken = "", "", ""
-			a.subscribeArgo, a.dynamicSub, a.stats, a.statsSecret = "true", "false", "true", ""
+			a.subscribeArgo, a.dynamicSub, a.autoUpdate, a.stats, a.statsSecret = "true", "false", "false", "true", ""
 			a.hy2Realm, a.hy2RealmID = "false", ""
 			a.setArgoTemp()
 		} else {
@@ -155,7 +155,7 @@ func (a *app) parseArgs(args []string) (string, string) {
 		"--agent-bin": &a.agentBinFlag,
 	}
 	boolFlags := map[string]*string{
-		"--stats": &a.stats, "--subscribe-argo": &a.subscribeArgo, "--dynamic-sub": &a.dynamicSub,
+		"--stats": &a.stats, "--subscribe-argo": &a.subscribeArgo, "--dynamic-sub": &a.dynamicSub, "--auto-update": &a.autoUpdate,
 	}
 	for i := 0; i < len(rest); i++ {
 		arg := rest[i]
@@ -489,6 +489,7 @@ func (a *app) changeParams() int {
 	a.printf(" 8. 生成订阅文件    当前: %s\n", strOr(a.subscribe, "true"))
 	a.printf(" 10. 订阅 Argo 访问 当前: %s（随 Argo 隧道对外，可重置 token）\n", onOff(a.subscribeArgo))
 	a.printf(" 13. 动态订阅      当前: %s（按 Host 渲染直连节点地址，适合多 IP/域名）\n", onOff(a.dynamicSub))
+	a.printf(" 14. agent 自动更新 当前: %s（守护每 24h 检查仓库新版并自动更新，sb update-agent 手动立即更新）\n", onOff(a.autoUpdate))
 	a.println("【高级】")
 	a.printf(" 9. 客户端模板      当前: %s\n", strOr(a.clientTemplate, "默认（Maxrxf/client_template）"))
 	a.printf(" 11. 流量统计      当前: %s（本地统计，sb -t 查看）\n", onOff(a.stats))
@@ -500,7 +501,7 @@ func (a *app) changeParams() int {
 	a.println(" 0. 返回")
 	if !a.askInput("请选择要改的编号: ", "0", func(s string) bool {
 		n, err := strconv.Atoi(s)
-		return err == nil && n >= 0 && n <= 13
+		return err == nil && n >= 0 && n <= 14
 	}) {
 		return 0
 	}
@@ -646,6 +647,16 @@ func (a *app) changeParams() int {
 			a.dynamicSub = "true"
 		} else {
 			a.dynamicSub = "false"
+		}
+	case "14":
+		a.println(" 1. 开启 agent 自动更新（守护每 24h 检查并自动更新） 2. 关闭")
+		if !a.askInput("选择 [1]: ", "1", v12) {
+			return 0
+		}
+		if inputVal == "1" {
+			a.autoUpdate = "true"
+		} else {
+			a.autoUpdate = "false"
 		}
 	case "10":
 		a.println(" 1. 开启订阅 Argo 访问 2. 关闭 3. 重置订阅 token（旧链接立即失效）")
@@ -1611,6 +1622,8 @@ func runCLI(args []string) int {
 		a.doInstall()
 	case "update":
 		return a.doUpdate()
+	case "update-agent":
+		return a.doUpdateAgent()
 	case "uninstall":
 		a.doUninstall()
 	case "status":
