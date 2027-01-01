@@ -962,7 +962,7 @@ func (a *app) askCDNChoice() bool {
 	if def == "" || def == "off" {
 		def = "1"
 	}
-	cdnIn, ok := a.askInput(fmt.Sprintf("优选序号 1-%d 或域名/IP[:端口] [%s]: ", len(cdnDomains), def), def, vNonempty)
+	cdnIn, ok := a.askInput(fmt.Sprintf("优选序号 1-%d 或域名/IP[:端口] [%s]: ", len(cdnDomains), def), def, vCDNInput)
 	if !ok {
 		return false
 	}
