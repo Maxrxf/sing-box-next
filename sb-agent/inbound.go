@@ -5,13 +5,13 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -181,8 +181,8 @@ func (g *genOut) pinSuffix() string {
 // linkHost 链接地址格式化：IPv6 加方括号，域名/IPv4/占位符原样
 func linkHost(host string) string {
 	h := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
-	if ip := net.ParseIP(h); ip != nil && strings.Contains(h, ":") {
-		return "[" + ip.String() + "]"
+	if ip, ok := parseIP(h); ok && ip.Is6() {
+		return "[" + ip.Unmap().String() + "]"
 	}
 	return host
 }
@@ -242,16 +242,7 @@ func (g *genOut) xtls(pr genProto) error {
 }
 
 func splitNonEmpty(s string) []string {
-	var out []string
-	for _, v := range strings.Split(s, ",") {
-		if v != "" {
-			out = append(out, v)
-		}
-	}
-	if out == nil {
-		out = []string{}
-	}
-	return out
+	return slices.DeleteFunc(strings.Split(s, ","), func(v string) bool { return v == "" })
 }
 
 func (g *genOut) hy2(pr genProto) error {
@@ -402,7 +393,7 @@ func randInt(lo, hi int) int { // 闭区间 [lo,hi]，crypto/rand
 	if _, err := rand.Read(b[:]); err != nil {
 		return (lo + hi) / 2
 	}
-	return lo + int(binary.BigEndian.Uint32(b[:])%uint32(hi-lo+1))
+	return lo + int((uint32(b[0])<<24|uint32(b[1])<<16|uint32(b[2])<<8|uint32(b[3]))%uint32(hi-lo+1))
 }
 
 // padRange 以默认 [defLo,defHi] 为中心温和扰动：边界各 ±pct%，且保证 lo<hi、
@@ -629,12 +620,12 @@ func (w *warpAccount) valid() bool {
 	if w == nil || !validWGKey(w.PrivateKey) || !validWGKey(w.PeerPublicKey) {
 		return false
 	}
-	if ip := net.ParseIP(w.AddressV4); ip == nil || ip.To4() == nil ||
-		ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() {
+	if ip, ok := parseIP(w.AddressV4); !ok || !ip.Unmap().Is4() ||
+		ip.Unmap().IsLoopback() || ip.Unmap().IsUnspecified() || ip.Unmap().IsMulticast() {
 		return false
 	}
 	if w.AddressV6 != "" {
-		if ip := net.ParseIP(w.AddressV6); ip == nil || ip.To4() != nil ||
+		if ip, ok := parseIP(w.AddressV6); !ok || !ip.Is6() || ip.Is4In6() ||
 			ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() {
 			return false
 		}
