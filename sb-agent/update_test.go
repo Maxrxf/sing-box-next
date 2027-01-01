@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -40,8 +42,12 @@ func TestUpdateAgentCoreFakeRepo(t *testing.T) {
 	mux.HandleFunc("/VERSION", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("v99.0 sb-agent v9.9.9\n"))
 	})
+	fakeBin := []byte("#!/bin/sh\necho 'sb-agent v9.9.9'\n")
 	mux.HandleFunc("/sb-agent-linux-"+arch, func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("#!/bin/sh\necho 'sb-agent v9.9.9'\n"))
+		w.Write(fakeBin)
+	})
+	mux.HandleFunc("/SHA256SUMS", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "%x  sb-agent-linux-%s\n", sha256.Sum256(fakeBin), arch)
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
