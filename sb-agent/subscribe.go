@@ -26,26 +26,61 @@ import (
 // ---------- 订阅服务 ----------
 
 var subscribeRoutes = map[string]struct {
-	file  string
+	file  func(paths) string
 	ctype string
 }{
-	"":         {"sub/subscription.b64", "text/plain; charset=utf-8"},
-	"txt":      {"sub/subscription.txt", "text/plain; charset=utf-8"},
-	"sing-box": {"sub/sing-box.json", "application/json; charset=utf-8"},
+	"":         {paths.subB64File, "text/plain; charset=utf-8"},
+	"txt":      {paths.subTxtFile, "text/plain; charset=utf-8"},
+	"sing-box": {paths.clientConfigFile, "application/json; charset=utf-8"},
+}
+
+// newDaemon 构造守护实例：限流/并发槽/ws 反代在此初始化，
+// flag 参数由 main 随后绑定覆盖。ws 反代 Director 现读 d.wsOrigin
+// （flag 解析在构造之后，请求时取值与旧全局一致）。
+func newDaemon() *daemon {
+	d := &daemon{
+		limiter:     newRateLimiter(60, 30), // 突发 60，持续 30/s
+		dispatchSem: make(chan struct{}, 32),
+		wsSem:       make(chan struct{}, 64),
+	}
+	d.wsReverse = &httputil.ReverseProxy{
+		BufferPool: &bufferPool{},
+		// 只约束拨号与升级响应头（本机 sing-box 应立即 101）；升级后的
+		// 劫持长连接不受这两个超时影响，不会被掐断。
+		Transport: &http.Transport{
+			DialContext:           (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+			ResponseHeaderTimeout: 10 * time.Second,
+			// ws 升级连接劫持后不回连接池，空闲连接只留少量即可
+			MaxIdleConns:        4,
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     60 * time.Second,
+		},
+		Director: func(r *http.Request) {
+			r.URL.Scheme = "http"
+			r.URL.Host = d.wsOrigin
+			r.Host = d.wsOrigin
+		},
+		FlushInterval: -1, // 立即 flush，ws 帧不攒批
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			log.Printf("ws proxy: %v", err) // 不记 path（含 UUID）
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+		},
+	}
+	return d
 }
 
 var singBoxUARe = regexp.MustCompile(`(?i)(sing-?box|^(sfa|sfi|sfm)([^a-z]|$))`)
 
 // serveSubscribe 处理 /<token>/<route>；命中返回 true（已写响应），未命中返回 false。
-func serveSubscribe(w http.ResponseWriter, r *http.Request) bool {
-	if !cfg.subscribe {
+func (d *daemon) serveSubscribe(w http.ResponseWriter, r *http.Request) bool {
+	if !d.subscribe {
 		return false
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return false
 	}
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	token := readStateFile(".subscribe-token")
+	token := d.readStateFile(d.subscribeTokenFile())
 	// 入口固定 /<token>/sub；/<token>、/<token>/ 与其余子路径 404。
 	if token == "" || len(parts) != 2 || subtle.ConstantTimeCompare([]byte(parts[0]), []byte(token)) != 1 || parts[1] != "sub" {
 		return false
@@ -66,13 +101,13 @@ func serveSubscribe(w http.ResponseWriter, r *http.Request) bool {
 		routeName = "sing-box"
 	}
 	route := subscribeRoutes[routeName]
-	host := dynamicHost(r)
+	host := d.dynamicHost(r)
 	// 按 Host 动态渲染：base64 需从明文链接现渲染再编码（文件里的 b64 是原 IP 版）
-	srcFile := route.file
+	srcFile := route.file(d.paths)
 	if host != "" && routeName == "" {
-		srcFile = subscribeRoutes["txt"].file
+		srcFile = subscribeRoutes["txt"].file(d.paths)
 	}
-	data, err := os.ReadFile(filepath.Join(cfg.configDir, srcFile))
+	data, err := os.ReadFile(srcFile)
 	if err != nil {
 		w.Header().Set("Cache-Control", "no-store")
 		http.Error(w, "not found", http.StatusNotFound)
@@ -81,11 +116,11 @@ func serveSubscribe(w http.ResponseWriter, r *http.Request) bool {
 	if host != "" {
 		switch routeName {
 		case "":
-			data = []byte(base64.StdEncoding.EncodeToString(renderLinks(data, host)))
+			data = []byte(base64.StdEncoding.EncodeToString(d.renderLinks(data, host)))
 		case "txt":
-			data = renderLinks(data, host)
+			data = d.renderLinks(data, host)
 		case "sing-box":
-			data = renderSingBoxJSON(data, host)
+			data = d.renderSingBoxJSON(data, host)
 		}
 	}
 	w.Header().Set("Content-Type", route.ctype)
@@ -125,11 +160,11 @@ func requestHost(r *http.Request) string {
 // Host 为空、等于当前服务器 IP、trycloudflare 临时域名、或固定隧道
 // 域名时保持原样（隧道域名访问时节点仍走公网 IP，ws 链接本来就是
 // 隧道域名；把直连节点地址换成隧道域名会让直连协议连到 Cloudflare）。
-func dynamicHost(r *http.Request) string {
-	if !cfg.dynamicSub {
+func (d *daemon) dynamicHost(r *http.Request) string {
+	if !d.dynamicSub {
 		return ""
 	}
-	serverIP := normalizedServerIP()
+	serverIP := d.normalizedServerIP()
 	if serverIP == "" {
 		return ""
 	}
@@ -140,7 +175,7 @@ func dynamicHost(r *http.Request) string {
 	if host == "trycloudflare.com" || strings.HasSuffix(host, ".trycloudflare.com") {
 		return ""
 	}
-	if fixed := fixedTunnelDomain(); fixed != "" && host == fixed {
+	if fixed := d.fixedTunnelDomain(); fixed != "" && host == fixed {
 		return ""
 	}
 	return host
@@ -150,8 +185,8 @@ func dynamicHost(r *http.Request) string {
 // conf/last-args.conf 的 ARGO_DOMAIN（Token/Json 模式都存），
 // 退回 tunnel.yml 的 hostname（Json 模式）。读不到返回空。
 // 只在动态订阅开启且 Host 是候选时调用，文件小、每请求现读跟随改名。
-func fixedTunnelDomain() string {
-	if data, err := os.ReadFile(filepath.Join(cfg.configDir, "conf/last-args.conf")); err == nil {
+func (d *daemon) fixedTunnelDomain() string {
+	if data, err := os.ReadFile(d.lastArgsFile()); err == nil {
 		for _, line := range strings.Split(string(data), "\n") {
 			if v, ok := strings.CutPrefix(strings.TrimSpace(line), "ARGO_DOMAIN="); ok {
 				if d := strings.ToLower(strings.Trim(strings.TrimSpace(v), `'"`)); d != "" {
@@ -160,7 +195,7 @@ func fixedTunnelDomain() string {
 			}
 		}
 	}
-	if data, err := os.ReadFile(filepath.Join(cfg.configDir, "tunnel.yml")); err == nil {
+	if data, err := os.ReadFile(d.tunnelYMLFile()); err == nil {
 		for _, line := range strings.Split(string(data), "\n") {
 			if v, ok := strings.CutPrefix(strings.TrimSpace(line), "- hostname:"); ok {
 				return strings.ToLower(strings.TrimSpace(v))
@@ -170,8 +205,8 @@ func fixedTunnelDomain() string {
 	return ""
 }
 
-func normalizedServerIP() string {
-	return strings.Trim(strings.TrimSpace(cfg.serverIP), "[]")
+func (d *daemon) normalizedServerIP() string {
+	return strings.Trim(strings.TrimSpace(d.serverIP), "[]")
 }
 
 // replaceServerAddr 把 @IP: / @[IP]: 换成 @host:（IPv6 host 加方括号）
@@ -191,8 +226,8 @@ func urlHost(host string) string {
 // renderLinks 把明文链接里直连节点的服务器 IP 换成 host。
 // 直连链接形态 scheme://凭据@IP:端口；ws Argo/CDN 链接是域名，不受影响。
 // snell 链接地址藏在 base64 里（method:psk@IP:端口），解码替换后重编码。
-func renderLinks(data []byte, host string) []byte {
-	serverIP := normalizedServerIP()
+func (d *daemon) renderLinks(data []byte, host string) []byte {
+	serverIP := d.normalizedServerIP()
 	lines := strings.Split(string(data), "\n")
 	for i, line := range lines {
 		if strings.HasPrefix(line, "snell://") {
@@ -220,30 +255,24 @@ func renderSnellLink(line, serverIP, host string) string {
 	return "snell://" + base64.StdEncoding.EncodeToString([]byte(s)) + suffix
 }
 
-// serverFieldRe 缓存 renderSingBoxJSON 的正则：模式含 serverIP
-// 不能纯包级静态，按 IP 缓存一份，IP 变了才重编译（原每请求
+// cachedServerFieldRe 缓存 renderSingBoxJSON 的正则：模式含
+// serverIP 不能纯静态，按 IP 缓存一份，IP 变了才重编译（原每请求
 // MustCompile）。Regexp 并发安全，锁只护缓存槽位。
-var (
-	serverFieldReMu sync.Mutex
-	serverFieldReIP string
-	serverFieldRe   *regexp.Regexp
-)
-
-func cachedServerFieldRe(serverIP string) *regexp.Regexp {
-	serverFieldReMu.Lock()
-	defer serverFieldReMu.Unlock()
-	if serverFieldRe == nil || serverFieldReIP != serverIP {
-		serverFieldRe = regexp.MustCompile(`"server"(\s*:\s*)"\[?` + regexp.QuoteMeta(serverIP) + `\]?"`)
-		serverFieldReIP = serverIP
+func (d *daemon) cachedServerFieldRe(serverIP string) *regexp.Regexp {
+	d.serverFieldReMu.Lock()
+	defer d.serverFieldReMu.Unlock()
+	if d.serverFieldRe == nil || d.serverFieldReIP != serverIP {
+		d.serverFieldRe = regexp.MustCompile(`"server"(\s*:\s*)"\[?` + regexp.QuoteMeta(serverIP) + `\]?"`)
+		d.serverFieldReIP = serverIP
 	}
-	return serverFieldRe
+	return d.serverFieldRe
 }
 
 // renderSingBoxJSON 把 outbounds 里 server 等于当前服务器 IP 的字段换成 host
 // （文本级替换保格式；ws Argo/CDN 出站 server 是域名、realm 无 server，不受影响；
 // JSON 里 IPv6 不加方括号）。
-func renderSingBoxJSON(data []byte, host string) []byte {
-	re := cachedServerFieldRe(normalizedServerIP())
+func (d *daemon) renderSingBoxJSON(data []byte, host string) []byte {
+	re := d.cachedServerFieldRe(d.normalizedServerIP())
 	return re.ReplaceAll(data, []byte(`"server"$1"`+host+`"`))
 }
 
@@ -258,27 +287,21 @@ func notFound(w http.ResponseWriter, r *http.Request) {
 
 // ---------- ws/订阅分流 ----------
 
-var (
-	wsPathMu     sync.Mutex
-	wsPathCached string
-	wsPathAt     time.Time
-)
-
 // currentWSPath：从 config.json 找听 18081 的 ws 入站 path（5 秒缓存，
 // 配置重生成后自动跟随新 UUID path）。
-func currentWSPath() string {
-	wsPathMu.Lock()
-	defer wsPathMu.Unlock()
-	if time.Since(wsPathAt) < 5*time.Second {
-		return wsPathCached
+func (d *daemon) currentWSPath() string {
+	d.wsPathMu.Lock()
+	defer d.wsPathMu.Unlock()
+	if time.Since(d.wsPathAt) < 5*time.Second {
+		return d.wsPathCached
 	}
-	wsPathAt = time.Now()
-	data, err := os.ReadFile(filepath.Join(cfg.configDir, "conf/config.json"))
+	d.wsPathAt = time.Now()
+	data, err := os.ReadFile(d.configFile())
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			wsPathCached = "" // 配置已删（卸载）：旧 path 立即失效
+			d.wsPathCached = "" // 配置已删（卸载）：旧 path 立即失效
 		}
-		return wsPathCached
+		return d.wsPathCached
 	}
 	var conf struct {
 		Inbounds []struct {
@@ -290,17 +313,17 @@ func currentWSPath() string {
 		} `json:"inbounds"`
 	}
 	if json.Unmarshal(data, &conf) != nil {
-		return wsPathCached // 配置写一半等瞬时损坏：保留旧值，下周期再读
+		return d.wsPathCached // 配置写一半等瞬时损坏：保留旧值，下周期再读
 	}
 	for _, in := range conf.Inbounds {
 		if in.Transport != nil && in.Transport.Type == "ws" && in.ListenPort == argoOriginPort && in.Transport.Path != "" {
-			wsPathCached = in.Transport.Path
-			return wsPathCached
+			d.wsPathCached = in.Transport.Path
+			return d.wsPathCached
 		}
 	}
 	// 配置可读但已无 ws 入站（协议被删）：清缓存，旧 path 不再反代
-	wsPathCached = ""
-	return wsPathCached
+	d.wsPathCached = ""
+	return d.wsPathCached
 }
 
 // ws 转发缓冲池：ReverseProxy 默认每方向现分配 32KB，连接多时反复分配；
@@ -316,34 +339,9 @@ func (p *bufferPool) Get() []byte {
 
 func (p *bufferPool) Put(b []byte) { p.pool.Put(&b) }
 
-var wsProxy = &httputil.ReverseProxy{
-	BufferPool: &bufferPool{},
-	// 只约束拨号与升级响应头（本机 sing-box 应立即 101）；升级后的
-	// 劫持长连接不受这两个超时影响，不会被掐断。
-	Transport: &http.Transport{
-		DialContext:           (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
-		ResponseHeaderTimeout: 10 * time.Second,
-		// ws 升级连接劫持后不回连接池，空闲连接只留少量即可
-		MaxIdleConns:        4,
-		MaxIdleConnsPerHost: 4,
-		IdleConnTimeout:     60 * time.Second,
-	},
-	Director: func(r *http.Request) {
-		r.URL.Scheme = "http"
-		r.URL.Host = cfg.wsOrigin
-		r.Host = cfg.wsOrigin
-	},
-	FlushInterval: -1, // 立即 flush，ws 帧不攒批
-	ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-		log.Printf("ws proxy: %v", err) // 不记 path（含 UUID）
-		http.Error(w, "bad gateway", http.StatusBadGateway)
-	},
-}
-
-// wsSem ws 并发上限：每条连接占双向缓冲+两个 fd，慢读/半开连接
-// 不设上限可被洪泛占满守护；64 条对单户多设备绰绰有余，超限 503
-// 让客户端重试（长连接本身不设写 deadline，靠上限兜底）。
-var wsSem = make(chan struct{}, 64)
+// ws 并发上限在 daemon.wsSem（64 条）：每条连接占双向缓冲+两个 fd，
+// 慢读/半开连接不设上限可被洪泛占满守护；64 条对单户多设备绰绰
+// 有余，超限 503 让客户端重试（长连接本身不设写 deadline，靠上限兜底）。
 
 // ---------- 守护限流（订阅/404 路径，ws 长连接不占）----------
 //
@@ -379,50 +377,45 @@ func (l *rateLimiter) allow() bool {
 	return true
 }
 
-var (
-	dispatchLimiter = newRateLimiter(60, 30)  // 突发 60，持续 30/s
-	dispatchSem     = make(chan struct{}, 32) // 非 ws 并发上限
-)
-
 // dispatchWriteTimeout 非 ws 响应写 deadline：服务端整体不设
 // WriteTimeout（会掐 ws 长连接），订阅/404/429 单独设限，慢读
-// 客户端最多占 dispatchSem 槽位这么久，不会把并发槽占满不放。
+// 客户端最多占 daemon.dispatchSem 槽位这么久，不会把并发槽占满不放。
 // 变量形式便于测试调小。订阅文件几十 KB 经隧道 30 秒绰绰有余。
 var dispatchWriteTimeout = 30 * time.Second
 
-func dispatchHandler(w http.ResponseWriter, r *http.Request) {
-	if cfg.wsProxy {
-		if p := currentWSPath(); p != "" && r.URL.Path == p {
+func (d *daemon) dispatchHandler(w http.ResponseWriter, r *http.Request) {
+	if d.wsProxy {
+		if p := d.currentWSPath(); p != "" && r.URL.Path == p {
 			select {
-			case wsSem <- struct{}{}:
-				defer func() { <-wsSem }()
+			case d.wsSem <- struct{}{}:
+				defer func() { <-d.wsSem }()
 			default:
 				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(dispatchWriteTimeout))
 				w.Header().Set("Retry-After", "1")
 				http.Error(w, "too many ws connections", http.StatusServiceUnavailable)
 				return
 			}
-			wsProxy.ServeHTTP(w, r)
+			d.wsReverse.ServeHTTP(w, r)
 			return
 		}
 	}
 	// 非 ws 路径写 deadline（ResponseController 不支持时忽略，
 	// 如测试 Recorder；真实连接必支持）
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(dispatchWriteTimeout))
-	if !dispatchLimiter.allow() {
+	if !d.limiter.allow() {
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, "too many requests", http.StatusTooManyRequests)
 		return
 	}
 	select {
-	case dispatchSem <- struct{}{}:
-		defer func() { <-dispatchSem }()
+	case d.dispatchSem <- struct{}{}:
+		defer func() { <-d.dispatchSem }()
 	default:
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, "too many requests", http.StatusTooManyRequests)
 		return
 	}
-	if serveSubscribe(w, r) {
+	if d.serveSubscribe(w, r) {
 		return
 	}
 	notFound(w, r)
@@ -461,14 +454,12 @@ func newStatsState() *statsState {
 	}
 }
 
-func statsStatePath() string { return filepath.Join(cfg.configDir, ".stats-state.json") }
-
 // loadStatsStateEx 返回状态与 dirty（文件缺失/损坏/被清洗过，
 // 调用方应落盘一次，即使本轮采样数值无变化）。
 // 损坏文件不静默清零：先改名备份为 .stats-state.json.corrupt
 // （已有备份则加时间戳，不覆盖旧备份）并记日志，再从零累计。
-func loadStatsStateEx() (*statsState, bool) {
-	data, err := os.ReadFile(statsStatePath())
+func (d *daemon) loadStatsStateEx() (*statsState, bool) {
+	data, err := os.ReadFile(d.statsStateFile())
 	if err != nil {
 		return newStatsState(), true
 	}
@@ -477,11 +468,11 @@ func loadStatsStateEx() (*statsState, bool) {
 	}
 	st := newStatsState()
 	if err := json.Unmarshal(data, st); err != nil {
-		backup := statsStatePath() + ".corrupt"
+		backup := d.statsStateFile() + ".corrupt"
 		if _, err := os.Stat(backup); err == nil {
 			backup += "-" + time.Now().Format("20060102150405")
 		}
-		if rerr := os.Rename(statsStatePath(), backup); rerr != nil {
+		if rerr := os.Rename(d.statsStateFile(), backup); rerr != nil {
 			log.Printf("流量统计状态损坏（%v）且备份失败（%v），将从零累计", err, rerr)
 		} else {
 			log.Printf("流量统计状态损坏（%v），已备份到 %s 并从零累计", err, backup)
@@ -528,12 +519,12 @@ func loadStatsStateEx() (*statsState, bool) {
 	return st, dirty
 }
 
-func saveStatsState(st *statsState) error {
+func (d *daemon) saveStatsState(st *statsState) error {
 	data, err := json.Marshal(st)
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(statsStatePath(), data, 0o600)
+	return writeFileAtomic(d.statsStateFile(), data, 0o600)
 }
 
 // writeFileAtomic tmp+chmod+rename（chmod 不能省：tmp 预存时 WriteFile 不改权限）
@@ -842,18 +833,18 @@ func sampleStats(st *statsState, data *clashConnections) {
 	st.Conns = newConns
 }
 
-func statsSampleOnce() error {
-	data, err := fetchConnections(cfg.statsPort, readStateFile(".stats-secret"))
+func (d *daemon) statsSampleOnce() error {
+	data, err := fetchConnections(d.statsPort, d.readStateFile(d.statsSecretFile()))
 	if err != nil {
 		return err
 	}
 	// 锁只包 load-改-save：与 --once/--reset 子进程互斥，防互相覆盖累计
-	lock, err := acquireStateLock(cfg.configDir)
+	lock, err := acquireStateLock(d.paths)
 	if err != nil {
 		return fmt.Errorf("统计状态锁：%w", err)
 	}
 	defer unlockFlock(lock)
-	st, dirty := loadStatsStateEx()
+	st, dirty := d.loadStatsStateEx()
 	before, _ := json.Marshal(st)
 	sampleStats(st, data)
 	after, afterErr := json.Marshal(st)
@@ -865,12 +856,12 @@ func statsSampleOnce() error {
 	}
 	// 复用 after 落盘，省 saveStatsState 再 Marshal 一遍（同字节、
 	// 同 0600 原子写，零语义变化）
-	return writeFileAtomic(statsStatePath(), after, 0o600)
+	return writeFileAtomic(d.statsStateFile(), after, 0o600)
 }
 
-func statsReset() error {
+func (d *daemon) statsReset() error {
 	st := newStatsState()
-	if data, err := fetchConnections(cfg.statsPort, readStateFile(".stats-secret")); err == nil {
+	if data, err := fetchConnections(d.statsPort, d.readStateFile(d.statsSecretFile())); err == nil {
 		st.OffsetUp = -data.UploadTotal
 		st.OffsetDown = -data.DownloadTotal
 		st.LastUp = data.UploadTotal
@@ -881,10 +872,10 @@ func statsReset() error {
 			}
 		}
 	}
-	lock, err := acquireStateLock(cfg.configDir)
+	lock, err := acquireStateLock(d.paths)
 	if err != nil {
 		return fmt.Errorf("统计状态锁：%w", err)
 	}
 	defer unlockFlock(lock)
-	return saveStatsState(st)
+	return d.saveStatsState(st)
 }
