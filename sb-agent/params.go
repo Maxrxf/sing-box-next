@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,7 +23,7 @@ import (
 // app 核心：版本/默认地址常量、app 状态结构、日志与输出。
 // bash 只剩引导层（下载 agent 后 exec），sb 快捷指令直接指向 agent 二进制。
 
-const scriptVersion = "v7.41"
+const scriptVersion = "v7.42"
 const fallbackVersion = "1.14.11"
 
 // defaultTemplateURL var 仅供测试改指假仓库，生产恒默认。
@@ -507,105 +508,26 @@ func validHostOrIP(s string) bool {
 	return validDomainName(s)
 }
 
-// 手写字符集校验替代 regexp（整包移除省体积）：与原正则逐一对应，
-// $ 为文本末尾（非行尾），\s=[\t\n\f\r ]，字符类均为 ASCII。
-func isDigitB(c byte) bool { return c >= '0' && c <= '9' }
-func isAlnumB(c byte) bool {
-	return isDigitB(c) || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
-}
+var (
+	uuidRe         = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	hoppingRangeRe = regexp.MustCompile(`^([0-9]+):([0-9]+)$`)
+	countryCodeRe  = regexp.MustCompile(`^[A-Z]{2}$`)
+	countryJSONRe  = regexp.MustCompile(`"countryCode"\s*:\s*"([A-Z]{2})"`)
+)
 
-// charsetOK 全串为字母数字+extra 且长度在 [min,max]（max<0 不限）
-func charsetOK(s, extra string, min, max int) bool {
-	if len(s) < min || max >= 0 && len(s) > max {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if !isAlnumB(s[i]) && !strings.ContainsRune(extra, rune(s[i])) {
-			return false
-		}
-	}
-	return true
-}
-
-// headCharsetOK 首字符字母数字、其余字母数字+extra，长度 1..max（max<0 不限）
-func headCharsetOK(s, extra string, max int) bool {
-	if s == "" || !isAlnumB(s[0]) || max >= 0 && len(s) > max {
-		return false
-	}
-	return charsetOK(s[1:], extra, 0, -1)
-}
-
-func isWSB(c byte) bool { return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r' }
-
-// trimLeftWS 去行首 \s（原 ^\s* 前缀）
-func trimLeftWS(s string) string { return strings.TrimLeft(s, " \t\n\f\r") }
-
-func skipWS(s string, i int) int {
-	for i < len(s) && isWSB(s[i]) {
-		i++
-	}
-	return i
-}
-
-// hasLinePrefix (?m)^prefix
-func hasLinePrefix(s, prefix string) bool {
-	return strings.HasPrefix(s, prefix) || strings.Contains(s, "\n"+prefix)
-}
-
-// hoppingParts ^([0-9]+):([0-9]+)$
 func hoppingParts(s string) (string, string, bool) {
-	lo, hi, ok := strings.Cut(s, ":")
-	return lo, hi, ok && isAllDigits(lo) && isAllDigits(hi)
-}
-
-func validHopping(s string) bool { _, _, ok := hoppingParts(s); return ok }
-
-// scanJSONField 找 "key"\s*:\s*"([^"]*)" 首个捕获满足 valid 者
-// （valid=nil 不限；某处结构/捕获不合时继续找下一处，同 FindStringSubmatch）。
-func scanJSONField(s, key string, valid func(string) bool) (string, bool) {
-	pat := "\"" + key + "\""
-	for from := 0; ; {
-		i := strings.Index(s[from:], pat)
-		if i < 0 {
-			return "", false
-		}
-		i += from
-		j := skipWS(s, i+len(pat))
-		if j < len(s) && s[j] == ':' {
-			j = skipWS(s, j+1)
-			if j < len(s) && s[j] == '"' {
-				if k := strings.IndexByte(s[j+1:], '"'); k >= 0 {
-					if v := s[j+1 : j+1+k]; valid == nil || valid(v) {
-						return v, true
-					}
-				}
-			}
-		}
-		from = i + 1
+	m := hoppingRangeRe.FindStringSubmatch(s)
+	if m == nil {
+		return "", "", false
 	}
+	return m[1], m[2], true
 }
 
-func validCountryCode(s string) bool {
-	return len(s) == 2 && s[0] >= 'A' && s[0] <= 'Z' && s[1] >= 'A' && s[1] <= 'Z'
-}
+func validHopping(s string) bool { return hoppingRangeRe.MatchString(s) }
 
-// validUUID ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$
-func validUUID(s string) bool {
-	if len(s) != 36 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if i == 8 || i == 13 || i == 18 || i == 23 {
-			if c != '-' {
-				return false
-			}
-		} else if !isDigitB(c) && !(c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
-			return false
-		}
-	}
-	return true
-}
+func validCountryCode(s string) bool { return countryCodeRe.MatchString(s) }
+
+func validUUID(s string) bool { return uuidRe.MatchString(s) }
 
 // isReservedPort 本机保留口：agent 分流/ws 回源/ws metrics/统计 clash_api
 func isReservedPort(n int) bool {
@@ -888,36 +810,25 @@ func (a *app) portsLabel() string {
 }
 
 // ---------- CDN ----------
-// parseCDNIPv6 ^\[([0-9a-fA-F:]+)\](:([0-9]+))?$，返回 host/端口
+var (
+	cdnIPv6Re     = regexp.MustCompile(`^\[([0-9a-fA-F:]+)\](:([0-9]+))?$`)
+	cdnHostPortRe = regexp.MustCompile(`^([^:]+):([0-9]+)$`)
+)
+
 func parseCDNIPv6(raw string) (string, string, bool) {
-	if !strings.HasPrefix(raw, "[") {
+	m := cdnIPv6Re.FindStringSubmatch(raw)
+	if m == nil {
 		return "", "", false
 	}
-	end := strings.IndexByte(raw, ']')
-	if end <= 1 { // 捕获非空
-		return "", "", false
-	}
-	host := raw[1:end]
-	for i := 0; i < len(host); i++ {
-		c := host[i]
-		if !isDigitB(c) && c != ':' && !(c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
-			return "", "", false
-		}
-	}
-	rest := raw[end+1:]
-	if rest == "" {
-		return host, "", true
-	}
-	if rest[0] == ':' && isAllDigits(rest[1:]) {
-		return host, rest[1:], true
-	}
-	return "", "", false
+	return m[1], m[3], true
 }
 
-// parseCDNHostPort ^([^:]+):([0-9]+)$（host 不含冒号，故恰一个冒号）
 func parseCDNHostPort(raw string) (string, string, bool) {
-	host, port, ok := strings.Cut(raw, ":")
-	return host, port, ok && host != "" && isAllDigits(port)
+	m := cdnHostPortRe.FindStringSubmatch(raw)
+	if m == nil {
+		return "", "", false
+	}
+	return m[1], m[2], true
 }
 
 // vCDNInput CDN 优选输入校验，与 parseCDN 同口径：序号 1-N、
@@ -1075,8 +986,8 @@ func (a *app) detectCountry() {
 			return ""
 		},
 		func(body string) string { // ip-api JSON
-			if v, ok := scanJSONField(body, "countryCode", validCountryCode); ok {
-				return v
+			if m := countryJSONRe.FindStringSubmatch(body); m != nil {
+				return m[1]
 			}
 			return ""
 		},
