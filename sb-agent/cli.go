@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-const scriptVersion = "v7.5"
+const scriptVersion = "v7.6"
 const fallbackVersion = "1.14.11"
 const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
 const defaultAgentURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sb-agent-linux-{arch}"
@@ -95,6 +95,7 @@ type app struct {
 	subscribe      string
 	subscribeArgo  string
 	dynamicSub     string
+	autoUpdate     string
 	stats          string
 	subscribeToken string
 	statsSecret    string
@@ -168,6 +169,7 @@ func newApp() *app {
 	a.subscribe = envOr("SUBSCRIBE", "true")
 	a.subscribeArgo = envOr("SUBSCRIBE_ARGO", "true")
 	a.dynamicSub = envOr("DYNAMIC_SUB", "false")
+	a.autoUpdate = envOr("AUTO_UPDATE", "false")
 	a.stats = envOr("STATS", "true")
 	a.hy2Obfs = envOr("HY2_OBFS", "gecko")
 	a.hy2Hopping = os.Getenv("HY2_HOPPING")
@@ -758,7 +760,7 @@ func (a *app) lastArgFields() map[string]*string {
 		"CDN": &a.cdn, "CDN_PORT": &a.cdnPort, "ARGO": &a.argo, "ARGO_DOMAIN": &a.argoDomain,
 		"ARGO_AUTH": &a.argoAuth, "VLESS_HOST_DOMAIN": &a.vlessDomain, "NODE_NAME": &a.nodeName,
 		"CLIENT_TEMPLATE": &a.clientTemplate, "AGENT_URL": &a.agentURL, "SUBSCRIBE": &a.subscribe,
-		"SUBSCRIBE_ARGO": &a.subscribeArgo, "DYNAMIC_SUB": &a.dynamicSub,
+		"SUBSCRIBE_ARGO": &a.subscribeArgo, "DYNAMIC_SUB": &a.dynamicSub, "AUTO_UPDATE": &a.autoUpdate,
 		"SUBSCRIBE_TOKEN": &a.subscribeToken, "STATS": &a.stats, "STATS_SECRET": &a.statsSecret,
 		"UUID_CONFIRM": &a.uuidOverride, "REALITY_PRIVATE": &a.realityPriv, "REALITY_PUBLIC": &a.realityPub,
 	}
@@ -1071,6 +1073,7 @@ func (a *app) saveLastArgs() {
 		{"SUBSCRIBE", strOr(a.subscribe, "true"), false, true},
 		{"SUBSCRIBE_ARGO", strOr(a.subscribeArgo, "true"), false, true},
 		{"DYNAMIC_SUB", strOr(a.dynamicSub, "false"), false, true},
+		{"AUTO_UPDATE", strOr(a.autoUpdate, "false"), false, true},
 		{"ARGO", strOr(a.argo, "false"), false, true},
 		{"ARGO_DOMAIN", a.argoDomain, false, false},
 		{"ARGO_AUTH", a.argoAuth, true, false},
