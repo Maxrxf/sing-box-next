@@ -618,22 +618,40 @@ type warpAccount struct {
 	// 里的多余字段 Unmarshal 时忽略。
 }
 
+// validWGKey WireGuard 密钥须 base64 的 32 字节（任意非空串曾
+// 一路落盘、到 sing-box 启动才 FATAL）。
+func validWGKey(s string) bool {
+	raw, err := base64.StdEncoding.DecodeString(s)
+	return err == nil && len(raw) == 32
+}
+
 func (w *warpAccount) valid() bool {
-	if w == nil || w.PrivateKey == "" || w.PeerPublicKey == "" || w.PeerEndpoint == "" {
+	if w == nil || !validWGKey(w.PrivateKey) || !validWGKey(w.PeerPublicKey) {
 		return false
 	}
-	if net.ParseIP(w.AddressV4) == nil {
+	if ip := net.ParseIP(w.AddressV4); ip == nil || ip.To4() == nil ||
+		ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() {
 		return false
 	}
-	if w.AddressV6 != "" && net.ParseIP(w.AddressV6) == nil {
-		return false
+	if w.AddressV6 != "" {
+		if ip := net.ParseIP(w.AddressV6); ip == nil || ip.To4() != nil ||
+			ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() {
+			return false
+		}
 	}
 	host, port, err := net.SplitHostPort(w.PeerEndpoint)
-	if err != nil || host == "" {
+	if err != nil || !validHostOrIP(host) || !vPort(port) {
 		return false
 	}
-	p, err := strconv.Atoi(port)
-	return err == nil && p > 0 && p <= 65535
+	if len(w.Reserved) != 0 && len(w.Reserved) != 3 {
+		return false
+	}
+	for _, v := range w.Reserved {
+		if v < 0 || v > 255 {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *app) loadWarpAccount() *warpAccount {
@@ -671,7 +689,7 @@ func (a *app) ensureWarp() (*warpAccount, error) {
 		return nil, fmt.Errorf("保存 WARP 账号失败: %w", err)
 	}
 	a.warpForce = false
-	a.infof("WARP 已注册（账号存 %s，复用不重复注册）", a.warpFile())
+	a.infof("WARP 已注册（账号存 .warp.json，复用不重复注册）")
 	return w, nil
 }
 
@@ -773,10 +791,12 @@ func parseWarpRegResponse(data []byte, privB64 string) (*warpAccount, error) {
 		PeerEndpoint:  endpoint,
 	}
 	if cfg.ClientID != "" {
-		if raw, err := base64.StdEncoding.DecodeString(cfg.ClientID); err == nil {
-			for _, b := range raw {
-				w.Reserved = append(w.Reserved, int(b))
-			}
+		raw, err := base64.StdEncoding.DecodeString(cfg.ClientID)
+		if err != nil || len(raw) != 3 {
+			return nil, fmt.Errorf("WARP 注册响应 client_id 非法（须 base64 的 3 字节 reserved）")
+		}
+		for _, b := range raw {
+			w.Reserved = append(w.Reserved, int(b))
 		}
 	}
 	if !w.valid() {
