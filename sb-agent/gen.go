@@ -48,6 +48,7 @@ type genParams struct {
 	ArgoDomainEff   string
 	CDNHost         string
 	CDNPort         int
+	CDNPreferred    string // Argo ws 连接地址优选（SNI/Host 仍隧道域名）；空=地址即隧道域名
 	VlessDomain     string
 	// 阶段 4：模板注入 / info 全文 / 服务端 config 组装
 	TemplateFile string
@@ -344,10 +345,24 @@ func (g *genOut) ws(i int, pr genProto) error {
 		})
 	}
 	wsLink := func(server string, port int, sni, host, suffix string) string {
+		addr := server
+		if strings.Contains(addr, ":") && !strings.HasPrefix(addr, "[") {
+			addr = "[" + addr + "]" // IPv6 优选地址链接里加方括号
+		}
 		return fmt.Sprintf("vless://%s@%s:%d?encryption=none&security=tls&sni=%s&fp=chrome&type=ws&host=%s&path=%%2F%s-vless#%s-vless-ws-tls-%s",
-			p.UUID, server, port, sni, host, p.UUID, p.NodeNameEnc, suffix)
+			p.UUID, addr, port, sni, host, p.UUID, p.NodeNameEnc, suffix)
 	}
-	// 出站 Argo 优先二选一；链接 CDN+Argo 都发
+	if p.ArgoEnabled && p.CDNPreferred != "" {
+		// 优选模式：连接地址换 CDN 优选域名，SNI/Host 保持隧道域名（临时域名变化时
+		// watcher 只刷 SNI/Host 处的隧道域名，优选地址不变）
+		tunnel := g.argoServer()
+		wsOutbound(p.CDNPreferred, p.CDNPort, tunnel, tunnel, "argo")
+		g.links = append(g.links, wsLink(p.CDNPreferred, p.CDNPort, tunnel, tunnel, "argo"))
+		fmt.Fprintf(&g.info, "  Argo 隧道链接：连接地址 %s:%d（CDN 优选，SNI/Host=隧道域名 %s，类型：%s）\n", p.CDNPreferred, p.CDNPort, tunnel, p.ArgoType)
+		fmt.Fprintf(&g.info, "  注：CDN 优选失效时，把 ws 连接地址改回隧道域名 %s 即可（sb -d 第 4 项可换优选地址或关闭优选）\n\n", tunnel)
+		return nil
+	}
+	// 自有域名 CDN / 无优选：出站 Argo 优先二选一；链接 CDN+Argo 都发
 	if p.ArgoEnabled {
 		server := g.argoServer()
 		wsOutbound(server, 443, server, server, "argo")
