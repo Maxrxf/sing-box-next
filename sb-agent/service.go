@@ -310,8 +310,6 @@ func (a *app) waitServiceDead(name string) bool {
 
 func (a *app) openrcRemove(name string) bool {
 	svc := openrcSvcName(name)
-	_, statErr := os.Stat(filepath.Join(a.initdDir, svc))
-	existed := statErr == nil
 	ok := true
 	pid := a.manualPID(name)
 	cmdOK("rc-service", svc, "stop")
@@ -328,8 +326,8 @@ func (a *app) openrcRemove(name string) bool {
 			ok = false
 		}
 	}
-	// 没注册过的服务 rc-update del 本就失败，不算子项失败
-	if !cmdOK("rc-update", "del", svc, "default") && existed {
+	// 只删确实在 runlevel 的（manualStop 可能已删，不重复报失败）
+	if rcInRunlevel(svc, "default") && !cmdOK("rc-update", "del", svc, "default") {
 		a.warnf("rc-update del %s default 失败，开机自启项可能残留", svc)
 		ok = false
 	}
@@ -405,6 +403,20 @@ func (a *app) manualRunning(name string) bool {
 	}
 	return cmdOK("rc-service", svc, "status")
 }
+
+// rcInRunlevel 服务是否已注册进指定 runlevel（rc-update show）。
+func rcInRunlevel(svc, level string) bool {
+	for _, l := range strings.Split(cmdOut("rc-update", "show", level), "\n") {
+		if f := strings.Fields(l); len(f) > 0 && f[0] == svc {
+			return true
+		}
+	}
+	return false
+}
+
+// manualStart 启动并注册开机自启（与 systemd enable --now 同
+// 持久语义，已在运行也补注册）；启动命令失败但进程已活以进程
+// 为准，注册失败返回 false 不报假成功。
 func (a *app) manualStart(name, label string) bool {
 	svc := openrcSvcName(name)
 	a.ensureOpenRC()
@@ -412,29 +424,39 @@ func (a *app) manualStart(name, label string) bool {
 		a.warnf("%s 的 OpenRC 服务未生成：%s（重跑 install 或 generate-config 会重新生成）", label, filepath.Join(a.initdDir, svc))
 		return false
 	}
+	ok := true
+	if !rcInRunlevel(svc, "default") && !cmdOK("rc-update", "add", svc, "default") {
+		a.warnf("%s 开机自启注册失败（rc-update add %s default），重启后不会自启", label, svc)
+		ok = false
+	}
 	if a.manualRunning(name) {
 		a.printf("%s 已在运行（pid %s）\n", label, a.manualPID(name))
-		return true
+		return ok
 	}
 	os.Remove(a.runScriptFile(name))
-	if cmdOK("rc-service", svc, "start") {
-		time.Sleep(time.Second)
-		if a.manualRunning(name) {
-			a.printf("%s 已启动（pid %s，日志 %s/log/%s.log）\n", label, a.manualPID(name), a.configDir, name)
-			return true
-		}
+	cmdOK("rc-service", svc, "start")
+	time.Sleep(time.Second)
+	if a.manualRunning(name) {
+		a.printf("%s 已启动（pid %s，日志 %s/log/%s.log）\n", label, a.manualPID(name), a.configDir, name)
+		return ok
 	}
 	a.warnf("%s 启动失败，看日志：tail -n 20 %s/log/%s.log", label, a.configDir, name)
 	return false
 }
+
+// manualStop 停止并移除开机自启（与 systemd disable --now 同
+// 持久语义，未运行但已注册也移除、重启不复活）；停止命令失败
+// 但进程已死以进程为准，仍活不移除自启并返回 false。
 func (a *app) manualStop(name, label string) bool {
 	svc := openrcSvcName(name)
-	pid := a.manualPID(name)
-	if _, err := os.Stat(filepath.Join(a.initdDir, svc)); err == nil && a.manualRunning(name) {
-		ok := true
+	if _, err := os.Stat(filepath.Join(a.initdDir, svc)); err != nil {
+		return true
+	}
+	ok := true
+	if a.manualRunning(name) {
+		pid := a.manualPID(name)
 		if !cmdOK("rc-service", svc, "stop") {
 			a.warnf("%s 停止命令失败（rc-service %s stop）", label, svc)
-			ok = false
 		}
 		if a.waitServiceDead(name) {
 			a.printf("%s 已停止（pid %s）\n", label, pid)
@@ -442,12 +464,21 @@ func (a *app) manualStop(name, label string) bool {
 			a.warnf("%s 停止后进程仍存活（pid %s），请手动 kill 后再操作", label, pid)
 			ok = false
 		}
-		return ok
 	}
-	return true
+	if ok && rcInRunlevel(svc, "default") && !cmdOK("rc-update", "del", svc, "default") {
+		a.warnf("%s 开机自启移除失败（rc-update del %s default），重启后可能自启", label, svc)
+		ok = false
+	}
+	return ok
 }
+
+// manualRestart 停净才启动：停止失败不启动、不报成功，避免旧
+// 进程跑旧配置却宣称已重启新配置。
 func (a *app) manualRestart(name, label string) bool {
-	a.manualStop(name, label)
+	if !a.manualStop(name, label) {
+		a.warnf("%s 停止失败，未重启（旧进程仍在运行旧配置）；手动 rc-service %s stop 确认已死后重试", label, openrcSvcName(name))
+		return false
+	}
 	return a.manualStart(name, label)
 }
 func (a *app) alpineNote() string {
@@ -631,9 +662,6 @@ func (a *app) setupStatsService() bool {
 	}
 	return a.setupAgentService()
 }
-func (a *app) queryTempDomain() string {
-	return fetchTempDomainFrom(metricsPortWS)
-}
 
 // applyTempDomain 刷新订阅/ws 链接里的临时域名；写失败上报并
 // 返回 false，不更新 argoDomainEff、不报假成功（守护 watcher
@@ -656,7 +684,7 @@ func (a *app) applyTempDomain(domain string) bool {
 func (a *app) fetchTempDomain() bool {
 	domain := ""
 	for i := 0; i < 30; i++ {
-		domain = a.queryTempDomain()
+		domain = fetchTempDomainFrom(metricsPortWS)
 		if domain != "" {
 			break
 		}
@@ -727,10 +755,6 @@ func (a *app) setupArgo() bool {
 	}
 	return ok
 }
-func (a *app) setupSystemd() bool {
-	// 服务定义已存在也刷新（覆盖 deb 包自带/旧版定义，确保参数与当前一致）
-	return a.registerService("sing-box", "sing-box", a.singboxCmd())
-}
 
 // singboxCmd sing-box 服务 argv（路径引用防空格注入额外参数）
 func (a *app) singboxCmd() string {
@@ -786,32 +810,15 @@ func (a *app) printStartFailure(code int) {
 	a.println(cmdOut("journalctl", "-u", "sing-box", "-n", "50", "--no-pager"))
 }
 
-// rollbackGeneratedConfig 本次 generate 的新配置启动失败（check
-// 过了仍可能启动 FATAL）时把 .bak 旧配置原子恢复。只认本次
-// generate 备份（genBackup）：更新二进制/保留旧配置启动失败不
-// 拿更旧的备份覆盖当前配置。无备份/内容相同/恢复失败返回 false。
-func (a *app) rollbackGeneratedConfig() bool {
-	if a.genBackup == "" {
-		return false
-	}
-	data, err := os.ReadFile(a.genBackup)
-	if err != nil || len(data) == 0 {
-		return false
-	}
-	if cur, err := os.ReadFile(a.configFile()); err == nil && string(cur) == string(data) {
-		return false
-	}
-	return writeFileAtomicSys(a.configFile(), data, 0o600) == nil
-}
-
 func (a *app) startService() {
 	ok, code := a.tryStartSingBox()
 	if ok {
 		return
 	}
 	a.printStartFailure(code)
-	if a.rollbackGeneratedConfig() {
-		a.warnf("新配置启动失败，已回滚到上一配置（%s）并重试启动；本次生成未生效", a.genBackup)
+	bak := a.genBackup
+	if a.rollbackGenerated() {
+		a.warnf("新配置启动失败，已全量回滚到生成前状态（备份 %s）并重试启动；本次生成未生效", bak)
 		if ok, _ := a.tryStartSingBox(); ok {
 			a.errf("sing-box 已用回滚配置运行；修好参数后重跑 generate-config 再切换新配置")
 			exitNow(1)
