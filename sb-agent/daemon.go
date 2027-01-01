@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -18,6 +17,7 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -56,7 +56,7 @@ import (
 //     计数清零。固定隧道（域名非 trycloudflare.com）不自愈；cloudflared
 //     metrics 无响应（隧道被手动停/进程不在）时不自愈，避免违背 sb -a。
 
-const agentVersion = "sb-agent v2.0.36"
+const agentVersion = "sb-agent v2.0.37"
 
 // daemon 守护进程全部状态：flag 参数（paths 内嵌 configDir 与
 // 全部固定路径）+ 运行时缓存/限流/待办。单进程单实例，main 构造
@@ -184,6 +184,84 @@ func tuneDaemonRuntime() {
 	}
 }
 
+// daemonUsage 守护参数表（手工解析替 flag 包，省 10KB；服务定义
+// 恒 --name value / --name=value 两形，bool 可裸写或 =true/false）。
+const daemonUsage = "usage: sb-agent --config-dir DIR [--dispatch-port N] [--ws-origin HOST:PORT] " +
+	"[--metrics-port N] [--stats-port N] [--subscribe] [--ws-proxy] [--watch] [--stats] " +
+	"[--argo-restart-cmd CMD] [--server-ip IP] [--dynamic-sub] [--auto-update] " +
+	"[--tunnel-health-interval SEC] [--tunnel-heal-cooldown SEC] [--once] [--reset] [--version]"
+
+func (d *daemon) parseDaemonFlags(args []string, showVersion, once, reset *bool) error {
+	d.configDir, d.dispatchPort = "/etc/sing-box", agentPort
+	d.wsOrigin = fmt.Sprintf("127.0.0.1:%d", argoOriginPort)
+	d.metricsPort, d.statsPort = metricsPortWS, statsPort
+	d.subscribe, d.wsProxy = true, true
+	d.tunnelHealthSec, d.tunnelHealCooldown = 60, 300
+	strs := map[string]*string{
+		"config-dir": &d.configDir, "ws-origin": &d.wsOrigin,
+		"argo-restart-cmd": &d.argoRestartCmd, "server-ip": &d.serverIP,
+	}
+	ints := map[string]*int{
+		"dispatch-port": &d.dispatchPort, "metrics-port": &d.metricsPort,
+		"stats-port": &d.statsPort, "tunnel-health-interval": &d.tunnelHealthSec,
+		"tunnel-heal-cooldown": &d.tunnelHealCooldown,
+	}
+	bools := map[string]*bool{
+		"subscribe": &d.subscribe, "ws-proxy": &d.wsProxy, "watch": &d.watch,
+		"stats": &d.stats, "dynamic-sub": &d.dynamicSub, "auto-update": &d.autoUpdate,
+		"once": once, "reset": reset, "version": showVersion,
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" || !strings.HasPrefix(arg, "-") || arg == "-" {
+			break // 与 flag 包一致：首个非 flag 后全是位置参数，忽略
+		}
+		name := strings.TrimLeft(arg, "-")
+		val, hasVal := "", false
+		if j := strings.IndexByte(name, '='); j >= 0 {
+			name, val, hasVal = name[:j], name[j+1:], true
+		}
+		if name == "h" || name == "help" {
+			fmt.Println(daemonUsage)
+			os.Exit(0)
+		}
+		if dst, ok := bools[name]; ok {
+			if !hasVal {
+				*dst = true
+				continue
+			}
+			v, err := strconv.ParseBool(val)
+			if err != nil {
+				return fmt.Errorf("invalid boolean value %q for --%s", val, name)
+			}
+			*dst = v
+			continue
+		}
+		_, isStr := strs[name]
+		_, isInt := ints[name]
+		if !isStr && !isInt {
+			return fmt.Errorf("flag provided but not defined: --%s", name)
+		}
+		if !hasVal {
+			if i+1 >= len(args) {
+				return fmt.Errorf("flag needs an argument: --%s", name)
+			}
+			i++
+			val = args[i]
+		}
+		if isStr {
+			*strs[name] = val
+		} else {
+			v, err := strconv.Atoi(val)
+			if err != nil {
+				return fmt.Errorf("invalid value %q for --%s", val, name)
+			}
+			*ints[name] = v
+		}
+	}
+	return nil
+}
+
 func main() {
 	if len(os.Args) > 1 && isDaemonInvocation(os.Args[1:]) {
 		goto daemon
@@ -196,25 +274,11 @@ func main() {
 daemon:
 	d := newDaemon()
 	var showVersion, once, reset bool
-	flag.StringVar(&d.configDir, "config-dir", "/etc/sing-box", "config directory")
-	flag.IntVar(&d.dispatchPort, "dispatch-port", agentPort, "ws/subscribe dispatch port (tunnel origin)")
-	flag.StringVar(&d.wsOrigin, "ws-origin", fmt.Sprintf("127.0.0.1:%d", argoOriginPort), "vless-ws origin host:port")
-	flag.IntVar(&d.metricsPort, "metrics-port", metricsPortWS, "cloudflared metrics port")
-	flag.IntVar(&d.statsPort, "stats-port", statsPort, "clash_api port")
-	flag.BoolVar(&d.subscribe, "subscribe", true, "serve subscription paths")
-	flag.BoolVar(&d.wsProxy, "ws-proxy", true, "proxy ws path to ws origin")
-	flag.BoolVar(&d.watch, "watch", false, "watch temp tunnel domain via metrics")
-	flag.BoolVar(&d.stats, "stats", false, "sample traffic stats")
-	flag.StringVar(&d.argoRestartCmd, "argo-restart-cmd", "", "temp tunnel restart command, comma-separated argv (empty=self-heal off)")
-	flag.StringVar(&d.serverIP, "server-ip", "", "current server IP in node links, for Host-based dynamic subscription rendering")
-	flag.BoolVar(&d.dynamicSub, "dynamic-sub", false, "render subscription by request Host (default off)")
-	flag.BoolVar(&d.autoUpdate, "auto-update", false, "check agent updates daily and auto-update (default off)")
-	flag.IntVar(&d.tunnelHealthSec, "tunnel-health-interval", 60, "temp tunnel domain DNS health check interval seconds")
-	flag.IntVar(&d.tunnelHealCooldown, "tunnel-heal-cooldown", 300, "minimum seconds between tunnel self-heal restarts")
-	flag.BoolVar(&once, "once", false, "sample stats once and exit")
-	flag.BoolVar(&reset, "reset", false, "reset stats baseline and exit")
-	flag.BoolVar(&showVersion, "version", false, "print version and exit")
-	flag.Parse()
+	if err := d.parseDaemonFlags(os.Args[1:], &showVersion, &once, &reset); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, daemonUsage)
+		os.Exit(2)
+	}
 
 	if showVersion {
 		fmt.Println(agentVersion)
@@ -742,7 +806,7 @@ func (s *tunnelHealthState) step(domain, metricsDomain string) {
 // 重签同 SAN 证书，同步替换 sub/ 产物里的旧证书（PEM 行、链接内
 // tls_certificate 编码形态），重算 b64，再重启 sing-box 使新证书生效。
 // 重签复用 system.go 的 ensureCert200（随机 tmp 生成、验新证与私钥
-// 配对/SAN/有效期后才 rename 替换，不再在守护里另拼 openssl 与
+// 配对/SAN/有效期后才 rename 替换，不再在守护里另拼证书生成与
 // 可预测 tmp）；守护以旧证书 SAN 为 SNI 构造 app 调用。旧证先落
 // .cert-pending 标记，同步+重启完成才删，守护重启不丢待办。
 // renewCert200Checked 返回 (本次是否新重签, 错误)；错误非空时调度器
