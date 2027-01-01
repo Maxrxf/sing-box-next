@@ -2,8 +2,15 @@ name: release
 
 on:
   push:
-    tags:
-      - "v*"
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
   contents: write
@@ -27,7 +34,7 @@ jobs:
             echo "::error::版本解析失败，检查 sb-agent/params.go scriptVersion 与 daemon.go agentVersion"
             exit 1
           fi
-          if [ "$GITHUB_REF_NAME" != "$script_ver" ]; then
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "$script_ver" ]; then
             echo "::error::tag ${GITHUB_REF_NAME} 与源码 scriptVersion ${script_ver} 不一致"
             exit 1
           fi
@@ -85,12 +92,24 @@ jobs:
           done
           file ../sb-agent-linux-amd64 ../sb-agent-linux-arm64
 
+      - name: 体积上限断言（amd64 不增）
+        env:
+          LIMIT: "6709396"
+        run: |
+          size=$(stat -c%s sb-agent-linux-amd64)
+          arm=$(stat -c%s sb-agent-linux-arm64)
+          echo "amd64=${size}B limit=${LIMIT}B arm64=${arm}B"
+          if [ "$size" -gt "$LIMIT" ]; then
+            echo "::error::amd64 体积 ${size}B 超上限 ${LIMIT}B"
+            exit 1
+          fi
+
       # UPX 可选压缩（默认关）：仓库变量 UPX=1 时启用。
       # 实测 --best --lzma amd64 约 6.9MB→2.0MB、arm64
       # 约 6.4MB→1.7MB；代价每次 CLI 启动解压约 +280ms、守护 RSS
       # 约 +0.8MB，与性能/内存目标相悖，故不默认开启。
       - name: UPX 压缩（可选，vars.UPX=1）
-        if: vars.UPX == '1'
+        if: vars.UPX == '1' && github.ref_type == 'tag'
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq upx-ucl
           upx --best --lzma sb-agent-linux-amd64 sb-agent-linux-arm64
@@ -106,6 +125,7 @@ jobs:
           esac
 
       - name: 生成 VERSION / SHA256SUMS
+        if: github.ref_type == 'tag'
         run: |
           printf '%s sb-agent %s\n' "$SCRIPT_VER" "$AGENT_VER" > VERSION
           sha256sum sb-agent-linux-amd64 sb-agent-linux-arm64 > SHA256SUMS
@@ -113,6 +133,7 @@ jobs:
           cat VERSION SHA256SUMS
 
       - name: 上传 Release assets
+        if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
           files: |
