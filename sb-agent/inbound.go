@@ -818,13 +818,15 @@ func warpEndpointObj(w *warpAccount) jObj {
 	}
 }
 
-// warpHTTPClientsObj 组顶层 http_clients：规则集下载走 direct，
-// 避免经 warp 自身下载的环路（sing-box 1.14 起 download_detour 弃用，
+// warpHTTPClientsObj 组顶层 http_clients：规则集下载直连，避免经
+// warp 自身下载的环路（sing-box 1.14 起 download_detour 弃用，
 // 1.16 移除，改 http_clients + route.default_http_client）。
+// 不写 detour：http_client 无 detour 即直连拨号；写 detour:"direct"
+// 指向空 direct 出站（无 dial 选项）会在 1.14.13 启动时 FATAL
+// "detour to an empty direct outbound makes no sense"（check 不报）。
 func warpHTTPClientsObj() []any {
 	return []any{jObj{
 		{"tag", "rule-set-direct"},
-		{"detour", "direct"},
 	}}
 }
 
