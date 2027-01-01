@@ -597,7 +597,7 @@ func (a *app) deriveStateFromConfig() {
 	for i := range order {
 		order[i] = i
 	}
-	insertionSort(order, func(x, y int) bool { return protoIndex(tags[x]) < protoIndex(tags[y]) })
+	slices.SortStableFunc(order, func(x, y int) int { return protoIndex(tags[x]) - protoIndex(tags[y]) })
 	cTags := make([]string, len(tags))
 	cPorts := make([]string, len(tags))
 	for i, j := range order {
