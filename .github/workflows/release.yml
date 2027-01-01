@@ -87,7 +87,7 @@ jobs:
         # vet/test 仍用 -gcflags=-l 保持测试速度与内联覆盖。
         run: |
           for arch in amd64 arm64; do
-            GOARCH=$arch go build -trimpath -tags nethttpomithttp2 -gcflags='std=-l' -gcflags='internal/runtime/maps=' -gcflags='net/http=' -gcflags='crypto/tls=' -gcflags='bytes=' -gcflags='strings=' -gcflags='sync=' -gcflags='encoding/json=' -ldflags "-s -w -buildid=" -o "../sb-agent-linux-$arch" .
+            GOARCH=$arch go build -trimpath -tags nethttpomithttp2 -gcflags='std=-l' -gcflags='sb-agent=-l' -gcflags='internal/runtime/maps=' -gcflags='net/http=' -gcflags='crypto/tls=' -gcflags='bytes=' -gcflags='strings=' -gcflags='sync=' -gcflags='encoding/json=' -ldflags "-s -w -buildid=" -o "../sb-agent-linux-$arch" .
             chmod 755 "../sb-agent-linux-$arch"
           done
           file ../sb-agent-linux-amd64 ../sb-agent-linux-arm64
