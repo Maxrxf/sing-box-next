@@ -1,7 +1,5 @@
 package main
 
-// 已装管理：节点展示、改参数菜单、增删协议、服务启停。
-
 import (
 	"fmt"
 	"os"
@@ -10,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 )
+
+// 已装管理：节点展示、改参数菜单、增删协议、服务启停。
 
 func (a *app) isInstalled() bool {
 	_, err := os.Stat(a.configFile())
