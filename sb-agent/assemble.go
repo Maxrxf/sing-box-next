@@ -253,8 +253,8 @@ func parseValidTemplate(data []byte) jObj {
 }
 
 // lintConfigSemantics sing-box check 查不出的启动 FATAL 语义 lint：
-// 各集合内 tag 重复、detour/download_detour 引用不存在的
-// outbound/endpoint、自引用 detour、detour 指向空 direct 出站
+// 各集合内 tag 重复、detour/selector/route/dns/rule_set 等引用
+// 不存在的 tag、自引用 detour、detour 指向空 direct 出站
 // （1.14.13 启动 FATAL，check 不报）。template=true 时 detour 可
 // 指向待注入节点（tag=节点名-协议后缀，合并后精确复检）；
 // http_clients/dns 等集合 tag 与 outbound 同名合法（不同命名空间，
@@ -306,27 +306,34 @@ func lintConfigSemantics(obj jObj, template bool) bool {
 			return false
 		}
 	}
-	for _, key := range []string{"inbounds", "http_clients"} {
-		arr, ok := arrOf(obj, key)
-		if !ok || !collect(arr, map[string]bool{}, false) {
+	inboundTags, httpTags, dnsTags := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	for _, kv := range []struct {
+		key  string
+		seen map[string]bool
+	}{{"inbounds", inboundTags}, {"http_clients", httpTags}} {
+		arr, ok := arrOf(obj, kv.key)
+		if !ok || !collect(arr, kv.seen, false) {
 			return false
 		}
 	}
+	var dnsObj jObj
 	if dns, ok := obj.get("dns"); ok {
-		if dnsObj, ok := dns.(jObj); ok {
+		if dnsObj, ok = dns.(jObj); ok {
 			arr, ok := arrOf(dnsObj, "servers")
-			if !ok || !collect(arr, map[string]bool{}, false) {
+			if !ok || !collect(arr, dnsTags, false) {
 				return false
 			}
 		}
 	}
+	ruleSetTags := map[string]bool{}
+	var routeObj jObj
 	if route, ok := obj.get("route"); ok {
-		if routeObj, ok := route.(jObj); ok {
+		if routeObj, ok = route.(jObj); ok {
 			arr, ok := arrOf(routeObj, "rule_set")
 			if !ok {
 				return false
 			}
-			seen := map[string]bool{}
+			seen := ruleSetTags
 			for _, e := range arr {
 				o, ok := e.(jObj)
 				if !ok {
@@ -355,12 +362,63 @@ func lintConfigSemantics(obj jObj, template bool) bool {
 			}
 		}
 	}
+	// targetRef outbound/endpoint 引用：模板阶段可指向待注入节点，
+	// selector 分组里还可放 <NODE_REPLACE> 占位（合并后复检精确）。
+	targetRef := func(v any, placeholder bool) bool {
+		s, ok := v.(string)
+		if !ok || s == "" {
+			return false
+		}
+		if _, ok := targets[s]; ok {
+			return true
+		}
+		return template && (isNodeTagCandidate(s) || placeholder && s == "<NODE_REPLACE>")
+	}
+	tagRef := func(v any, set map[string]bool) bool {
+		s, ok := v.(string)
+		return ok && set[s]
+	}
+	// route.final/dns.final/dns 规则 server：命名空间不同，单独查
+	if routeObj != nil {
+		if fin, ok := routeObj.get("final"); ok && !targetRef(fin, false) {
+			return false
+		}
+	}
+	if dnsObj != nil {
+		if fin, ok := dnsObj.get("final"); ok && !tagRef(fin, dnsTags) {
+			return false
+		}
+		var dnsRules func(v any) bool
+		dnsRules = func(v any) bool {
+			switch t := v.(type) {
+			case []any:
+				for _, e := range t {
+					if !dnsRules(e) {
+						return false
+					}
+				}
+			case jObj:
+				if srv, ok := t.get("server"); ok && !tagRef(srv, dnsTags) {
+					return false
+				}
+				if sub, ok := t.get("rules"); ok && !dnsRules(sub) {
+					return false
+				}
+			}
+			return true
+		}
+		if rules, ok := dnsObj.get("rules"); ok && !dnsRules(rules) {
+			return false
+		}
+	}
 	var walk func(v any) bool
 	walk = func(v any) bool {
 		switch t := v.(type) {
 		case jObj:
+			typ, _ := t.get("type")
 			for _, p := range t {
-				if p.k == "detour" || p.k == "download_detour" {
+				switch p.k {
+				case "detour", "download_detour":
 					s, ok := p.v.(string)
 					if !ok || s == "" {
 						return false
@@ -376,6 +434,72 @@ func lintConfigSemantics(obj jObj, template bool) bool {
 						return false // detour 到空 direct：启动 FATAL
 					}
 					continue
+				case "outbound":
+					if !targetRef(p.v, false) {
+						return false
+					}
+				case "outbounds":
+					if typ == "selector" || typ == "urltest" {
+						arr, ok := p.v.([]any)
+						if !ok {
+							return false
+						}
+						for _, e := range arr {
+							if !targetRef(e, true) {
+								return false
+							}
+						}
+					}
+				case "default":
+					if typ == "selector" && !targetRef(p.v, false) {
+						return false
+					}
+				case "domain_resolver", "default_domain_resolver":
+					if o, ok := p.v.(jObj); ok { // 对象形 {server: tag}
+						srv, _ := o.get("server")
+						if !tagRef(srv, dnsTags) {
+							return false
+						}
+					} else if !tagRef(p.v, dnsTags) {
+						return false
+					}
+				case "default_http_client":
+					if !tagRef(p.v, httpTags) {
+						return false
+					}
+				case "rule_set":
+					// 规则里的引用是字符串/字符串数组；route 顶层
+					// 同名键是定义数组（对象条目），跳过不误查。
+					switch rv := p.v.(type) {
+					case string:
+						if !ruleSetTags[rv] {
+							return false
+						}
+					case []any:
+						for _, e := range rv {
+							if _, isDef := e.(jObj); isDef {
+								continue
+							}
+							if !tagRef(e, ruleSetTags) {
+								return false
+							}
+						}
+					default:
+						return false
+					}
+				case "inbound":
+					switch rv := p.v.(type) {
+					case string:
+						if !inboundTags[rv] {
+							return false
+						}
+					case []any:
+						for _, e := range rv {
+							if !tagRef(e, inboundTags) {
+								return false
+							}
+						}
+					}
 				}
 				if !walk(p.v) {
 					return false
@@ -611,6 +735,13 @@ func parseValueDepth(dec *json.Decoder, depth int) (any, error) {
 				key, ok := kt.(string)
 				if !ok {
 					return nil, fmt.Errorf("JSON 对象键不是字符串：%v", kt)
+				}
+				// 重复键拒绝：sing-box 解析取后值、jObj.get 取先值，
+				// 模板写重复键会让 lint 看的与客户端跑的不是一份。
+				for _, p := range obj {
+					if p.k == key {
+						return nil, fmt.Errorf("JSON 对象重复键 %q", key)
+					}
 				}
 				val, err := parseValueDepth(dec, depth+1)
 				if err != nil {
