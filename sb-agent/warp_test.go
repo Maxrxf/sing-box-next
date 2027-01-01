@@ -78,19 +78,28 @@ func TestWarpInjectServerConfig(t *testing.T) {
 	s := string(data)
 	for _, want := range []string{`"endpoints"`, `"type": "wireguard"`, `"tag": "warp"`,
 		`"geosite-netflix"`, `"geosite-openai"`, `"final": "direct"`,
-		`"download_detour": "direct"`, `"update_interval": "24h0m0s"`, `"reserved"`} {
+		`"http_clients"`, `"tag": "rule-set-direct"`, `"detour": "direct"`,
+		`"default_http_client": "rule-set-direct"`,
+		`"ntp"`, `"server": "time.apple.com"`, `"interval": "30m0s"`,
+		`"update_interval": "24h0m0s"`, `"reserved"`} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("config 缺 %s:\n%s", want, s)
 		}
 	}
-	// 关：不注入
+	if strings.Contains(s, "download_detour") {
+		t.Fatalf("download_detour 已弃用不应再生成:\n%s", s)
+	}
+	// 关：不注入 warp/http_clients，ntp 常驻
 	g2 := &genOut{p: &genParams{}, dir: dir}
 	if err := g2.assembleServerConfig(); err != nil {
 		t.Fatal(err)
 	}
 	data, _ = os.ReadFile(filepath.Join(dir, "config.json"))
-	if strings.Contains(string(data), "warp") {
-		t.Fatal("关闭时不应注入 warp")
+	if strings.Contains(string(data), "warp") || strings.Contains(string(data), "http_clients") {
+		t.Fatal("关闭时不应注入 warp/http_clients")
+	}
+	if !strings.Contains(string(data), `"server": "time.apple.com"`) {
+		t.Fatal("ntp 应常驻服务端 config")
 	}
 }
 
