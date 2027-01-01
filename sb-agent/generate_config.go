@@ -27,8 +27,7 @@ func (a *app) prepareRealityKeys() {
 		a.genPriv = a.realityPriv
 		a.genPub = realityPubFromPriv(a.realityPriv) // 恒由私钥推导，不信任保存的公钥
 		if a.genPub == "" {
-			a.errf("保存的 Reality 私钥无法推导公钥，请检查配置或重装生成新密钥")
-			os.Exit(1)
+			a.fatalf("", "保存的 Reality 私钥无法推导公钥，请检查配置或重装生成新密钥")
 		}
 		return
 	}
@@ -42,9 +41,7 @@ func (a *app) prepareRealityKeys() {
 	a.genPub = realityPubFromPriv(a.genPriv)
 	if a.genPriv == "" || a.genPub == "" {
 		a.verifySingboxBin()
-		a.errf("无法生成 Reality 密钥对（sing-box generate reality-keypair 无有效输出）")
-		a.fixf("重跑 install 修复 sing-box 二进制，再重跑 generate-config；agent 本身可 sb update-agent 更新")
-		os.Exit(1)
+		a.fatalf("重跑 install 修复 sing-box 二进制，再重跑 generate-config；agent 本身可 sb update-agent 更新", "无法生成 Reality 密钥对（sing-box generate reality-keypair 无有效输出）")
 	}
 }
 
@@ -69,9 +66,7 @@ func (a *app) prepareCerts() {
 		a.pinB64, a.pinHex = certPins(a.genCert)
 	}
 	if (a.protosInclude("hysteria2") || a.protosInclude("tuic")) && (a.pinB64 == "" || a.pinHex == "") {
-		a.errf("hy2/tuic 证书 pin 为空（证书 %s 不可解析），拒绝生成 insecure 兜底配置", a.genCert)
-		a.fixf("确认 openssl 可用并删除损坏的 cert/cert.pem 后重跑 generate-config 重新签发")
-		os.Exit(1)
+		a.fatalf("确认 openssl 可用并删除损坏的 cert/cert.pem 后重跑 generate-config 重新签发", "hy2/tuic 证书 pin 为空（证书 %s 不可解析），拒绝生成 insecure 兜底配置", a.genCert)
 	}
 	if a.protosInclude("naive") {
 		a.genCert200 = a.ensureCert200()
@@ -85,8 +80,8 @@ func (a *app) prepareCerts() {
 // 本次模板仍可用，下次重新拉取。
 func (a *app) prepareClientTemplate() bool {
 	out := filepath.Join(a.genTmp, "client-template.json")
-	cache := filepath.Join(a.configDir, "conf/client-template.json")
-	cacheSrc := filepath.Join(a.configDir, ".client-template-source")
+	cache := a.clientTemplateCacheFile()
+	cacheSrc := a.clientTemplateSourceFile()
 	a.ensureDirs()
 	writeOut := func(data []byte) bool {
 		if err := writeFileAtomicSys(out, data, 0o600); err != nil {
@@ -230,15 +225,12 @@ func (a *app) installTmpFile600(name, dst string) bool {
 // 锁把暂存文件与生成产物一并提交；check 失败则真实 configDir
 // 凭据原样未动（agent 二进制拷贝是安装前置、非凭据，仍在
 // check 前由 resolveAgentMode 完成）。
-// genStage 为单进程 CLI 的当前暂存（菜单内可多次 generate，
-// 每次 generateConfig 重置、提交后清空）；直接调用
-// writeGeneratedOutputs（无暂存）时只落生成产物，不碰凭据文件。
+// genStaging 单次 generate 的事务暂存，挂在 app.genCtx.stage
+// （菜单内可多次 generate，每次 generateConfig 重置、提交后清空）；
+// 直接调用 writeGeneratedOutputs（无暂存）时只落生成产物，不碰凭据文件。
 type genStaging struct {
-	app      *app
 	stageDir string // genTmp/stage，镜像 configDir 布局
 }
-
-var genStage *genStaging
 
 // withStageDir 临时把 configDir 切到暂存目录执行 fn（副作用只进
 // 暂存），返回后恢复真实 configDir。fn 内 os.Exit 时进程直接
@@ -259,7 +251,7 @@ func (a *app) seedStaging(stage string) error {
 		"conf/client-template.json", ".client-template-source",
 		".argo-token",
 	} {
-		data, err := os.ReadFile(filepath.Join(a.configDir, rel))
+		data, err := os.ReadFile(a.join(rel))
 		if err != nil {
 			if os.IsNotExist(err) {
 				continue
@@ -302,7 +294,7 @@ func (a *app) commitStagedLocked(st *genStaging) error {
 		{".client-template-source", 0o600, true, false},
 	} {
 		stagePath := filepath.Join(st.stageDir, f.rel)
-		dst := filepath.Join(a.configDir, f.rel)
+		dst := a.join(f.rel)
 		data, err := os.ReadFile(stagePath)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -334,13 +326,13 @@ func (a *app) commitStagedLocked(st *genStaging) error {
 	// token/secret：内存值（读回的旧值或本次新生成）check 后才落盘，
 	// check 失败时旧 token 继续有效、订阅不断链
 	if a.subscribeToken != "" {
-		if err := writeFileAtomicSys(filepath.Join(a.configDir, ".subscribe-token"),
+		if err := writeFileAtomicSys(a.subscribeTokenFile(),
 			[]byte(a.subscribeToken), 0o600); err != nil {
 			return fmt.Errorf("落盘 .subscribe-token 失败：%w", err)
 		}
 	}
-	if a.stats == "true" && a.statsSecret != "" {
-		if err := writeFileAtomicSys(filepath.Join(a.configDir, ".stats-secret"),
+	if a.stats.or(false) && a.statsSecret != "" {
+		if err := writeFileAtomicSys(a.statsSecretFile(),
 			[]byte(a.statsSecret), 0o600); err != nil {
 			return fmt.Errorf("落盘 .stats-secret 失败：%w", err)
 		}
@@ -375,10 +367,10 @@ func (a *app) checkGeneratedOutputs() bool {
 	// check 用暂存路径副本：证书等副作用还在 stage 未提交，
 	// 真实 configDir 下全新安装尚无 cert，直接 check 会误报缺文件。
 	checkFile := filepath.Join(a.genTmp, "config.json")
-	if genStage != nil {
+	if a.stage != nil {
 		if data, err := os.ReadFile(checkFile); err == nil {
 			alt := filepath.Join(a.genTmp, "config-check.json")
-			if writeFileAtomicSys(alt, []byte(strings.ReplaceAll(string(data), a.configDir, genStage.stageDir)), 0o600) == nil {
+			if writeFileAtomicSys(alt, []byte(strings.ReplaceAll(string(data), a.configDir, a.stage.stageDir)), 0o600) == nil {
 				checkFile = alt
 			}
 		}
@@ -397,8 +389,7 @@ func (a *app) checkGeneratedOutputs() bool {
 	if _, err := os.Stat(clientTmp); err != nil {
 		if a.clientTemplate != "" {
 			os.RemoveAll(a.genTmp)
-			a.errf("客户端配置生成失败（自定义模板 %s）：现有服务端配置与旧 sing-box.json 均未改动；修好模板后重跑 generate-config 即可", a.clientTemplate)
-			os.Exit(1)
+			a.fatalf("", "客户端配置生成失败（自定义模板 %s）：现有服务端配置与旧 sing-box.json 均未改动；修好模板后重跑 generate-config 即可", a.clientTemplate)
 		}
 		a.warnf("客户端配置生成失败，旧 sing-box.json（如有）保留未动；服务端配置不受影响")
 		return false
@@ -425,7 +416,7 @@ func (a *app) writeGeneratedOutputs() {
 	a.ensureDirs()
 	// generate 是用户显式操作，state 锁多等一会（守护持锁段都
 	// 很短）；超时仍拿不到则中止且不写任何文件。
-	lock, err := tryFlockFile(filepath.Join(a.configDir, stateLockName), 30*time.Second)
+	lock, err := tryFlockFile(a.stateLockFile(), 30*time.Second)
 	if err != nil {
 		a.genFatal(fmt.Sprintf("稍后重跑 generate-config；持续失败检查 %s 可写且无残留 sb 进程", a.configDir),
 			"拿不到状态锁 %s（守护 watcher/cert 同步/统计正占用或锁文件不可写）：%v，未落盘任何文件", stateLockName, err)
@@ -454,41 +445,41 @@ func (a *app) writeGeneratedOutputs() {
 	}
 	// 暂存副作用（cert/tunnel/token/secret/模板缓存）先于 config
 	// 提交：新 config 引用的证书路径内容先到位
-	if genStage != nil && genStage.app == a {
-		if err := a.commitStagedLocked(genStage); err != nil {
+	if a.stage != nil {
+		if err := a.commitStagedLocked(a.stage); err != nil {
 			fail("凭据/证书落盘失败：%v", err)
 		}
 	}
 	if !a.installTmpFile600("config.json", a.configFile()) {
 		fail("服务端配置落盘失败：%s", a.configFile())
 	}
-	if a.subscribe != "false" {
-		if !a.installTmpFile600("links.txt", filepath.Join(a.configDir, "sub/subscription.txt")) {
+	if a.subscribe.or(true) {
+		if !a.installTmpFile600("links.txt", a.subTxtFile()) {
 			fail("订阅链接落盘失败：%s/sub/subscription.txt", a.configDir)
 		}
-		if !a.installTmpFile600("subscription.b64", filepath.Join(a.configDir, "sub/subscription.b64")) {
+		if !a.installTmpFile600("subscription.b64", a.subB64File()) {
 			fail("订阅 base64 落盘失败：%s/sub/subscription.b64", a.configDir)
 		}
 	}
-	if !a.installTmpFile600("info.txt", filepath.Join(a.configDir, "sub/subscription-info.txt")) {
+	if !a.installTmpFile600("info.txt", a.subInfoFile()) {
 		fail("节点信息落盘失败：%s/sub/subscription-info.txt", a.configDir)
 	}
 	if clientOK {
-		if !a.installTmpFile600("sing-box.json", filepath.Join(a.configDir, "sub/sing-box.json")) {
+		if !a.installTmpFile600("sing-box.json", a.clientConfigFile()) {
 			fail("客户端配置落盘失败：%s/sub/sing-box.json（服务端配置已落盘）", a.configDir)
 		}
 		a.logf("已生成完整客户端配置 %s/sub/sing-box.json（模板来源：%s）", a.configDir, a.templateSource)
 	}
 	a.saveLastArgs()
 	// 旧版临时域名状态文件清理也后移到落盘段（check 失败不动状态）
-	os.Remove(filepath.Join(a.configDir, ".argo-temp-domain"))
-	os.Remove(filepath.Join(a.configDir, ".argo-subscribe-temp-domain"))
+	os.Remove(a.argoTempDomainFile())
+	os.Remove(a.argoSubTempDomainFile())
 	unlockFlock(lock)
-	genStage = nil
+	a.stage = nil
 	os.RemoveAll(a.genTmp)
 	// 副作用延后到校验+落盘后：日志轮转、清旧 hopping 重定向、开新协议防火墙
-	for _, name := range logRotateFiles {
-		rotateLogFile(filepath.Join(a.configDir, name))
+	for _, logFile := range logRotateFiles {
+		rotateLogFile(logFile(a.paths))
 	}
 	a.clearHoppingRedirect()
 	for i, proto := range a.protosArr {
@@ -514,9 +505,7 @@ func (a *app) resolveServerIP() {
 	if explicit != "" {
 		ip := net.ParseIP(strings.Trim(explicit, "[]"))
 		if ip == nil {
-			a.errf("服务器 IP 非法：%s（须合法 IPv4/IPv6）", explicit)
-			a.fixf("sb -d 第 7 项改对或输入 - 恢复自动探测，或 --server-ip 传合法 IP")
-			os.Exit(1)
+			a.fatalf("sb -d 第 7 项改对或输入 - 恢复自动探测，或 --server-ip 传合法 IP", "服务器 IP 非法：%s（须合法 IPv4/IPv6）", explicit)
 		}
 		a.genServerIP = ip.String()
 		a.serverIP = a.genServerIP
@@ -540,9 +529,7 @@ var hoppingRangeRe = regexp.MustCompile(`^([0-9]+):([0-9]+)$`)
 // 在任何落盘副作用前执行（SNI/UUID/域名/CDN 已在 parseCDN/节点名/realm 等）。
 func (a *app) validateGenerateInputs() {
 	fail := func(format string, args ...any) {
-		a.errf(format, args...)
-		a.fixf("改对该参数后重跑 generate-config（sb -d 对应项或命令行参数）")
-		os.Exit(1)
+		a.fatalf("改对该参数后重跑 generate-config（sb -d 对应项或命令行参数）", format, args...)
 	}
 	if !validDomainName(a.genSNI) && net.ParseIP(a.genSNI) == nil {
 		fail("SNI 非法：%s（须合法域名）", a.genSNI)
@@ -572,11 +559,14 @@ func (a *app) validateGenerateInputs() {
 			fail("客户端模板 URL 非法：%s", a.clientTemplate)
 		}
 	}
-	for _, kv := range [][2]string{{"ARGO", a.argo}, {"SUBSCRIBE", a.subscribe},
+	for _, kv := range []struct {
+		name string
+		v    triState
+	}{{"ARGO", a.argo}, {"SUBSCRIBE", a.subscribe},
 		{"SUBSCRIBE_ARGO", a.subscribeArgo}, {"DYNAMIC_SUB", a.dynamicSub},
 		{"STATS", a.stats}, {"HY2_REALM", a.hy2Realm}} {
-		if kv[1] != "" && kv[1] != "true" && kv[1] != "false" {
-			fail("%s 只支持 true|false，当前：%s", kv[0], kv[1])
+		if kv.v != triUnset && kv.v != triTrue && kv.v != triFalse {
+			fail("%s 只支持 true|false，当前：%s", kv.name, string(kv.v))
 		}
 	}
 	if a.hy2Hopping != "" {
@@ -603,7 +593,7 @@ func (a *app) validateGenerateInputs() {
 			}
 		}
 	}
-	if a.hy2Realm == "true" {
+	if a.hy2Realm.or(false) {
 		u, err := url.Parse(a.hy2RealmURL)
 		if err != nil || u.Scheme != "https" || !validHostOrIP(u.Hostname()) || u.User != nil {
 			fail("HY2_REALM_URL 非法：%s（须 https:// 合法域名）", a.hy2RealmURL)
@@ -644,15 +634,13 @@ func (a *app) generateConfig() {
 // （check 通过前不落盘）。
 func (a *app) normalizeGenInputs() {
 	if a.configCorrupt {
-		a.errf("现有配置 %s 损坏（%s），已中止生成，未做任何改动", a.configFile(), a.configCorruptErr)
-		a.fixf("从 %s.bak.* 备份恢复后重跑；确认要全新安装（新凭证）请先卸载或 --fresh", a.configFile())
-		os.Exit(1)
+		a.fatalf(fmt.Sprintf("从 %s.bak.* 备份恢复后重跑；确认要全新安装（新凭证）请先卸载或 --fresh", a.configFile()), "现有配置 %s 损坏（%s），已中止生成，未做任何改动", a.configFile(), a.configCorruptErr)
 	}
 	// 旧版临时域名状态文件清理后移到落盘段（writeGeneratedOutputs），
 	// check 失败时不动任何状态
-	genStage = nil
-	if a.argo == "" {
-		a.argo = "true"
+	a.stage = nil
+	if a.argo == triUnset {
+		a.argo = triTrue
 	}
 	protocolsStr := strOr(a.protocols, defaultProtocols())
 	a.genSNI = strOr(a.sni, defaultSNI)
@@ -673,20 +661,17 @@ func (a *app) normalizeGenInputs() {
 		a.genObfsPass = strings.NewReplacer("/", "", "+", "", "=", "").Replace(base64.StdEncoding.EncodeToString(raw))
 	}
 	if !vObfs(a.hy2Obfs) {
-		a.errf("HY2_OBFS 只支持 gecko / salamander / none，当前：%s", a.hy2Obfs)
-		os.Exit(1)
+		a.fatalf("", "HY2_OBFS 只支持 gecko / salamander / none，当前：%s", a.hy2Obfs)
 	}
-	if a.hy2Realm == "true" {
+	if a.hy2Realm.or(false) {
 		if a.hy2Hopping != "" {
-			a.errf("Hy2 Realm 与端口跳跃不能同时使用（二选一）：关掉 --hy2-hopping 或 --hy2-realm false")
-			os.Exit(1)
+			a.fatalf("", "Hy2 Realm 与端口跳跃不能同时使用（二选一）：关掉 --hy2-hopping 或 --hy2-realm false")
 		}
 		if a.hy2RealmID == "" {
 			a.hy2RealmID = randHex(16) // 独立随机，不用 UUID
 		}
 		if !realmIDRe.MatchString(a.hy2RealmID) {
-			a.errf("HY2_REALM_ID 格式不对（1-64 字符，字母数字开头，可含 - _）：%s", a.hy2RealmID)
-			os.Exit(1)
+			a.fatalf("", "HY2_REALM_ID 格式不对（1-64 字符，字母数字开头，可含 - _）：%s", a.hy2RealmID)
 		}
 		a.warnf("Hy2 Realm 已开启：经 %s 会合打洞（realm_id=%s），有公网入口时不建议用", a.hy2RealmURL, a.hy2RealmID)
 	}
@@ -698,7 +683,7 @@ func (a *app) normalizeGenInputs() {
 	if a.subscribeToken == "" {
 		a.subscribeToken = randHex(16)
 	}
-	if a.stats == "true" {
+	if a.stats.or(false) {
 		if a.statsSecret == "" {
 			a.statsSecret = randHex(16)
 		}
@@ -721,8 +706,7 @@ func (a *app) setupGenStage() string {
 	a.requireAgent()
 	tmp, err := os.MkdirTemp("", "sing-box-gen-*")
 	if err != nil {
-		a.errf("创建临时目录失败：%v", err)
-		os.Exit(1)
+		a.fatalf("", "创建临时目录失败：%v", err)
 	}
 	a.genTmp = tmp
 	stage := filepath.Join(tmp, "stage")
@@ -733,7 +717,7 @@ func (a *app) setupGenStage() string {
 		a.genFatal(fmt.Sprintf("确认 %s 下 cert/conf 可读后重跑 generate-config", a.configDir),
 			"生成暂存失败：%v（现有配置与凭据未改动）", err)
 	}
-	genStage = &genStaging{app: a, stageDir: stage}
+	a.stage = &genStaging{stageDir: stage}
 	// Argo 模式判定在暂存侧做：tunnel.json/tunnel.yml/.argo-token
 	// 先落暂存，check 通过后提交；argoRuns 里的暂存路径换回真实目录
 	realDir := a.configDir
@@ -747,8 +731,7 @@ func (a *app) setupGenStage() string {
 	})
 	if !templateOK {
 		os.RemoveAll(a.genTmp)
-		a.errf("客户端模板不可用，已中止生成：服务端现有配置未改动，旧 sing-box.json（如有）保留。修好模板来源后重跑，或 --client-template default 恢复默认模板")
-		os.Exit(1)
+		a.fatalf("", "客户端模板不可用，已中止生成：服务端现有配置未改动，旧 sing-box.json（如有）保留。修好模板来源后重跑，或 --client-template default 恢复默认模板")
 	}
 	a.genPriv, a.genPub, a.genCert, a.genKey, a.genCert200 = "", "", "", "", ""
 	a.prepareRealityKeys()
@@ -814,7 +797,7 @@ func (a *app) buildGenParams(cdnPreferred string) *genParams {
 		Priv: a.genPriv, Pub: a.genPub, Cert: a.genCert, Key: a.genKey, Cert200: a.genCert200,
 		PinB64: a.pinB64, PinHex: a.pinHex,
 		Hy2Obfs: a.hy2Obfs, Hy2ObfsPassword: a.genObfsPass,
-		Hy2Hopping: a.hy2Hopping, Hy2Realm: a.hy2Realm == "true",
+		Hy2Hopping: a.hy2Hopping, Hy2Realm: a.hy2Realm.or(false),
 		Hy2RealmURL: a.hy2RealmURL, Hy2RealmToken: a.hy2RealmToken,
 		Hy2RealmID: a.hy2RealmID, Hy2RealmSTUN: a.hy2RealmSTUN,
 		ArgoType: a.argoType, ArgoDomainEff: a.argoDomainEff,
@@ -822,9 +805,9 @@ func (a *app) buildGenParams(cdnPreferred string) *genParams {
 		AnyTLSPadding: a.derivedAnyTLSPad,
 		WsPath:        strOr(a.derivedWsPath, "/"+randHex(16)+"-vless"),
 		TemplateFile:  filepath.Join(a.genTmp, "client-template.json"),
-		StatsEnabled:  a.stats == "true", StatsSecret: a.statsSecret, StatsPort: statsPort,
+		StatsEnabled:  a.stats.or(false), StatsSecret: a.statsSecret, StatsPort: statsPort,
 	}
-	if a.warp == "true" {
+	if a.warp.or(false) {
 		w, err := a.ensureWarp()
 		if err != nil {
 			a.genFatal("检查外网后重跑 generate-config；或 --warp false 关闭 WARP 出站",
@@ -839,8 +822,8 @@ func (a *app) buildGenParams(cdnPreferred string) *genParams {
 		// 证书内容读暂存侧新证（真实路径此时可能还是旧证，
 		// check 通过后才提交替换）
 		cert200Src := a.genCert200
-		if genStage != nil && genStage.app == a {
-			cert200Src = filepath.Join(genStage.stageDir, "cert/cert_200.pem")
+		if a.stage != nil {
+			cert200Src = filepath.Join(a.stage.stageDir, "cert/cert_200.pem")
 		}
 		if data, err := os.ReadFile(cert200Src); err == nil {
 			p.Cert200Content = string(data)
@@ -869,10 +852,10 @@ func (a *app) buildGenParams(cdnPreferred string) *genParams {
 	p.Info = &genInfo{
 		ConfigDir: a.configDir, PortsLabel: a.portsLabel(), TemplateSource: a.templateSource,
 		ArgoTunnelEnabled: a.argoTunnel, ArgoDomain: a.argoDomain,
-		SubscribeFiles: a.subscribe != "false", PortMap: a.portMap,
+		SubscribeFiles: a.subscribe.or(true), PortMap: a.portMap,
 		SubscribeEnabled: a.subscribeEnabled, SubscribeToken: a.subscribeToken,
-		DynamicSub: a.dynamicSub == "true", ArgoFlag: a.argo == "true",
-		SubscribeArgo: a.subscribeArgo == "true", WarpEnabled: a.warp == "true",
+		DynamicSub: a.dynamicSub.or(false), ArgoFlag: a.argo.or(false),
+		SubscribeArgo: a.subscribeArgo.or(false), WarpEnabled: a.warp.or(false),
 		AlpineNote: alpineNote,
 	}
 	return p
