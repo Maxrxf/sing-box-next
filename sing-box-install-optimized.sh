@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box 安装脚本 v7.1 —— 基于 fscarmen/sing-box 的 sing-box.sh 修改，只保留七个协议
+# sing-box 安装脚本 v7.1 —— 七个协议
 # 菜单/向导/参数/下载/防火墙/sysctl/服务/卸载全在 sb-agent（Go）；本脚本只
 #   探测架构、找到或下载 agent、exec 传参。sb 快捷指令直接指向 agent 二进制。
 #   一行安装：bash <(curl -fsSL https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sing-box-install-optimized.sh) -l
@@ -9,7 +9,7 @@
 #   generate-config | port-map | update | uninstall | status | --cdn-list
 #   安装后 sb 菜单 / sb -n 节点 / sb -d 改参数 / sb -r 增删协议 / sb -s 启停
 #   sing-box / sb -a 启停 Argo / sb -t 流量统计 / sb -v 更新 / sb -u 卸载
-# 出处：基于 fscarmen/sing-box https://github.com/fscarmen/sing-box 修改（GPL-3.0），只保留七协议
+# 许可证：GPL-3.0
 set -eu
 
 CONFIG_DIR="${CONFIG_DIR:-/etc/sing-box}"
