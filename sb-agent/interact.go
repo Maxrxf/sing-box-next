@@ -37,6 +37,7 @@ Argo 隧道默认开启临时隧道（所有安装路径，ws 与订阅随之可
 Alpine：强制 OpenRC（缺包自动 apk 安装、未启动强行拉起），服务注册 /etc/init.d/sing-box* 并开机自启；sb -s / sb -a 启停，日志在 %s/log/*.log
 Hy2 Realm 打洞默认关（无公网入口/NAT 机器用，--hy2-realm true 开，默认公共 realm.hy2.io，sb -d 第 12 项可开关；与端口跳跃互斥）
 流量统计默认开（本地 clash_api + 采样守护，跨重启累计，纯本地不上报；--stats false 可关，sb -t 查看）
+WARP 出站默认关（--warp true 或 sb -d 第 15 项开启；agent 内置注册，流媒体+AI 远程规则集分流走 WARP，其余直连）
 守护进程 sb-agent（Go，订阅/分流/watcher/统计/隧道自愈单进程，服务压到 sing-box+cloudflared+sb-agent 三个；临时域名 NXDOMAIN 自动重启隧道换域名）：
   二进制放脚本同目录（sb-agent 或 sb-agent-linux-amd64/arm64）、--agent-bin <路径> 或 --agent-url <URL，{arch} 占位符>；
   无二进制时订阅/统计/Argo 分流报错退出（必需组件）。临时隧道 ws 与订阅共用同一域名
@@ -154,7 +155,7 @@ var knownFlags = map[string]bool{
 	"--cdn": true, "--cdn-port": true, "--argo-domain": true, "--argo-auth": true,
 	"--uuid": true, "--subscribe": true, "--agent-bin": true,
 	"--stats": true, "--subscribe-argo": true, "--dynamic-sub": true,
-	"--auto-update": true, "--ports": true, "--protocol": true, "--protocols": true,
+	"--auto-update": true, "--warp": true, "--ports": true, "--protocol": true, "--protocols": true,
 	"--fresh": true, "--server-ip": true, "--hy2-realm": true, "--cdn-list": true,
 	"--argo": true, "--argo=true": true, "--argo=false": true, "--no-argo": true,
 	"--argo-temp": true, "--agent-url": true, "--client-template": true,
@@ -208,6 +209,7 @@ func (a *app) parseArgs(args []string) (string, string) {
 			a.nodeManual, a.nodeForceAuto = false, true
 			a.clientTemplate, a.agentURL, a.subscribeToken = "", "", ""
 			a.subscribeArgo, a.dynamicSub, a.autoUpdate, a.stats, a.statsSecret = "true", "false", "false", "true", ""
+			a.warp = "false"
 			a.hy2Realm, a.hy2RealmID = "false", ""
 			a.setArgoTemp()
 		} else {
@@ -238,7 +240,7 @@ func (a *app) parseArgs(args []string) (string, string) {
 		"--agent-bin": &a.agentBinFlag,
 	}
 	boolFlags := map[string]*string{
-		"--stats": &a.stats, "--subscribe-argo": &a.subscribeArgo, "--dynamic-sub": &a.dynamicSub, "--auto-update": &a.autoUpdate,
+		"--stats": &a.stats, "--subscribe-argo": &a.subscribeArgo, "--dynamic-sub": &a.dynamicSub, "--auto-update": &a.autoUpdate, "--warp": &a.warp,
 	}
 	for i := 0; i < len(rest); i++ {
 		arg := rest[i]
@@ -616,10 +618,11 @@ func (a *app) changeParams() int {
 	} else {
 		a.println(" 12. Hy2 Realm 打洞 当前: 关（无公网入口/NAT 机器用，与端口跳跃互斥）")
 	}
+	a.printf(" 15. WARP 出站      当前: %s（流媒体+AI 远程规则集分流走 WARP，其余直连；可重新注册）\n", onOff(a.warp))
 	a.println(" 0. 返回")
 	if !a.askInput("请选择要改的编号: ", "0", func(s string) bool {
 		n, err := strconv.Atoi(s)
-		return err == nil && n >= 0 && n <= 14
+		return err == nil && n >= 0 && n <= 15
 	}) {
 		return 0
 	}
@@ -778,6 +781,20 @@ func (a *app) changeParams() int {
 			a.autoUpdate = "true"
 		} else {
 			a.autoUpdate = "false"
+		}
+	case "15":
+		a.println(" 1. 开启 WARP 出站（首次自动注册，流媒体+AI 走 WARP） 2. 关闭 3. 重新注册账号")
+		a.dangerf("重新注册会废弃旧 WARP 账号换新出口；关闭后分流规则移除，全部直连")
+		if !a.askInput("选择 [1]: ", "1", v123) {
+			return 0
+		}
+		switch inputVal {
+		case "1":
+			a.warp = "true"
+		case "2":
+			a.warp = "false"
+		case "3":
+			a.warp, a.warpForce = "true", true
 		}
 	case "10":
 		a.println(" 1. 开启订阅 Argo 访问 2. 关闭 3. 重置订阅 token")
