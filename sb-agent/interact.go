@@ -22,7 +22,7 @@ func (a *app) printUsage() {
   bash %s setup           自定义安装（分步向导）
   bash %s install [参数]  非交互安装，如 --protocols b,c,d --ports 443,443,8443（空位=默认 CF 端口）
   sb                      主菜单（安装后可用）
-  sb -n 节点  sb -d 改参数  sb -r 增删协议  sb -s 启停 sing-box
+  sb -d 改参数  sb -r 增删协议  sb -s 启停 sing-box
   sb -n 节点（--full 明细）  sb -a 启停 Argo  sb -t 流量统计（sb -t reset 重置）  sb -v 更新 sing-box  sb update-agent 更新 agent  sb -u 卸载  sb -l 极速安装
   bash %s generate-config | port-map | update | update-agent | uninstall | status | --cdn-list
 节点名默认自动生成「IP 国旗 emoji + 主机名」，手动指定加 --node-name <名字>
@@ -190,6 +190,9 @@ func (a *app) parseArgs(args []string) (string, string) {
 			i++
 		case arg == "--protocol" || arg == "--protocols":
 			a.protocols = need(i)
+			if a.protocols == "a" {
+				a.protocols = defaultProtocols()
+			}
 			i++
 		case arg == "--fresh":
 			// 已在上方处理
@@ -253,6 +256,11 @@ func (a *app) parseArgs(args []string) (string, string) {
 			a.printUsage()
 			os.Exit(0)
 		default:
+			if cmd == "install" || cmd == "generate-config" || cmd == "fast" {
+				a.errf("未知参数：%s（参数打错字不会静默用默认值，已中止）", arg)
+				a.fixf("核对参数拼写后重跑；sb --help 看用法")
+				os.Exit(1)
+			}
 			a.warnf("未知参数：%s", arg)
 		}
 	}
