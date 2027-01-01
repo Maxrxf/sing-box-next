@@ -20,7 +20,7 @@
 //  4. 流量统计采样：等价原 stats-sampler.py，读 clash_api /connections 聚合
 //     总量与按协议流量，跨 sing-box 重启累计，状态 .stats-state.json 格式不变。
 //     --once / --reset 供 sb -t 调用。
-//  5. 日志轮转：周期检查 log/ 下 sing-box.log、argo.log、agent.log，
+//  5. 日志轮转：周期检查 log/ 下 sing-box.log、argo.log、argo-ws.log、agent.log，
 //     超 5MB 以 copytruncate 方式截断保留尾部 1MB，不重启服务。
 //  6. 隧道健康自愈：周期检查 .argo-domain 临时域名 DNS 解析（系统解析器，
 //     失败时 DoH 1.1.1.1 复核），连续 2 次失败判定坏域名（quick tunnel
@@ -36,6 +36,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -46,16 +47,19 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
-const version = "sb-agent v2.0.11"
+const version = "sb-agent v2.0.12"
 
 type config struct {
 	configDir          string
@@ -76,6 +80,54 @@ type config struct {
 }
 
 var cfg config
+
+// ---------- 文件锁（防守护/CLI 并发写状态）----------
+//
+// stateLockName：守护与 CLI 子进程（--once/--reset、sb -n 刷新域名）
+// 写共享状态文件（.stats-state.json、sub/*、.argo-domain）前短暂持有，
+// 只包住实际写文件的那一小段，不包网络请求/服务重启。
+// cliLockName：CLI 变更类命令全程持有（interact.go），与守护锁分开，
+// 免得菜单/安装长时间占锁堵住守护采样与 watcher。
+const (
+	stateLockName = ".sb-agent.lock"
+	cliLockName   = ".sb-cli.lock"
+)
+
+// tryFlockFile 打开锁文件并尝试 flock 独占锁；timeout 内重试，
+// 超时返回错误。成功返回打开的 *os.File，调用方负责 unlockFlock。
+// 锁文件不删除（删文件会让后开的进程锁到新 inode，互斥失效）。
+func tryFlockFile(path string, timeout time.Duration) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) || !time.Now().Before(deadline) {
+			f.Close()
+			return nil, err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func unlockFlock(f *os.File) {
+	if f == nil {
+		return
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	f.Close()
+}
+
+// acquireStateLock 守护写状态锁，最多等 2 秒；拿不到返回错误，
+// 调用方跳过本周期/上报，下一周期重试，不阻塞守护主循环太久。
+func acquireStateLock(dir string) (*os.File, error) {
+	return tryFlockFile(filepath.Join(dir, stateLockName), 2*time.Second)
+}
 
 // isDaemonInvocation：服务定义恒以 --config-dir 开头，探活恒 --version；
 // 其余无参/子命令/短选项走 CLI（菜单/安装/管理）。
@@ -119,6 +171,9 @@ daemon:
 		fmt.Println(version)
 		return
 	}
+	if !configDirSafe(cfg.configDir) {
+		log.Fatalf("config-dir 不安全（须绝对路径、非系统目录）: %s", cfg.configDir)
+	}
 	if reset {
 		if err := statsReset(); err != nil {
 			log.Fatalf("stats reset: %v", err)
@@ -147,7 +202,12 @@ daemon:
 		version, cfg.configDir, cfg.dispatchPort, cfg.subscribe, cfg.wsProxy, cfg.watch, cfg.stats,
 		cfg.argoRestartCmd != "")
 
-	go daemonScheduler()
+	// SIGTERM/SIGINT 优雅退出：停调度器、关监听并等在途订阅请求收尾
+	// （ws 升级后的劫持连接不受 Shutdown 管理，进程退出时随之断开，
+	// 客户端靠隧道重连；服务管理器 stop 本来就会断 ws）。
+	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stopSignals()
+	go daemonScheduler(ctx)
 
 	srv := &http.Server{
 		Addr:              fmt.Sprintf("127.0.0.1:%d", cfg.dispatchPort),
@@ -157,7 +217,24 @@ daemon:
 		MaxHeaderBytes:    64 << 10,
 		// 不设 Read/WriteTimeout：ws 长连接不能被掐断。
 	}
-	log.Fatal(srv.ListenAndServe())
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.ListenAndServe() }()
+	select {
+	case err := <-serveErr:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
+		}
+	case <-ctx.Done():
+		log.Printf("%s 收到退出信号，优雅关闭中", version)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("HTTP 关闭超时，强制关闭：%v", err)
+			_ = srv.Close()
+		}
+		cancel()
+		<-serveErr
+		log.Printf("%s 已退出", version)
+	}
 }
 
 // ---------- 守护周期任务（单 ticker 调度，v7.4）----------
@@ -170,7 +247,7 @@ daemon:
 // 到期任务在重启返回后立即补跑；统计是增量聚合，顺延只放大一次采样间隔。
 // 每 60 秒 FreeOSMemory：把订阅渲染/ws 转发突发后空闲的堆页还给 OS
 // （默认 scavenger 用 MADV_FREE，页仍计 RSS 直到内核回收）。
-func daemonScheduler() {
+func daemonScheduler(ctx context.Context) {
 	now := time.Now()
 	nextRotate := now
 	nextStats := now
@@ -199,9 +276,15 @@ func daemonScheduler() {
 	nextCert := now.Add(time.Hour) // naive cert_200 临期检查，之后每日
 	nextFree := now.Add(60 * time.Second)
 	nextUpdate := now.Add(time.Hour) // 首查延迟 1h，之后每 24h
+	lastStatsErr := ""
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
 		now = time.Now()
 		if !now.Before(nextRotate) {
 			for _, name := range logRotateFiles {
@@ -210,13 +293,25 @@ func daemonScheduler() {
 			nextRotate = now.Add(60 * time.Second)
 		}
 		if cfg.stats && !now.Before(nextStats) {
-			_ = statsSampleOnce()
+			// 采样失败不吞错但也不刷屏：只在错误状态变化时记一行
+			// （sing-box 停机时每 5 秒失败是常态），下周期照常重试。
+			if err := statsSampleOnce(); err != nil {
+				if err.Error() != lastStatsErr {
+					log.Printf("流量统计采样失败（下周期重试）：%v", err)
+					lastStatsErr = err.Error()
+				}
+			} else if lastStatsErr != "" {
+				log.Printf("流量统计采样已恢复")
+				lastStatsErr = ""
+			}
 			nextStats = now.Add(5 * time.Second)
 		}
 		if cfg.watch && !now.Before(nextWatch) {
 			if domain := fetchTempDomainFrom(cfg.metricsPort); domain != "" &&
 				domain != readStateFile(".argo-domain") {
-				refreshTempDomain(domain)
+				// 刷新失败时 .argo-domain 不更新（见 refreshTempDomainFiles），
+				// 下一周期条件仍成立、自动重试；错误已在函数内记日志。
+				_ = refreshTempDomain(domain)
 			}
 			nextWatch = now.Add(10 * time.Second)
 		}
@@ -234,14 +329,23 @@ func daemonScheduler() {
 			nextFree = now.Add(60 * time.Second)
 		}
 		if !now.Before(nextCert) {
-			nextCert = now.Add(24 * time.Hour)
-			renewCert200IfNeeded()
+			if _, err := renewCert200Checked(); err != nil {
+				// 重签/同步/重启任一步失败：10 分钟后重试，不等到明天
+				// （临期证书拖一天可能直接过期）。
+				nextCert = now.Add(10 * time.Minute)
+			} else {
+				nextCert = now.Add(24 * time.Hour)
+			}
 		}
 		if cfg.autoUpdate && !now.Before(nextUpdate) {
 			nextUpdate = now.Add(24 * time.Hour)
 			daemonAutoUpdate() // 有新版时替换二进制并重启本进程，不返回
 		}
-		<-ticker.C
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
 	}
 }
 
@@ -344,8 +448,9 @@ func requestHost(r *http.Request) string {
 }
 
 // dynamicHost：需要按 Host 渲染时返回目标地址，否则空。
-// Host 为空、等于当前服务器 IP、或 trycloudflare 临时域名时保持原样
-// （临时域名访问时节点仍走公网 IP，ws 链接本来就是临时域名）。
+// Host 为空、等于当前服务器 IP、trycloudflare 临时域名、或固定隧道
+// 域名时保持原样（隧道域名访问时节点仍走公网 IP，ws 链接本来就是
+// 隧道域名；把直连节点地址换成隧道域名会让直连协议连到 Cloudflare）。
 func dynamicHost(r *http.Request) string {
 	if !cfg.dynamicSub {
 		return ""
@@ -361,7 +466,34 @@ func dynamicHost(r *http.Request) string {
 	if host == "trycloudflare.com" || strings.HasSuffix(host, ".trycloudflare.com") {
 		return ""
 	}
+	if fixed := fixedTunnelDomain(); fixed != "" && host == fixed {
+		return ""
+	}
 	return host
+}
+
+// fixedTunnelDomain 现读固定隧道域名（守护参数里没有这一项）：
+// conf/last-args.conf 的 ARGO_DOMAIN（Token/Json 模式都存），
+// 退回 tunnel.yml 的 hostname（Json 模式）。读不到返回空。
+// 只在动态订阅开启且 Host 是候选时调用，文件小、每请求现读跟随改名。
+func fixedTunnelDomain() string {
+	if data, err := os.ReadFile(filepath.Join(cfg.configDir, "conf/last-args.conf")); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			if v, ok := strings.CutPrefix(strings.TrimSpace(line), "ARGO_DOMAIN="); ok {
+				if d := strings.ToLower(strings.Trim(strings.TrimSpace(v), `'"`)); d != "" {
+					return d
+				}
+			}
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(cfg.configDir, "tunnel.yml")); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			if v, ok := strings.CutPrefix(strings.TrimSpace(line), "- hostname:"); ok {
+				return strings.ToLower(strings.TrimSpace(v))
+			}
+		}
+	}
+	return ""
 }
 
 func normalizedServerIP() string {
@@ -451,6 +583,9 @@ func currentWSPath() string {
 	wsPathAt = time.Now()
 	data, err := os.ReadFile(filepath.Join(cfg.configDir, "conf/config.json"))
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			wsPathCached = "" // 配置已删（卸载）：旧 path 立即失效
+		}
 		return wsPathCached
 	}
 	var conf struct {
@@ -463,7 +598,7 @@ func currentWSPath() string {
 		} `json:"inbounds"`
 	}
 	if json.Unmarshal(data, &conf) != nil {
-		return wsPathCached
+		return wsPathCached // 配置写一半等瞬时损坏：保留旧值，下周期再读
 	}
 	for _, in := range conf.Inbounds {
 		if in.Transport != nil && in.Transport.Type == "ws" && in.ListenPort == argoOriginPort && in.Transport.Path != "" {
@@ -471,6 +606,8 @@ func currentWSPath() string {
 			return wsPathCached
 		}
 	}
+	// 配置可读但已无 ws 入站（协议被删）：清缓存，旧 path 不再反代
+	wsPathCached = ""
 	return wsPathCached
 }
 
@@ -501,22 +638,83 @@ var wsProxy = &httputil.ReverseProxy{
 	},
 }
 
-func dispatchHandler(w http.ResponseWriter, r *http.Request) {
-	if serveSubscribe(w, r) {
-		return
+// ---------- 守护限流（订阅/404 路径，ws 长连接不占）----------
+//
+// 订阅经 cloudflared 隧道进来时 RemoteAddr 恒为 127.0.0.1，按 IP
+// 限流无意义，用全局令牌桶 + 并发上限：正常客户端拉订阅远低于此，
+// 洪泛/token 猜测时保护文件 IO 与渲染 CPU。代价是洪泛期间正常
+// 订阅也可能吃 429（隧道后无法区分来源），客户端重试即可。
+type rateLimiter struct {
+	mu     sync.Mutex
+	tokens float64
+	burst  float64
+	rate   float64 // 每秒补充
+	last   time.Time
+}
+
+func newRateLimiter(burst, rate float64) *rateLimiter {
+	return &rateLimiter{tokens: burst, burst: burst, rate: rate, last: time.Now()}
+}
+
+func (l *rateLimiter) allow() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	l.tokens += now.Sub(l.last).Seconds() * l.rate
+	if l.tokens > l.burst {
+		l.tokens = l.burst
 	}
+	l.last = now
+	if l.tokens < 1 {
+		return false
+	}
+	l.tokens--
+	return true
+}
+
+var (
+	dispatchLimiter = newRateLimiter(60, 30)  // 突发 60，持续 30/s
+	dispatchSem     = make(chan struct{}, 32) // 非 ws 并发上限
+)
+
+func dispatchHandler(w http.ResponseWriter, r *http.Request) {
 	if cfg.wsProxy {
 		if p := currentWSPath(); p != "" && r.URL.Path == p {
 			wsProxy.ServeHTTP(w, r)
 			return
 		}
 	}
+	if !dispatchLimiter.allow() {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "too many requests", http.StatusTooManyRequests)
+		return
+	}
+	select {
+	case dispatchSem <- struct{}{}:
+		defer func() { <-dispatchSem }()
+	default:
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "too many requests", http.StatusTooManyRequests)
+		return
+	}
+	if serveSubscribe(w, r) {
+		return
+	}
 	notFound(w, r)
 }
 
 // ---------- 临时域名 watcher ----------
 
-var tempDomainRe = regexp.MustCompile(`[a-zA-Z0-9.-]+\.trycloudflare\.com`)
+// tempDomainRe 严格形态：单标签小写字母/数字/连字符（cloudflared
+// quick tunnel 实际形态如 abc-def-ghi.trycloudflare.com），
+// 拒绝多级子域、空标签、连字符开头/结尾、大写与尾随点等伪造形态。
+var tempDomainRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com$`)
+
+func validTempDomain(domain string) bool {
+	return len(domain) <= 253 && tempDomainRe.MatchString(domain)
+}
+
+var tempDomainCandidateRe = regexp.MustCompile(`[A-Za-z0-9-]+\.trycloudflare\.com`)
 
 func fetchTempDomainFrom(port int) string {
 	client := &http.Client{Timeout: 3 * time.Second}
@@ -529,14 +727,24 @@ func fetchTempDomainFrom(port int) string {
 	if err != nil {
 		return ""
 	}
-	// quicktunnel 返回 {"hostname":"xxx.trycloudflare.com"}，优先 JSON 解析
+	// quicktunnel 返回 {"hostname":"xxx.trycloudflare.com"}，优先 JSON 解析；
+	// JSON 里有 hostname 但形态不合法时直接拒绝，不退回正文扫描捡别的域名。
 	var qt struct {
 		Hostname string `json:"hostname"`
 	}
-	if json.Unmarshal(body, &qt) == nil && strings.HasSuffix(qt.Hostname, ".trycloudflare.com") {
-		return qt.Hostname
+	if json.Unmarshal(body, &qt) == nil && qt.Hostname != "" {
+		if validTempDomain(qt.Hostname) {
+			return qt.Hostname
+		}
+		log.Printf("metrics 返回的临时域名形态不合法，已拒绝：%q", qt.Hostname)
+		return ""
 	}
-	return tempDomainRe.FindString(string(body))
+	for _, cand := range tempDomainCandidateRe.FindAllString(string(body), -1) {
+		if validTempDomain(cand) {
+			return cand
+		}
+	}
+	return ""
 }
 
 func readStateFile(name string) string {
@@ -551,10 +759,25 @@ func readStateFile(name string) string {
 // .argo-domain，并重算 subscription.b64。临时隧道模式 ws/sub 同域名，订阅
 // 占位符一并刷；Token 模式订阅为固定域名、无订阅占位符，只刷 ws 链接，
 // 旧域名只可能是旧 ws 临时域名，不会碰固定订阅域名。等价原 bash watcher。
-func refreshTempDomain(domain string) { refreshTempDomainFiles(cfg.configDir, domain) }
+func refreshTempDomain(domain string) error {
+	return refreshTempDomainFiles(cfg.configDir, domain)
+}
 
-// refreshTempDomainFiles 共享实现（守护 watcher 与 CLI applyTempDomain 共用）
-func refreshTempDomainFiles(configDir, domain string) {
+// refreshTempDomainFiles 共享实现（守护 watcher 与 CLI applyTempDomain 共用）。
+// 任一文件写失败都返回错误且不更新 .argo-domain：watcher 下一周期
+// 见域名仍不一致会自动重试（替换本身幂等），不再吞错假装刷新成功。
+func refreshTempDomainFiles(configDir, domain string) error {
+	if !validTempDomain(domain) {
+		err := fmt.Errorf("临时域名形态不合法，拒绝刷新：%q", domain)
+		log.Printf("Argo 临时域名刷新失败（下周期重试）：%v", err)
+		return err
+	}
+	lock, err := acquireStateLock(configDir)
+	if err != nil {
+		log.Printf("Argo 临时域名刷新失败（拿不到状态锁，下周期重试）：%v", err)
+		return err
+	}
+	defer unlockFlock(lock)
 	oldB, _ := os.ReadFile(filepath.Join(configDir, ".argo-domain"))
 	old := strings.TrimSpace(string(oldB))
 	replacements := []string{
@@ -565,28 +788,49 @@ func refreshTempDomainFiles(configDir, domain string) {
 		replacements = append(replacements, old, domain)
 	}
 	replacer := strings.NewReplacer(replacements...)
+	var firstErr error
 	for _, name := range []string{"sub/subscription.txt", "sub/subscription-info.txt", "sub/sing-box.json"} {
 		path := filepath.Join(configDir, name)
 		info, err := os.Stat(path)
 		if err != nil {
-			continue
+			if !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+				firstErr = err
+			}
+			continue // 文件不存在（未生成订阅等）跳过
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
 			continue
 		}
 		updated := replacer.Replace(string(data))
 		if updated == string(data) {
 			continue
 		}
-		_ = writeFileAtomic(path, []byte(updated), info.Mode().Perm())
+		if err := writeFileAtomic(path, []byte(updated), info.Mode().Perm()); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
 	if data, err := os.ReadFile(filepath.Join(configDir, "sub/subscription.txt")); err == nil {
 		encoded := base64.StdEncoding.EncodeToString(data)
-		_ = writeFileAtomic(filepath.Join(configDir, "sub/subscription.b64"), []byte(encoded), 0o600)
+		if err := writeFileAtomic(filepath.Join(configDir, "sub/subscription.b64"), []byte(encoded), 0o600); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+		firstErr = err
 	}
-	_ = os.WriteFile(filepath.Join(configDir, ".argo-domain"), []byte(domain), 0o644)
+	if firstErr != nil {
+		log.Printf("Argo 临时域名刷新失败（.argo-domain 未更新，下周期重试）：%v", firstErr)
+		return firstErr
+	}
+	if err := writeFileAtomic(filepath.Join(configDir, ".argo-domain"), []byte(domain), 0o644); err != nil {
+		log.Printf("Argo 临时域名刷新失败（写 .argo-domain，下周期重试）：%v", err)
+		return err
+	}
 	log.Printf("Argo ws 临时隧道域名已刷新：%s", domain)
+	return nil
 }
 
 // ---------- 流量统计采样（等价 stats-sampler.py，状态格式不变）----------
@@ -623,24 +867,73 @@ func newStatsState() *statsState {
 func statsStatePath() string { return filepath.Join(cfg.configDir, ".stats-state.json") }
 
 func loadStatsState() *statsState {
+	st, _ := loadStatsStateEx()
+	return st
+}
+
+// loadStatsStateEx 返回状态与 dirty（文件缺失/损坏/被清洗过，
+// 调用方应落盘一次，即使本轮采样数值无变化）。
+// 损坏文件不静默清零：先改名备份为 .stats-state.json.corrupt
+// （已有备份则加时间戳，不覆盖旧备份）并记日志，再从零累计。
+func loadStatsStateEx() (*statsState, bool) {
 	data, err := os.ReadFile(statsStatePath())
 	if err != nil {
-		return newStatsState()
+		return newStatsState(), true
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return newStatsState(), true
 	}
 	st := newStatsState()
-	if json.Unmarshal(data, st) != nil {
-		return newStatsState()
+	if err := json.Unmarshal(data, st); err != nil {
+		backup := statsStatePath() + ".corrupt"
+		if _, err := os.Stat(backup); err == nil {
+			backup += "-" + time.Now().Format("20060102150405")
+		}
+		if rerr := os.Rename(statsStatePath(), backup); rerr != nil {
+			log.Printf("流量统计状态损坏（%v）且备份失败（%v），将从零累计", err, rerr)
+		} else {
+			log.Printf("流量统计状态损坏（%v），已备份到 %s 并从零累计", err, backup)
+		}
+		return newStatsState(), true
 	}
+	dirty := false
 	if st.Proto == nil {
 		st.Proto = map[string]*protoState{}
+		dirty = true
 	}
 	if st.Conns == nil {
 		st.Conns = map[string]*connState{}
+		dirty = true
 	}
+	// null 值防御：{"proto":{"x":null}} 之类不能让采样/展示 panic
+	for k, v := range st.Proto {
+		if v == nil {
+			st.Proto[k] = &protoState{}
+			dirty = true
+		} else if v.Up < 0 || v.Down < 0 {
+			v.Up, v.Down = max(0, v.Up), max(0, v.Down)
+			dirty = true
+		}
+	}
+	for k, v := range st.Conns {
+		if v == nil {
+			st.Conns[k] = &connState{}
+			dirty = true
+		} else if v.Up < 0 || v.Down < 0 {
+			v.Up, v.Down = max(0, v.Up), max(0, v.Down)
+			dirty = true
+		}
+	}
+	if st.LastUp < 0 || st.LastDown < 0 {
+		st.LastUp, st.LastDown = max(0, st.LastUp), max(0, st.LastDown)
+		dirty = true
+	}
+	// Offset 允许为负（reset 时记 -当前总量），不钳制
 	if st.Since == "" {
 		st.Since = time.Now().Format("2006-01-02 15:04:05")
+		dirty = true
 	}
-	return st
+	return st, dirty
 }
 
 func saveStatsState(st *statsState) error {
@@ -653,12 +946,7 @@ func saveStatsState(st *statsState) error {
 
 // writeFileAtomic tmp+chmod+rename（chmod 不能省：tmp 预存时 WriteFile 不改权限）
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, perm); err != nil {
-		return err
-	}
-	_ = os.Chmod(tmp, perm)
-	return os.Rename(tmp, path)
+	return writeFileAtomicSys(path, data, perm)
 }
 
 type clashConnections struct {
@@ -674,7 +962,80 @@ type clashConnections struct {
 	} `json:"connections"`
 }
 
+// statsResponseLimit clash_api 响应上限：连接再多也远小于此，
+// 防 127.0.0.1:19090 被其他进程抢占后用超大响应打爆守护内存。
+const statsResponseLimit = 8 << 20
+
+// verifyStatsPortOwner 尽力核对监听 port 的进程是不是 sing-box：
+// /proc/net/tcp{,6} 找 LISTEN socket inode，再扫 /proc/*/fd 找属主。
+// 找到属主且 exe 不是 sing-box 时报错（拒绝把 stats secret 发给冒充者）；
+// 找不到/无权限（非 root、hidepid、非 Linux 形态）时放行，靠响应
+// 限长+结构校验兜底——核对是纵深防御，不能反过来打断正常统计。
+// 变量形式便于测试替身。
+var verifyStatsPortOwner = func(port int) error {
+	inodes := map[string]bool{}
+	for _, procNet := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
+		data, err := os.ReadFile(procNet)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(data), "\n")[1:] {
+			fields := strings.Fields(line)
+			if len(fields) < 10 || fields[3] != "0A" { // 0A = LISTEN
+				continue
+			}
+			local := fields[1]
+			colon := strings.LastIndex(local, ":")
+			if colon < 0 {
+				continue
+			}
+			p, err := strconv.ParseInt(local[colon+1:], 16, 32)
+			if err == nil && int(p) == port {
+				inodes[fields[9]] = true
+			}
+		}
+	}
+	if len(inodes) == 0 {
+		return nil // 查不到监听者：不判定
+	}
+	procs, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil
+	}
+	for _, proc := range procs {
+		if !proc.IsDir() || !isAllDigits(proc.Name()) {
+			continue
+		}
+		fds, err := os.ReadDir(filepath.Join("/proc", proc.Name(), "fd"))
+		if err != nil {
+			continue // 无权限看别的进程 fd：跳过
+		}
+		for _, fd := range fds {
+			target, err := os.Readlink(filepath.Join("/proc", proc.Name(), "fd", fd.Name()))
+			if err != nil || !strings.HasPrefix(target, "socket:[") {
+				continue
+			}
+			inode := strings.TrimSuffix(strings.TrimPrefix(target, "socket:["), "]")
+			if !inodes[inode] {
+				continue
+			}
+			exe, err := os.Readlink(filepath.Join("/proc", proc.Name(), "exe"))
+			if err != nil {
+				return nil // 属主在但 exe 读不到：不判定
+			}
+			if strings.Contains(filepath.Base(exe), "sing-box") {
+				return nil
+			}
+			return fmt.Errorf("127.0.0.1:%d 监听进程是 %s 而非 sing-box，拒绝发送统计 secret（端口可能被其他进程抢占）", port, filepath.Base(exe))
+		}
+	}
+	return nil // 属主不可见：不判定
+}
+
 func fetchConnections(port int, secret string) (*clashConnections, error) {
+	if err := verifyStatsPortOwner(port); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequest(http.MethodGet,
 		fmt.Sprintf("http://127.0.0.1:%d/connections", port), nil)
 	if err != nil {
@@ -693,10 +1054,33 @@ func fetchConnections(port int, secret string) (*clashConnections, error) {
 		return nil, fmt.Errorf("clash_api status %d", resp.StatusCode)
 	}
 	var data clashConnections
-	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+	dec := json.NewDecoder(io.LimitReader(resp.Body, statsResponseLimit))
+	if err := dec.Decode(&data); err != nil {
+		return nil, fmt.Errorf("clash_api 响应解析失败（限长 %d 字节）：%w", statsResponseLimit, err)
+	}
+	if err := validateConnections(&data); err != nil {
 		return nil, err
 	}
 	return &data, nil
+}
+
+// validateConnections 响应结构校验：冒充/损坏响应不进统计聚合。
+func validateConnections(data *clashConnections) error {
+	if data.UploadTotal < 0 || data.DownloadTotal < 0 {
+		return fmt.Errorf("clash_api 总量为负（up=%d down=%d），拒绝采样", data.UploadTotal, data.DownloadTotal)
+	}
+	if len(data.Connections) > 100000 {
+		return fmt.Errorf("clash_api 连接数异常（%d），拒绝采样", len(data.Connections))
+	}
+	for _, conn := range data.Connections {
+		if conn.Upload < 0 || conn.Download < 0 {
+			return fmt.Errorf("clash_api 连接流量为负（id=%q），拒绝采样", conn.ID)
+		}
+		if len(conn.ID) > 128 || len(conn.Metadata.Type) > 256 {
+			return fmt.Errorf("clash_api 连接字段超长，拒绝采样")
+		}
+	}
+	return nil
 }
 
 // connTag 取 metadata.type 的入站 tag（最后一段）；剥掉空白后缀，
@@ -740,7 +1124,7 @@ func sampleStats(st *statsState, data *clashConnections) {
 	for _, conn := range data.Connections {
 		tag := connTag(conn.Metadata.Type)
 		var dUp, dDown int64
-		if prev, ok := st.Conns[conn.ID]; ok {
+		if prev, ok := st.Conns[conn.ID]; ok && prev != nil {
 			dUp = max(0, conn.Upload-prev.Up)
 			dDown = max(0, conn.Download-prev.Down)
 		} else {
@@ -763,8 +1147,19 @@ func statsSampleOnce() error {
 	if err != nil {
 		return err
 	}
-	st := loadStatsState()
+	// 锁只包 load-改-save：与 --once/--reset 子进程互斥，防互相覆盖累计
+	lock, err := acquireStateLock(cfg.configDir)
+	if err != nil {
+		return fmt.Errorf("统计状态锁：%w", err)
+	}
+	defer unlockFlock(lock)
+	st, dirty := loadStatsStateEx()
+	before, _ := json.Marshal(st)
 	sampleStats(st, data)
+	after, _ := json.Marshal(st)
+	if !dirty && bytes.Equal(before, after) {
+		return nil // 无变化跳过落盘（空闲时每 5 秒不再写盘）
+	}
 	return saveStatsState(st)
 }
 
@@ -781,6 +1176,11 @@ func statsReset() error {
 			}
 		}
 	}
+	lock, err := acquireStateLock(cfg.configDir)
+	if err != nil {
+		return fmt.Errorf("统计状态锁：%w", err)
+	}
+	defer unlockFlock(lock)
 	return saveStatsState(st)
 }
 
@@ -791,7 +1191,7 @@ const (
 	logRotateKeepSize = 1 * 1024 * 1024 // 截断后保留尾部 1MB
 )
 
-var logRotateFiles = []string{"log/sing-box.log", "log/argo.log", "log/agent.log"}
+var logRotateFiles = []string{"log/sing-box.log", "log/argo.log", "log/argo-ws.log", "log/agent.log"}
 
 // rotateLogFile：文件超阈值时把尾部 keep 字节搬到文件头再截断（copytruncate）。
 // sing-box/cloudflared/agent 自身均以 O_APPEND（shell >> / OpenRC output_log）
@@ -946,7 +1346,7 @@ const (
 // cloudflared metrics 现查域名：两者不一致（含 metrics 无响应=隧道没在跑、
 // 可能被 sb -a 手动停）时跳过，不自愈。固定隧道域名直接跳过。
 func (s *tunnelHealthState) step(domain, metricsDomain string) {
-	if domain == "" || !strings.HasSuffix(domain, ".trycloudflare.com") {
+	if !validTempDomain(domain) {
 		s.consecutiveFails = 0
 		return
 	}
@@ -1013,15 +1413,37 @@ func (s *tunnelHealthState) step(domain, metricsDomain string) {
 // cert_200 是 200 天自签且整证钉进 naive 链接/outbound；临期（<7 天）或已过期时
 // 用原 key 重签同 SAN 证书，同步替换 sub/ 产物里的旧证书（PEM 行、链接内
 // tls_certificate 编码形态），重算 b64，再重启 sing-box 使新证书生效。
+// certPending 重签后未完成的同步/重启：同步或重启失败时保留旧/新 PEM，
+// 下一周期（调度器 10 分钟后）重试，不因新证书已不临期而把失败吞掉。
+// 只存内存：守护重启后若仍未同步，订阅里旧证书与服务端新证书不一致，
+// 需重跑 generate-config（日志里已提示）。
+var certPending *struct {
+	oldPEM, newPEM []byte
+	synced         bool // sub/ 产物已同步，只剩重启 sing-box
+}
+
 func renewCert200IfNeeded() bool {
+	renewed, _ := renewCert200Checked()
+	return renewed
+}
+
+// renewCert200Checked 返回 (本次是否新重签, 错误)；错误非空时调度器
+// 缩短到 10 分钟重试。没装 naive/未临期是 (false, nil) 正常路径。
+func renewCert200Checked() (bool, error) {
 	certPath := filepath.Join(cfg.configDir, "cert/cert_200.pem")
+	if certPending != nil {
+		if err := finishCertRenew(certPath); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
 	keyPath := filepath.Join(cfg.configDir, "cert/key.pem")
 	old := parseCertFile(certPath)
 	if old == nil {
-		return false // 没装 naive 或证书不存在，生成流程负责
+		return false, nil // 没装 naive 或证书不存在，生成流程负责
 	}
 	if time.Until(old.NotAfter) > 7*24*time.Hour {
-		return false
+		return false, nil
 	}
 	sni := ""
 	if len(old.DNSNames) > 0 {
@@ -1030,57 +1452,109 @@ func renewCert200IfNeeded() bool {
 		sni = old.Subject.CommonName
 	}
 	if sni == "" {
-		log.Printf("cert_200 临期但读不到 SAN/CN，无法自动重签，请重跑 generate-config")
-		return false
+		err := fmt.Errorf("cert_200 临期但读不到 SAN/CN，无法自动重签，请重跑 generate-config")
+		log.Printf("%v", err)
+		return false, err
 	}
-	oldPEM, _ := os.ReadFile(certPath)
+	oldPEM, err := os.ReadFile(certPath)
+	if err != nil {
+		log.Printf("cert_200 自动重签失败（读旧证书，下周期重试）：%v", err)
+		return false, err
+	}
 	tmp := certPath + ".tmp"
 	out, err := exec.Command("openssl", "req", "-x509", "-new", "-key", keyPath, "-out", tmp,
 		"-days", "200", "-nodes", "-subj", "/CN="+sni, "-addext", "subjectAltName=DNS:"+sni).CombinedOutput()
 	if err != nil {
 		os.Remove(tmp)
-		log.Printf("cert_200 自动重签失败：%v %s", err, strings.TrimSpace(string(out)))
-		return false
+		log.Printf("cert_200 自动重签失败（下周期重试）：%v %s", err, strings.TrimSpace(string(out)))
+		return false, err
 	}
 	newPEM, err := os.ReadFile(tmp)
-	if err != nil || os.Rename(tmp, certPath) != nil {
+	if err != nil {
 		os.Remove(tmp)
-		return false
+		log.Printf("cert_200 自动重签失败（读新证书，下周期重试）：%v", err)
+		return false, err
+	}
+	if err := os.Rename(tmp, certPath); err != nil {
+		os.Remove(tmp)
+		log.Printf("cert_200 自动重签失败（替换证书文件，下周期重试）：%v", err)
+		return false, err
 	}
 	os.Chmod(certPath, 0o644)
-	// 同步订阅产物里的旧证书
-	for _, name := range []string{"sub/subscription.txt", "sub/sing-box.json", "sub/subscription-info.txt"} {
-		fp := filepath.Join(cfg.configDir, name)
-		data, err := os.ReadFile(fp)
+	certPending = &struct {
+		oldPEM, newPEM []byte
+		synced         bool
+	}{oldPEM: oldPEM, newPEM: newPEM}
+	if err := finishCertRenew(certPath); err != nil {
+		return true, err // 已重签但同步/重启未完成，下周期凭 certPending 重试
+	}
+	log.Printf("cert_200 临期已自动重签并重启 sing-box（SAN=%s，新到期 %s），订阅产物已同步新证书", sni, parseCertFile(certPath).NotAfter.Format("2006-01-02"))
+	return true, nil
+}
+
+// finishCertRenew 同步订阅产物里的旧证书并重启 sing-box；任一步失败
+// 保留 certPending 返回错误。锁只包文件同步段，不包重启命令。
+func finishCertRenew(certPath string) error {
+	if !certPending.synced {
+		lock, err := acquireStateLock(cfg.configDir)
 		if err != nil {
-			continue
+			log.Printf("cert_200 同步失败（拿不到状态锁，下周期重试）：%v", err)
+			return err
 		}
-		s := string(data)
-		s = strings.ReplaceAll(s, string(oldPEM), string(newPEM))
-		s = strings.ReplaceAll(s, jqURI(string(oldPEM)), jqURI(string(newPEM)))
-		oldLines := strings.Split(strings.TrimSpace(string(oldPEM)), "\n")
-		newLines := strings.Split(strings.TrimSpace(string(newPEM)), "\n")
-		for i, ol := range oldLines {
-			if i < len(newLines) && ol != "" {
-				s = strings.ReplaceAll(s, ol, newLines[i])
+		oldPEM, newPEM := certPending.oldPEM, certPending.newPEM
+		var firstErr error
+		for _, name := range []string{"sub/subscription.txt", "sub/sing-box.json", "sub/subscription-info.txt"} {
+			fp := filepath.Join(cfg.configDir, name)
+			data, err := os.ReadFile(fp)
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			s := string(data)
+			s = strings.ReplaceAll(s, string(oldPEM), string(newPEM))
+			s = strings.ReplaceAll(s, jqURI(string(oldPEM)), jqURI(string(newPEM)))
+			oldLines := strings.Split(strings.TrimSpace(string(oldPEM)), "\n")
+			newLines := strings.Split(strings.TrimSpace(string(newPEM)), "\n")
+			for i, ol := range oldLines {
+				if i < len(newLines) && ol != "" {
+					s = strings.ReplaceAll(s, ol, newLines[i])
+				}
+			}
+			if s != string(data) {
+				if err := writeFileAtomic(fp, []byte(s), 0o600); err != nil && firstErr == nil {
+					firstErr = err
+				}
 			}
 		}
-		if s != string(data) {
-			os.WriteFile(fp, []byte(s), 0o600)
+		if txt, err := os.ReadFile(filepath.Join(cfg.configDir, "sub/subscription.txt")); err == nil {
+			if err := writeFileAtomic(filepath.Join(cfg.configDir, "sub/subscription.b64"),
+				[]byte(base64.StdEncoding.EncodeToString(txt)), 0o600); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		} else if !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+			firstErr = err
 		}
-	}
-	if txt, err := os.ReadFile(filepath.Join(cfg.configDir, "sub/subscription.txt")); err == nil {
-		os.WriteFile(filepath.Join(cfg.configDir, "sub/subscription.b64"),
-			[]byte(base64.StdEncoding.EncodeToString(txt)), 0o600)
+		unlockFlock(lock)
+		if firstErr != nil {
+			log.Printf("cert_200 已重签但订阅产物同步失败（下周期重试）：%v", firstErr)
+			return firstErr
+		}
+		certPending.synced = true
 	}
 	restart := "systemctl,restart,sing-box"
 	if _, err := os.Stat("/etc/init.d/sing-box"); err == nil {
 		restart = "rc-service,sing-box,restart"
 	}
 	if err := runRestartCmd(restart); err != nil {
-		log.Printf("cert_200 已重签（新到期 %s）但 sing-box 重启失败：%v，请手动重启", parseCertFile(certPath).NotAfter.Format("2006-01-02"), err)
-		return true
+		expiry := ""
+		if c := parseCertFile(certPath); c != nil {
+			expiry = c.NotAfter.Format("2006-01-02")
+		}
+		log.Printf("cert_200 已重签（新到期 %s）但 sing-box 重启失败（下周期重试，也可手动重启）：%v", expiry, err)
+		return err
 	}
-	log.Printf("cert_200 临期已自动重签并重启 sing-box（SAN=%s，新到期 %s），订阅产物已同步新证书", sni, parseCertFile(certPath).NotAfter.Format("2006-01-02"))
-	return true
+	certPending = nil
+	return nil
 }
