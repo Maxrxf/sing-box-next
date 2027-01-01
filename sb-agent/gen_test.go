@@ -94,13 +94,12 @@ func TestGenSevenProtocols(t *testing.T) {
 func TestGenVariants(t *testing.T) {
 	p := testParams()
 	p.Hy2Obfs = "none"
-	p.PinB64, p.PinHex = "", ""
 	p.Protocols[6].Enabled = false // ws 只走 Argo，关 Argo 即跳过
 	out := runGenParams(t, p)
 	links, _ := os.ReadFile(filepath.Join(out, "links.txt"))
-	for _, want := range []string{"insecure=1", "allow_insecure=1"} {
-		if !strings.Contains(string(links), want) {
-			t.Errorf("links missing %s", want)
+	for _, bad := range []string{"insecure=1", "allow_insecure=1"} { // H5: 禁 insecure 兜底，恒 pin
+		if strings.Contains(string(links), bad) {
+			t.Errorf("links should not contain %s", bad)
 		}
 	}
 	if strings.Contains(string(links), "obfs=") {
