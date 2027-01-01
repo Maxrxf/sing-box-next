@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"testing"
@@ -23,6 +25,45 @@ func TestDaemonInvocation(t *testing.T) {
 	if isDaemonInvocation([]string{"install", "--argo", "false"}) || isDaemonInvocation(nil) ||
 		isDaemonInvocation([]string{"-n"}) {
 		t.Fatal("CLI args misdetected as daemon")
+	}
+}
+
+// v7.35：运行时调优尊重显式环境变量，未设时用默认值。
+func TestTuneDaemonRuntimeEnv(t *testing.T) {
+	oldGC := debug.SetGCPercent(77)
+	oldLimit := debug.SetMemoryLimit(64 << 20)
+	oldProcs := runtime.GOMAXPROCS(0)
+	defer func() {
+		debug.SetGCPercent(oldGC)
+		debug.SetMemoryLimit(oldLimit)
+		runtime.GOMAXPROCS(oldProcs)
+	}()
+	t.Setenv("GOGC", "100")
+	t.Setenv("GOMEMLIMIT", "32MiB")
+	t.Setenv("GOMAXPROCS", "4")
+	tuneDaemonRuntime()
+	if got := debug.SetGCPercent(77); got != 77 {
+		t.Errorf("GOGC env set but GCPercent overwritten to %d", got)
+	}
+	if got := debug.SetMemoryLimit(64 << 20); got != 64<<20 {
+		t.Errorf("GOMEMLIMIT env set but limit overwritten to %d", got)
+	}
+	if got := runtime.GOMAXPROCS(0); got != oldProcs {
+		t.Errorf("GOMAXPROCS env set but procs changed %d -> %d", oldProcs, got)
+	}
+	// 未设环境变量：默认值生效
+	t.Setenv("GOGC", "")
+	t.Setenv("GOMEMLIMIT", "")
+	t.Setenv("GOMAXPROCS", "")
+	tuneDaemonRuntime()
+	if got := debug.SetGCPercent(77); got != 30 {
+		t.Errorf("default GCPercent = %d, want 30", got)
+	}
+	if got := debug.SetMemoryLimit(64 << 20); got != 16<<20 {
+		t.Errorf("default memory limit = %d, want 16MiB", got)
+	}
+	if got := runtime.GOMAXPROCS(0); got > 2 {
+		t.Errorf("default GOMAXPROCS = %d, want <=2", got)
 	}
 }
 
@@ -601,6 +642,21 @@ func TestProtoRowsTabKey(t *testing.T) {
 	}
 	if got := connTag("hysteria2/hysteria2\t1\t2"); got != "hysteria2" {
 		t.Errorf("connTag = %q", got)
+	}
+	// ASCII 快路径与 unicode 回退等价（NBSP 是 unicode 空白）
+	for in, want := range map[string]string{
+		"  vless/xtls  ": "xtls",
+		"\u00a0tuic":     "tuic",
+		"naive\u00a0x":   "naive",
+		"snell x\u00a0y": "snell",
+		"":               "unknown",
+		" \t ":           "unknown",
+		"a/节点-1":         "节点-1",
+		"a/\u00a0":       "unknown",
+	} {
+		if got := connTag(in); got != want {
+			t.Errorf("connTag(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 
