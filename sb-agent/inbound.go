@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -80,6 +79,36 @@ type genOut struct {
 	info      strings.Builder
 }
 
+// inboundBase/outboundBase 七协议片段公共骨架：入站 type/tag/listen/
+// listen_port、出站 type/tag（节点名-后缀）。协议专属字段在骨架上
+// 赋值补齐；map 键序由 toOrdered 排序，产物字节与整表字面量一致。
+func (g *genOut) inboundBase(typ, tag, listen string, port int) map[string]any {
+	return map[string]any{"type": typ, "tag": tag, "listen": listen, "listen_port": port}
+}
+func (g *genOut) outboundBase(typ, suffix string) map[string]any {
+	return map[string]any{"type": typ, "tag": g.p.NodeName + "-" + suffix}
+}
+
+// withServer 给出站骨架补 server/server_port（realm 等无直连地址的
+// 出站不调用），返回同一 map 便于链式赋值。
+func withServer(m map[string]any, host string, port int) map[string]any {
+	m["server"], m["server_port"] = host, port
+	return m
+}
+
+// addLink 分享链接统一形态 scheme://cred@host:port?query#节点名-后缀；
+// query 由调用方按原参数顺序拼好（顺序即产物，不重排），host 的
+// IPv6 方括号由 linkHost 处理。snell 链接形态特殊（base64 载荷）不走此路。
+func (g *genOut) addLink(scheme, cred, host string, port int, query, suffix string) {
+	g.links = append(g.links, fmt.Sprintf("%s://%s@%s:%d?%s#%s-%s",
+		scheme, cred, linkHost(host), port, query, g.p.NodeNameEnc, suffix))
+}
+
+// infof 往 info 全文追加格式化文本（协议段文案逐字保留在调用点）。
+func (g *genOut) infof(format string, args ...any) {
+	fmt.Fprintf(&g.info, format, args...)
+}
+
 func (g *genOut) addInbound(v any) { g.inbounds = append(g.inbounds, toOrdered(v)) }
 func (g *genOut) addOutbound(proto string, v any) {
 	if arr, ok := v.([]any); ok { // naive 双出站
@@ -110,31 +139,15 @@ func generate(p *genParams, dir string) error {
 		if !pr.Enabled {
 			continue
 		}
-		if err := g.genOne(pr); err != nil {
+		def, ok := protoByName(pr.Name)
+		if !ok {
+			return fmt.Errorf("未知协议 %s", pr.Name)
+		}
+		if err := def.gen(g, pr); err != nil {
 			return err
 		}
 	}
 	return g.writeGenExtras()
-}
-
-func (g *genOut) genOne(pr genProto) error {
-	switch pr.Name {
-	case "xtls-reality":
-		return g.xtls(pr)
-	case "hysteria2":
-		return g.hy2(pr)
-	case "tuic":
-		return g.tuic(pr)
-	case "vless-ws-tls":
-		return g.ws()
-	case "anytls-reality":
-		return g.anytls(pr)
-	case "naive":
-		return g.naive(pr)
-	case "snell":
-		return g.snell(pr)
-	}
-	return fmt.Errorf("未知协议 %s", pr.Name)
 }
 
 func realityTLS(sni, key, sid string, server bool) map[string]any {
@@ -212,19 +225,18 @@ func (g *genOut) argoServer() string {
 
 func (g *genOut) xtls(pr genProto) error {
 	p := g.p
-	g.addInbound(map[string]any{
-		"type": "vless", "tag": "xtls-reality", "listen": "::", "listen_port": pr.Port,
-		"users": []any{map[string]any{"uuid": p.UUID, "flow": "xtls-rprx-vision"}},
-		"tls":   realityTLS(p.SNI, p.Priv, pr.ShortID, true),
-	})
-	g.addOutbound("xtls-reality", map[string]any{
-		"type": "vless", "tag": p.NodeName + "-xtls-reality", "server": p.ServerIP,
-		"server_port": pr.LinkPort, "uuid": p.UUID, "flow": "xtls-rprx-vision",
-		"tls": realityTLS(p.SNI, p.Pub, pr.ShortID, false),
-	})
-	g.links = append(g.links, fmt.Sprintf("vless://%s@%s:%d?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp&headerType=none#%s-xtls-reality",
-		p.UUID, linkHost(p.ServerIP), pr.LinkPort, p.SNI, p.Pub, pr.ShortID, p.NodeNameEnc))
-	fmt.Fprintf(&g.info, "协议：XTLS + Reality（只留 vision 流控）\n地址：%s 端口：%d UUID：%s SNI：%s PublicKey：%s ShortId：%s\n\n",
+	in := g.inboundBase("vless", "xtls-reality", "::", pr.Port)
+	in["users"] = []any{map[string]any{"uuid": p.UUID, "flow": "xtls-rprx-vision"}}
+	in["tls"] = realityTLS(p.SNI, p.Priv, pr.ShortID, true)
+	g.addInbound(in)
+	out := withServer(g.outboundBase("vless", "xtls-reality"), p.ServerIP, pr.LinkPort)
+	out["uuid"], out["flow"] = p.UUID, "xtls-rprx-vision"
+	out["tls"] = realityTLS(p.SNI, p.Pub, pr.ShortID, false)
+	g.addOutbound("xtls-reality", out)
+	g.addLink("vless", p.UUID, p.ServerIP, pr.LinkPort,
+		"encryption=none&flow=xtls-rprx-vision&security=reality&sni="+p.SNI+"&fp=chrome&pbk="+p.Pub+"&sid="+pr.ShortID+"&type=tcp&headerType=none",
+		"xtls-reality")
+	g.infof("协议：XTLS + Reality（只留 vision 流控）\n地址：%s 端口：%d UUID：%s SNI：%s PublicKey：%s ShortId：%s\n\n",
 		p.ServerIP, pr.Port, p.UUID, p.SNI, p.Pub, pr.ShortID)
 	return nil
 }
@@ -244,12 +256,10 @@ func splitNonEmpty(s string) []string {
 
 func (g *genOut) hy2(pr genProto) error {
 	p := g.p
-	in := map[string]any{
-		"type": "hysteria2", "tag": "hysteria2", "listen": "::", "listen_port": pr.Port,
-		"users":                   []any{map[string]any{"password": p.UUID}},
-		"ignore_client_bandwidth": false, "idle_timeout": "60s", "keep_alive_period": "15s",
-		"tls": g.serverTLS(),
-	}
+	in := g.inboundBase("hysteria2", "hysteria2", "::", pr.Port)
+	in["users"] = []any{map[string]any{"password": p.UUID}}
+	in["ignore_client_bandwidth"], in["idle_timeout"], in["keep_alive_period"] = false, "60s", "15s"
+	in["tls"] = g.serverTLS()
 	// 服务端不写带宽上限：只保留 ignore_client_bandwidth=false，
 	// 完全按客户端上报 Brutal 发包（--hy2-up/down 指客户端上/下行）。
 	if g.obfsEnabled() {
@@ -263,12 +273,12 @@ func (g *genOut) hy2(pr genProto) error {
 		in["realm"] = g.realmMap(realmID)
 	}
 	g.addInbound(in)
-	out := map[string]any{"type": "hysteria2", "tag": p.NodeName + "-hysteria2", "password": p.UUID}
+	out := g.outboundBase("hysteria2", "hysteria2")
+	out["password"] = p.UUID
 	if p.Hy2Realm {
 		out["realm"] = g.realmMap(realmID)
 	} else {
-		out["server"] = p.ServerIP
-		out["server_port"] = pr.LinkPort
+		withServer(out, p.ServerIP, pr.LinkPort)
 	}
 	if p.Hy2Up > 0 {
 		out["up_mbps"] = p.Hy2Up // 客户端上行上报
@@ -285,25 +295,25 @@ func (g *genOut) hy2(pr genProto) error {
 	}
 	out["tls"] = g.pinnedTLS()
 	g.addOutbound("hysteria2", out)
-	link := fmt.Sprintf("hysteria2://%s@%s:%d?sni=%s", p.UUID, linkHost(p.ServerIP), pr.LinkPort, p.SNI) + g.pinSuffix()
+	query := "sni=" + p.SNI + g.pinSuffix()
 	if p.Hy2Hopping != "" {
-		link += "&mport=" + strings.Replace(p.Hy2Hopping, ":", "-", 1)
+		query += "&mport=" + strings.Replace(p.Hy2Hopping, ":", "-", 1)
 	}
 	if g.obfsEnabled() {
-		link += "&obfs=" + p.Hy2Obfs + "&obfs-password=" + p.Hy2ObfsPassword
+		query += "&obfs=" + p.Hy2Obfs + "&obfs-password=" + p.Hy2ObfsPassword
 	}
-	g.links = append(g.links, link+"#"+p.NodeNameEnc+"-hysteria2")
-	fmt.Fprintf(&g.info, "协议：Hysteria2（UDP，obfs=%s，无伪装页）\n地址：%s 端口：%d 密码：%s SNI：%s 混淆密码：%s\n",
+	g.addLink("hysteria2", p.UUID, p.ServerIP, pr.LinkPort, query, "hysteria2")
+	g.infof("协议：Hysteria2（UDP，obfs=%s，无伪装页）\n地址：%s 端口：%d 密码：%s SNI：%s 混淆密码：%s\n",
 		p.Hy2Obfs, p.ServerIP, pr.Port, p.UUID, p.SNI, p.Hy2ObfsPassword)
 	if p.Hy2Obfs == "gecko" {
 		g.info.WriteString("注意：gecko 需客户端 sing-box >=1.14 或 Mihomo >=1.19.34，v2rayNG 会按 salamander 解析而失败\n")
 	}
 	if p.Hy2Hopping != "" {
-		fmt.Fprintf(&g.info, "端口跳跃：%s\n", p.Hy2Hopping)
+		g.infof("端口跳跃：%s\n", p.Hy2Hopping)
 	}
 	if p.Hy2Realm {
-		fmt.Fprintf(&g.info, "Realm 打洞：server_url=%s token=%s\n", p.Hy2RealmURL, p.Hy2RealmToken)
-		fmt.Fprintf(&g.info, "注意：普通 hysteria2:// 分享链接不带 realm（上面链接是直连地址，无公网入口时连不上）；realm 客户端请用 sing-box.json 的 hysteria2 出站，或在 Mihomo 里加 realm-opts: {enable: true, server-url: %s, token: %s, realm-id: %s, stun-servers: [%s]}；v2rayN 可填 Hy2RealmUrl: realm://%s@%s/%s（stun 参数按需加）\n",
+		g.infof("Realm 打洞：server_url=%s token=%s\n", p.Hy2RealmURL, p.Hy2RealmToken)
+		g.infof("注意：普通 hysteria2:// 分享链接不带 realm（上面链接是直连地址，无公网入口时连不上）；realm 客户端请用 sing-box.json 的 hysteria2 出站，或在 Mihomo 里加 realm-opts: {enable: true, server-url: %s, token: %s, realm-id: %s, stun-servers: [%s]}；v2rayN 可填 Hy2RealmUrl: realm://%s@%s/%s（stun 参数按需加）\n",
 			p.Hy2RealmURL, p.Hy2RealmToken, realmID, p.Hy2RealmSTUN, p.Hy2RealmToken,
 			strings.TrimPrefix(p.Hy2RealmURL, "https://"), realmID)
 	}
@@ -313,22 +323,20 @@ func (g *genOut) hy2(pr genProto) error {
 
 func (g *genOut) tuic(pr genProto) error {
 	p := g.p
-	g.addInbound(map[string]any{
-		"type": "tuic", "tag": "tuic", "listen": "::", "listen_port": pr.Port,
-		"users":              []any{map[string]any{"uuid": p.UUID, "password": p.UUID}},
-		"congestion_control": "bbr", "zero_rtt_handshake": false, "heartbeat": "10s",
-		"idle_timeout": "60s", "keep_alive_period": "15s",
-		"tls": g.serverTLS(),
-	})
-	g.addOutbound("tuic", map[string]any{
-		"type": "tuic", "tag": p.NodeName + "-tuic", "server": p.ServerIP, "server_port": pr.LinkPort,
-		"uuid": p.UUID, "password": p.UUID, "congestion_control": "bbr", "udp_relay_mode": "native",
-		"zero_rtt_handshake": false, "heartbeat": "10s", "tls": g.pinnedTLS(),
-	})
-	link := fmt.Sprintf("tuic://%s:%s@%s:%d?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni=%s",
-		p.UUID, p.UUID, linkHost(p.ServerIP), pr.LinkPort, p.SNI) + g.pinSuffix()
-	g.links = append(g.links, link+"#"+p.NodeNameEnc+"-tuic")
-	fmt.Fprintf(&g.info, "协议：TUIC v5（UDP + QUIC，BBR，zero_rtt=false）\n地址：%s 端口：%d UUID：%s 密码：%s SNI：%s\n\n",
+	in := g.inboundBase("tuic", "tuic", "::", pr.Port)
+	in["users"] = []any{map[string]any{"uuid": p.UUID, "password": p.UUID}}
+	in["congestion_control"], in["zero_rtt_handshake"], in["heartbeat"] = "bbr", false, "10s"
+	in["idle_timeout"], in["keep_alive_period"] = "60s", "15s"
+	in["tls"] = g.serverTLS()
+	g.addInbound(in)
+	out := withServer(g.outboundBase("tuic", "tuic"), p.ServerIP, pr.LinkPort)
+	out["uuid"], out["password"] = p.UUID, p.UUID
+	out["congestion_control"], out["udp_relay_mode"] = "bbr", "native"
+	out["zero_rtt_handshake"], out["heartbeat"], out["tls"] = false, "10s", g.pinnedTLS()
+	g.addOutbound("tuic", out)
+	g.addLink("tuic", p.UUID+":"+p.UUID, p.ServerIP, pr.LinkPort,
+		"congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni="+p.SNI+g.pinSuffix(), "tuic")
+	g.infof("协议：TUIC v5（UDP + QUIC，BBR，zero_rtt=false）\n地址：%s 端口：%d UUID：%s 密码：%s SNI：%s\n\n",
 		p.ServerIP, pr.Port, p.UUID, p.UUID, p.SNI)
 	return nil
 }
@@ -344,35 +352,35 @@ func (g *genOut) ws() error {
 	transport := map[string]any{"type": "ws", "path": wsPath, "max_early_data": 2560,
 		"early_data_header_name": "Sec-WebSocket-Protocol"}
 	mux := map[string]any{"enabled": true, "padding": true}
-	g.addInbound(map[string]any{
-		"type": "vless", "tag": "vless-ws-tls", "listen": "127.0.0.1", "listen_port": argoOriginPort,
-		"users": []any{map[string]any{"uuid": p.UUID}}, "transport": transport, "multiplex": mux,
-	})
+	in := g.inboundBase("vless", "vless-ws-tls", "127.0.0.1", argoOriginPort)
+	in["users"] = []any{map[string]any{"uuid": p.UUID}}
+	in["transport"], in["multiplex"] = transport, mux
+	g.addInbound(in)
 	tunnel := g.argoServer()
 	domain := p.ArgoDomainEff
 	if domain == "" {
 		domain = "TRY_CLOUDFLARE_WS（临时隧道）"
 	}
-	fmt.Fprintf(&g.info, "协议：VLESS + WS + TLS（Argo 隧道：cloudflared 回源到本机 18081，类型：%s，隧道域名：%s）\n\n", p.ArgoType, domain)
+	g.infof("协议：VLESS + WS + TLS（Argo 隧道：cloudflared 回源到本机 18081，类型：%s，隧道域名：%s）\n\n", p.ArgoType, domain)
 	server, port := tunnel, 443
 	if p.CDNPreferred != "" {
 		server, port = p.CDNPreferred, p.CDNPort
 	}
-	g.addOutbound("vless-ws-tls", map[string]any{
-		"type": "vless", "tag": p.NodeName + "-vless-ws-tls", "server": server, "server_port": port,
-		"uuid": p.UUID,
-		"tls":  map[string]any{"enabled": true, "server_name": tunnel}, // ws 普通 TLS 不带 utls（reality 才需要）
-		"transport": map[string]any{"type": "ws", "path": wsPath, "headers": map[string]any{"Host": tunnel},
-			"max_early_data": 2560, "early_data_header_name": "Sec-WebSocket-Protocol"},
-		"multiplex": mux,
-	})
-	g.links = append(g.links, fmt.Sprintf("vless://%s@%s:%d?encryption=none&security=tls&sni=%s&type=ws&host=%s&path=%s#%s-vless-ws-tls",
-		p.UUID, linkHost(server), port, tunnel, tunnel, jqURI(wsPath), p.NodeNameEnc))
+	out := withServer(g.outboundBase("vless", "vless-ws-tls"), server, port)
+	out["uuid"] = p.UUID
+	out["tls"] = map[string]any{"enabled": true, "server_name": tunnel} // ws 普通 TLS 不带 utls（reality 才需要）
+	out["transport"] = map[string]any{"type": "ws", "path": wsPath, "headers": map[string]any{"Host": tunnel},
+		"max_early_data": 2560, "early_data_header_name": "Sec-WebSocket-Protocol"}
+	out["multiplex"] = mux
+	g.addOutbound("vless-ws-tls", out)
+	g.addLink("vless", p.UUID, server, port,
+		"encryption=none&security=tls&sni="+tunnel+"&type=ws&host="+tunnel+"&path="+jqURI(wsPath),
+		"vless-ws-tls")
 	if p.CDNPreferred != "" {
-		fmt.Fprintf(&g.info, "  Argo 隧道链接：连接地址 %s:%d（CDN 优选，SNI/Host=隧道域名 %s，类型：%s）\n", p.CDNPreferred, p.CDNPort, tunnel, p.ArgoType)
-		fmt.Fprintf(&g.info, "  注：CDN 优选失效时，把 ws 连接地址改回隧道域名 %s 即可（sb -d 第 4 项可换优选地址或关闭优选）\n\n", tunnel)
+		g.infof("  Argo 隧道链接：连接地址 %s:%d（CDN 优选，SNI/Host=隧道域名 %s，类型：%s）\n", p.CDNPreferred, p.CDNPort, tunnel, p.ArgoType)
+		g.infof("  注：CDN 优选失效时，把 ws 连接地址改回隧道域名 %s 即可（sb -d 第 4 项可换优选地址或关闭优选）\n\n", tunnel)
 	} else {
-		fmt.Fprintf(&g.info, "  Argo 隧道链接：%s:443（类型：%s）\n\n", tunnel, p.ArgoType)
+		g.infof("  Argo 隧道链接：%s:443（类型：%s）\n\n", tunnel, p.ArgoType)
 	}
 	return nil
 }
@@ -495,20 +503,19 @@ func (g *genOut) anytls(pr genProto) error {
 	if !validAnyTLSPaddingScheme(scheme) {
 		scheme = randomAnyTLSPaddingScheme()
 	}
-	g.addInbound(map[string]any{
-		"type": "anytls", "tag": "anytls-reality", "listen": "::", "listen_port": pr.Port,
-		"users":          []any{map[string]any{"password": p.UUID}},
-		"padding_scheme": scheme,
-		"tls":            realityTLS(p.SNI, p.Priv, pr.ShortID, true),
-	})
-	g.addOutbound("anytls-reality", map[string]any{
-		"type": "anytls", "tag": p.NodeName + "-anytls-reality", "server": p.ServerIP,
-		"server_port": pr.LinkPort, "password": p.UUID,
-		"tls": realityTLS(p.SNI, p.Pub, pr.ShortID, false),
-	})
-	g.links = append(g.links, fmt.Sprintf("anytls://%s@%s:%d?security=reality&sni=%s&pbk=%s&sid=%s&fp=chrome#%s-anytls-reality",
-		p.UUID, linkHost(p.ServerIP), pr.LinkPort, p.SNI, p.Pub, pr.ShortID, p.NodeNameEnc))
-	fmt.Fprintf(&g.info, "协议：AnyTLS + Reality\n地址：%s 端口：%d 密码：%s SNI：%s PublicKey：%s ShortId：%s\n\n",
+	in := g.inboundBase("anytls", "anytls-reality", "::", pr.Port)
+	in["users"] = []any{map[string]any{"password": p.UUID}}
+	in["padding_scheme"] = scheme
+	in["tls"] = realityTLS(p.SNI, p.Priv, pr.ShortID, true)
+	g.addInbound(in)
+	out := withServer(g.outboundBase("anytls", "anytls-reality"), p.ServerIP, pr.LinkPort)
+	out["password"] = p.UUID
+	out["tls"] = realityTLS(p.SNI, p.Pub, pr.ShortID, false)
+	g.addOutbound("anytls-reality", out)
+	g.addLink("anytls", p.UUID, p.ServerIP, pr.LinkPort,
+		"security=reality&sni="+p.SNI+"&pbk="+p.Pub+"&sid="+pr.ShortID+"&fp=chrome",
+		"anytls-reality")
+	g.infof("协议：AnyTLS + Reality\n地址：%s 端口：%d 密码：%s SNI：%s PublicKey：%s ShortId：%s\n\n",
 		p.ServerIP, pr.Port, p.UUID, p.SNI, p.Pub, pr.ShortID)
 	return nil
 }
@@ -530,19 +537,16 @@ func jqURI(s string) string {
 
 func (g *genOut) naive(pr genProto) error {
 	p := g.p
-	g.addInbound(map[string]any{
-		"type": "naive", "tag": "naive", "listen": "::", "listen_port": pr.Port,
-		"quic_congestion_control": "bbr",
-		"users":                   []any{map[string]any{"username": p.UUID, "password": p.UUID}},
-		"tls":                     map[string]any{"enabled": true, "certificate_path": p.Cert200, "key_path": p.Key},
-	})
+	in := g.inboundBase("naive", "naive", "::", pr.Port)
+	in["quic_congestion_control"] = "bbr"
+	in["users"] = []any{map[string]any{"username": p.UUID, "password": p.UUID}}
+	in["tls"] = map[string]any{"enabled": true, "certificate_path": p.Cert200, "key_path": p.Key}
+	g.addInbound(in)
 	certLines := splitNonEmpty(strings.ReplaceAll(p.Cert200Content, "\n", ","))
-	mk := func(tag string, quic bool) map[string]any {
-		m := map[string]any{
-			"type": "naive", "tag": tag, "server": p.ServerIP, "server_port": pr.LinkPort,
-			"username": p.UUID, "password": p.UUID,
-			"tls": map[string]any{"enabled": true, "server_name": p.SNI, "certificate": certLines},
-		}
+	mk := func(suffix string, quic bool) map[string]any {
+		m := withServer(g.outboundBase("naive", suffix), p.ServerIP, pr.LinkPort)
+		m["username"], m["password"] = p.UUID, p.UUID
+		m["tls"] = map[string]any{"enabled": true, "server_name": p.SNI, "certificate": certLines}
 		if quic {
 			m["udp_over_tcp"] = false
 			m["quic"] = true
@@ -554,33 +558,30 @@ func (g *genOut) naive(pr genProto) error {
 		return m
 	}
 	g.addOutbound("naive", []any{
-		mk(p.NodeName+"-naive-http2", false), mk(p.NodeName+"-naive-quic", true),
+		mk("naive-http2", false), mk("naive-quic", true),
 	})
 	certURL := jqURI(p.Cert200Content)
-	g.links = append(g.links,
-		fmt.Sprintf("naive+https://%s:%s@%s:%d?uot=1&security=tls&sni=%s&tls_certificate=%s#%s-naive-http2",
-			p.UUID, p.UUID, linkHost(p.ServerIP), pr.LinkPort, p.SNI, certURL, p.NodeNameEnc),
-		fmt.Sprintf("naive+quic://%s:%s@%s:%d?congestion_control=bbr&security=tls&sni=%s&tls_certificate=%s#%s-naive-quic",
-			p.UUID, p.UUID, linkHost(p.ServerIP), pr.LinkPort, p.SNI, certURL, p.NodeNameEnc))
-	fmt.Fprintf(&g.info, "协议：NaiveProxy（TCP http2 + UDP quic 两条链接）\n地址：%s 端口：%d 用户名：%s 密码：%s SNI：%s\n证书：%s（200 天自签，链接里已带 tls_certificate 钉住；到期后重跑 generate-config 刷新，记得带原 --uuid）\n注意：不是所有客户端都支持 naive，v2rayN / Shadowrocket 可用，Clash 系一般不行；sing-box 客户端需要带 cronet 库的构建，官方标准包会报 cronet: library not found\n\n",
+	g.addLink("naive+https", p.UUID+":"+p.UUID, p.ServerIP, pr.LinkPort,
+		"uot=1&security=tls&sni="+p.SNI+"&tls_certificate="+certURL, "naive-http2")
+	g.addLink("naive+quic", p.UUID+":"+p.UUID, p.ServerIP, pr.LinkPort,
+		"congestion_control=bbr&security=tls&sni="+p.SNI+"&tls_certificate="+certURL, "naive-quic")
+	g.infof("协议：NaiveProxy（TCP http2 + UDP quic 两条链接）\n地址：%s 端口：%d 用户名：%s 密码：%s SNI：%s\n证书：%s（200 天自签，链接里已带 tls_certificate 钉住；到期后重跑 generate-config 刷新，记得带原 --uuid）\n注意：不是所有客户端都支持 naive，v2rayN / Shadowrocket 可用，Clash 系一般不行；sing-box 客户端需要带 cronet 库的构建，官方标准包会报 cronet: library not found\n\n",
 		p.ServerIP, pr.Port, p.UUID, p.UUID, p.SNI, p.Cert200)
 	return nil
 }
 
 func (g *genOut) snell(pr genProto) error {
 	p := g.p
-	g.addInbound(map[string]any{
-		"type": "snell", "tag": "snell", "listen": "::", "listen_port": pr.Port,
-		"version": 6, "psk": p.UUID, "mode": "default",
-	})
-	g.addOutbound("snell", map[string]any{
-		"type": "snell", "tag": p.NodeName + "-snell", "server": p.ServerIP,
-		"server_port": pr.LinkPort, "version": 6, "psk": p.UUID, "mode": "default", "reuse": true,
-	})
+	in := g.inboundBase("snell", "snell", "::", pr.Port)
+	in["version"], in["psk"], in["mode"] = 6, p.UUID, "default"
+	g.addInbound(in)
+	out := withServer(g.outboundBase("snell", "snell"), p.ServerIP, pr.LinkPort)
+	out["version"], out["psk"], out["mode"], out["reuse"] = 6, p.UUID, "default", true
+	g.addOutbound("snell", out)
 	b64 := base64.StdEncoding.EncodeToString([]byte(
 		fmt.Sprintf("chacha20-ietf-poly1305:%s@%s:%d", p.UUID, linkHost(p.ServerIP), pr.LinkPort)))
 	g.links = append(g.links, fmt.Sprintf("snell://%s?version=6&mode=default&reuse=1&udp=1#%s-snell", b64, p.NodeNameEnc))
-	fmt.Fprintf(&g.info, "协议：Snell v6（TCP，UDP over TCP 中继）\n地址：%s 端口：%d PSK：%s（mode=default）\n\n",
+	g.infof("协议：Snell v6（TCP，UDP over TCP 中继）\n地址：%s 端口：%d PSK：%s（mode=default）\n\n",
 		p.ServerIP, pr.Port, p.UUID)
 	return nil
 }
@@ -635,8 +636,6 @@ func (w *warpAccount) valid() bool {
 	return err == nil && p > 0 && p <= 65535
 }
 
-func (a *app) warpFile() string { return filepath.Join(a.configDir, ".warp.json") }
-
 func (a *app) loadWarpAccount() *warpAccount {
 	data, err := os.ReadFile(a.warpFile())
 	if err != nil {
@@ -652,7 +651,7 @@ func (a *app) loadWarpAccount() *warpAccount {
 // ensureWarp WARP 开时返回可用账号：存量复用，缺失/损坏/强制时重新注册。
 // 关闭时返回 nil 且不注册不读文件。
 func (a *app) ensureWarp() (*warpAccount, error) {
-	if a.warp != "true" {
+	if !a.warp.or(false) {
 		return nil, nil
 	}
 	if !a.warpForce {
