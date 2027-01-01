@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/ecdh"
 	"encoding/base64"
 	"encoding/hex"
@@ -23,7 +24,7 @@ import (
 // app 核心：版本/默认地址常量、app 状态结构、日志与输出。
 // bash 只剩引导层（下载 agent 后 exec），sb 快捷指令直接指向 agent 二进制。
 
-const scriptVersion = "v7.29"
+const scriptVersion = "v7.30"
 const fallbackVersion = "1.14.11"
 const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
 
@@ -169,7 +170,7 @@ type genCtx struct {
 	configCorruptErr string
 	derivedShortIDs  map[string]string // xtls/anytls 各自 ShortID（config 读回）
 	derivedObfsPass  string            // Hy2 混淆密码（config 读回）
-	derivedWsPath    string            // ws path（config 读回，旧 path 复用不断链）
+	derivedWSPath    string            // ws path（config 读回，旧 path 复用不断链）
 	derivedAnyTLSPad []string          // anytls padding_scheme（config 读回，存量复用不轮换）
 	subscribeToken   string
 	statsSecret      string
@@ -226,7 +227,7 @@ func validateConfigDir(dir string) string {
 	}
 	if bad {
 		fmt.Fprintf(os.Stderr, "[ERROR] CONFIG_DIR=%s 过浅，拒绝使用（卸载会整目录删除）；请用 /etc/sing-box 这类专用目录\n", dir)
-		os.Exit(1)
+		exitNow(1)
 	}
 	return clean
 }
@@ -277,18 +278,31 @@ func (a *app) fixf(format string, args ...any) {
 	a.logLine(a.errOut, fmt.Sprintf("%s修复：%s%s", yellow, fmt.Sprintf(format, args...), nc))
 }
 
+// exitError 致命退出信号（v7.30 error 冒泡）：文案已在抛出点
+// 按原顺序打印完毕，此处只带退出码；runCLI 统一 recover 后
+// 返回该码，recover 处绝不补打输出（防双打/错序）。真 bug 的
+// panic 原样 re-panic（exit 2 + 栈）。fatalf 家族只许在 CLI
+// 主 goroutine 调用（daemon cert 链经 scheduler 窄守卫转
+// os.Exit，见 daemon.go）；新 goroutine 里调用无人 recover。
+type exitError struct{ code int }
+
+func (e exitError) Error() string { return fmt.Sprintf("exit %d", e.code) }
+
+// exitNow 抛出退出信号替代裸 os.Exit：defer 清理（解锁、
+// 暂存目录恢复、证书 tmp 删除）得以执行，退出码不变。
+func exitNow(code int) { panic(exitError{code}) }
+
 // fatalf 致命错误统一退出：errf -> fixf（fix 非空时，
-// 已格式化文本）-> Exit(1)，顺序与原各站点一致。只收编原本
-// 就是这三步、无清理/无夹带输出的站点；需 RemoveAll(genTmp)、
-// 解锁或夹带 check/journal 输出的站点保留手写（genFatal 等），
-// 保清理与输出顺序不变。逻辑层（生成/反推/校验）仍返回
-// error/bool，退出只发生在 CLI 编排层与此统一出口。
+// 已格式化文本）-> exitNow(1)，顺序与原各站点一致。只收编
+// 原本就是这三步、无清理/无夹带输出的站点；需
+// RemoveAll(genTmp)、解锁或夹带 check/journal 输出的站点
+// 保留手写（genFatal 等），保清理与输出顺序不变。
 func (a *app) fatalf(fix, format string, args ...any) {
 	a.errf(format, args...)
 	if fix != "" {
 		a.fixf("%s", fix)
 	}
-	os.Exit(1)
+	exitNow(1)
 }
 
 // dangerf 危险操作影响明示：确认前显示影响范围
@@ -800,6 +814,12 @@ func flagEmoji(cc string) string {
 	return b.String()
 }
 func (a *app) httpGet(url string, timeout time.Duration) string {
+	return a.httpGetCtx(context.Background(), url, timeout)
+}
+
+// httpGetCtx 同 httpGet，另受 ctx 取消（detectCountry 定案后
+// 取消其余在途探测，不白跑满超时）。
+func (a *app) httpGetCtx(ctx context.Context, url string, timeout time.Duration) string {
 	// 禁止 https->http 降级重定向（模板/IP 探测等不得被中间人降到明文）
 	client := &http.Client{Timeout: timeout, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
@@ -810,7 +830,11 @@ func (a *app) httpGet(url string, timeout time.Duration) string {
 		}
 		return nil
 	}}
-	resp, err := client.Get(url)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return ""
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return ""
 	}
@@ -865,10 +889,12 @@ func (a *app) detectCountry() {
 		idx int
 		cc  string
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel() // 定案早退时取消其余在途请求
 	ch := make(chan result, len(urls))
 	for i, url := range urls {
 		go func(idx int, url string) {
-			cc := parsers[idx](a.httpGet(url, 3*time.Second))
+			cc := parsers[idx](a.httpGetCtx(ctx, url, 3*time.Second))
 			if !countryCodeRe.MatchString(cc) {
 				cc = ""
 			}
