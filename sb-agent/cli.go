@@ -1430,7 +1430,7 @@ type lastArgRow struct {
 	always   bool
 }
 
-// lastArgRows 落盘行表：键集须与 lastArgFields 一一对应（refactor_test 守）。
+// lastArgRows 落盘行表：键集须与 lastArgFields 一一对应（cli_test 守）。
 func (a *app) lastArgRows(sip, intent string) []lastArgRow {
 	return []lastArgRow{
 		{"PROTOCOLS", intent, false},
