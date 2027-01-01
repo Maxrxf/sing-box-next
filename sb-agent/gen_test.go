@@ -28,7 +28,7 @@ func testParams() genParams {
 		Hy2Up: 100, Hy2Down: 200, Hy2Hopping: "20000:30000",
 		Hy2RealmURL: "https://realm.hy2.io", Hy2RealmToken: "public",
 		Hy2RealmSTUN: "stun.l.google.com:19302",
-		ArgoEnabled:  true, ArgoType: "temp", CDNPort: 443, VlessDomain: "www.microsoft.com",
+		ArgoEnabled:  true, ArgoType: "temp", CDNPort: 443,
 	}
 }
 
@@ -96,11 +96,10 @@ func TestGenVariants(t *testing.T) {
 	p.Hy2Obfs = "none"
 	p.PinB64, p.PinHex = "", ""
 	p.ArgoEnabled = false
-	p.CDNHost = "cdn.example.com"
-	p.Protocols[3].Enabled = true
+	p.Protocols[3].Enabled = false // ws 只走 Argo，关 Argo 即跳过
 	out := runGenParams(t, p)
 	links, _ := os.ReadFile(filepath.Join(out, "links.txt"))
-	for _, want := range []string{"insecure=1", "allow_insecure=1", "cdn.example.com", "-vless-ws-tls-cdn"} {
+	for _, want := range []string{"insecure=1", "allow_insecure=1"} {
 		if !strings.Contains(string(links), want) {
 			t.Errorf("links missing %s", want)
 		}
@@ -140,7 +139,7 @@ func findOutbound(t *testing.T, out, typ string) map[string]any {
 	return nil
 }
 
-// Argo ws 优选模式：连接地址=优选域名，SNI/Host=隧道域名；自有域名模式不变
+// Argo ws 优选模式：连接地址=优选域名，SNI/Host=隧道域名；关优选地址回隧道域名
 func TestGenArgoWSPreferred(t *testing.T) {
 	p := testParams()
 	p.ArgoDomainEff = "abc-def.trycloudflare.com"
@@ -158,7 +157,7 @@ func TestGenArgoWSPreferred(t *testing.T) {
 	var ws map[string]any
 	client := readJSON(t, filepath.Join(out, "sing-box.json"))
 	for _, ov := range client["outbounds"].([]any) {
-		if o, _ := ov.(map[string]any); strings.HasSuffix(o["tag"].(string), "-vless-ws-tls-argo") {
+		if o, _ := ov.(map[string]any); strings.HasSuffix(o["tag"].(string), "-vless-ws-tls") {
 			ws = o
 		}
 	}
@@ -183,15 +182,21 @@ func TestGenArgoWSPreferred(t *testing.T) {
 		!strings.Contains(string(links), "sni=TRY_CLOUDFLARE_WS") {
 		t.Errorf("preferred ws placeholder link wrong:\n%s", links)
 	}
-	// 自有域名模式：CDN+Argo 双链接，Argo 地址仍隧道域名
+	// 关优选：单链接，地址即隧道域名
 	p = testParams()
 	p.ArgoDomainEff = "abc-def.trycloudflare.com"
-	p.CDNHost = "cdn.example.com"
-	p.VlessDomain = "ws.example.com"
 	out = runGenParams(t, p)
 	links, _ = os.ReadFile(filepath.Join(out, "links.txt"))
-	if !strings.Contains(string(links), "@cdn.example.com:443?") ||
-		!strings.Contains(string(links), "@abc-def.trycloudflare.com:443?") {
-		t.Errorf("own-domain dual ws links wrong:\n%s", links)
+	if !strings.Contains(string(links), "@abc-def.trycloudflare.com:443?") ||
+		strings.Contains(string(links), "-vless-ws-tls-") {
+		t.Errorf("argo-only ws link wrong:\n%s", links)
+	}
+	cfg := readJSON(t, filepath.Join(out, "config.json"))
+	for _, iv := range cfg["inbounds"].([]any) {
+		if in, _ := iv.(map[string]any); in["tag"] == "vless-ws-tls" {
+			if in["listen"] != "127.0.0.1" {
+				t.Errorf("ws inbound listen = %v, want loopback only", in["listen"])
+			}
+		}
 	}
 }
