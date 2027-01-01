@@ -60,7 +60,7 @@ type genParams struct {
 	CDNPort         int
 	CDNPreferred    string   // Argo ws 连接地址优选（SNI/Host 仍隧道域名）；空=地址即隧道域名
 	AnyTLSPadding   []string // anytls padding_scheme（存量读回复用，空/非法=随机生成温和方案）
-	WsPath          string   // ws path（/xxx-vless，独立随机串不含 UUID；空=生成时随机）
+	WSPath          string   // ws path（/xxx-vless，独立随机串不含 UUID；空=生成时随机）
 	// 阶段 4：模板注入 / info 全文 / 服务端 config 组装
 	TemplateFile string
 	StatsEnabled bool
@@ -131,8 +131,8 @@ func generate(p *genParams, dir string) error {
 			return fmt.Errorf("%s 需要证书 pin（PinB64/PinHex 为空），拒绝生成 insecure 客户端配置", pr.Name)
 		}
 	}
-	if p.WsPath != "" && !validWsPath(p.WsPath) {
-		return fmt.Errorf("WsPath 格式非法（须 /xxx-vless）：%s", p.WsPath)
+	if p.WSPath != "" && !validWSPath(p.WSPath) {
+		return fmt.Errorf("WSPath 格式非法（须 /xxx-vless）：%s", p.WSPath)
 	}
 	g := &genOut{p: p, dir: dir, outbounds: map[string][]any{}}
 	for _, pr := range p.Protocols {
@@ -345,7 +345,7 @@ func (g *genOut) ws() error {
 	p := g.p
 	// ws 只留 Argo：入站听回环 18081，cloudflared 回源；连接地址默认 CDN 优选
 	// （SNI/Host=隧道域名），--cdn off 时地址即隧道域名
-	wsPath := p.WsPath
+	wsPath := p.WSPath
 	if wsPath == "" {
 		wsPath = "/" + randHex(16) + "-vless" // 独立随机串，不含 UUID
 	}
