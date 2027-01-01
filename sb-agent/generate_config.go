@@ -1,8 +1,5 @@
 package main
 
-// 生成编排：generate-config 全流程（凭证/证书准备、事务暂存、check 后原子提交）。
-// 核心产物由 inbound.go 等逻辑在进程内直接生成。
-
 import (
 	"crypto/rand"
 	"encoding/base64"
@@ -18,6 +15,9 @@ import (
 	"strings"
 	"time"
 )
+
+// 生成编排：generate-config 全流程（凭证/证书准备、事务暂存、check 后原子提交）。
+// 核心产物由 inbound.go 等逻辑在进程内直接生成。
 
 func (a *app) prepareRealityKeys() {
 	if !a.protosInclude("xtls-reality") && !a.protosInclude("anytls-reality") {
@@ -222,7 +222,7 @@ func (a *app) installTmpFile600(name, dst string) bool {
 // 凭据却已轮换，订阅链接/证书与运行配置对不上。现在这些副作用
 // 先落 genTmp/stage（镜像 configDir 布局的暂存目录）：
 // detectArgoType/prepareCerts/prepareClientTemplate 以暂存目录为
-// configDir 调用，复用 cert.go 既有逻辑（ensureCert/
+// configDir 调用，复用 system.go 既有逻辑（ensureCert/
 // ensureCert200 的验新证、detectArgoType 的模式判定）但写只进
 // 暂存；暂存预置现有 cert/模板缓存/.argo-token，使"复用现有
 // 证书、缓存命中、切模式删旧 token"等判定与直写时一致。
