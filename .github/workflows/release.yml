@@ -20,11 +20,11 @@ jobs:
 
       - name: 核对 tag 与源码版本一致
         run: |
-          script_ver=$(sed -n 's/^const scriptVersion = "\(v[0-9][0-9.]*\)".*/\1/p' sb-agent/cli.go | head -1)
-          agent_ver=$(sed -n 's/^const version = "sb-agent \(v[0-9][0-9.]*\)".*/\1/p' sb-agent/main.go | head -1)
+          script_ver=$(sed -n 's/^const scriptVersion = "\(v[0-9][0-9.]*\)".*/\1/p' sb-agent/app.go | head -1)
+          agent_ver=$(sed -n 's/^const version = "sb-agent \(v[0-9][0-9.]*\)".*/\1/p' sb-agent/daemon.go | head -1)
           echo "tag=${GITHUB_REF_NAME} script=${script_ver} agent=${agent_ver}"
           if [ -z "$script_ver" ] || [ -z "$agent_ver" ]; then
-            echo "::error::版本解析失败，检查 sb-agent/cli.go scriptVersion 与 main.go version"
+            echo "::error::版本解析失败，检查 sb-agent/app.go scriptVersion 与 daemon.go version"
             exit 1
           fi
           if [ "$GITHUB_REF_NAME" != "$script_ver" ]; then
