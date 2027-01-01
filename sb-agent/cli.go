@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-const scriptVersion = "v7.13"
+const scriptVersion = "v7.14"
 const fallbackVersion = "1.14.11"
 const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
 const defaultAgentURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sb-agent-linux-{arch}"
@@ -325,28 +325,13 @@ func protoIndex(name string) int {
 }
 func isSupported(name string) bool { return protoIndex(name) >= 0 }
 
-var protoAliases = map[string]string{
-	"xtls": "xtls-reality", "vless-reality": "xtls-reality", "xtls+reality": "xtls-reality",
-	"hy2": "hysteria2", "vless-ws": "vless-ws-tls", "vless+ws+tls": "vless-ws-tls",
-	"anytls": "anytls-reality", "anytls+reality": "anytls-reality", "snell-v6": "snell",
-}
-
-func normalizeProtocol(s string) string {
-	if len(s) == 1 {
-		for i, l := range protoLetters {
-			if l == s {
-				return protoNames[i]
-			}
-		}
-	}
-	if canon, ok := protoAliases[s]; ok {
-		return canon
-	}
-	return s
-}
+// 协议选择输入只接受字母：a=全选，b-h 组合如 bcdf。
+// 全名/别名不再解析（展示文案仍保留全名+字母保可读性）；
+// 内部 a.protocols 仍存全名逗号串（配置反推/生成用）。
+const protoLetterHint = "a=全选 b=xtls-reality c=hysteria2 d=tuic e=vless-ws-tls f=anytls-reality g=naive h=snell"
 
 func lettersToProtocols(input string) (string, bool) {
-	input = strings.ReplaceAll(input, " ", "")
+	input = strings.TrimSpace(input)
 	if input == "" {
 		return "", false
 	}
@@ -354,27 +339,14 @@ func lettersToProtocols(input string) (string, bool) {
 		return defaultProtocols(), true
 	}
 	var out []string
-	seen := map[string]bool{}
-	add := func(name string) bool {
-		if !isSupported(name) || seen[name] {
-			return false
-		}
-		seen[name] = true
-		out = append(out, name)
-		return true
-	}
-	if strings.Trim(input, "bcdefgh") == "" {
-		for _, ch := range input {
-			if !add(normalizeProtocol(string(ch))) {
-				return "", false
-			}
-		}
-		return strings.Join(out, ","), true
-	}
-	for _, r := range strings.Split(input, ",") {
-		if !add(normalizeProtocol(r)) {
+	seen := map[byte]bool{}
+	for i := 0; i < len(input); i++ {
+		ch := input[i]
+		if ch < 'b' || ch > 'h' || seen[ch] {
 			return "", false
 		}
+		seen[ch] = true
+		out = append(out, protoNames[ch-'b'])
 	}
 	return strings.Join(out, ","), true
 }
@@ -392,6 +364,8 @@ func protocolsToLetters(list string) string {
 	return b.String()
 }
 
+// validateProtocols 校验内部全名串（输入边界已把字母转全名，
+// 配置反推亦为全名）；此处不再接受全名/别名形式的用户输入。
 func (a *app) validateProtocols(list string) {
 	if strings.TrimSpace(list) == "a" {
 		list = defaultProtocols()
@@ -399,11 +373,10 @@ func (a *app) validateProtocols(list string) {
 	}
 	a.protosArr = nil
 	for _, p := range strings.Split(list, ",") {
-		norm := normalizeProtocol(p)
-		if isSupported(norm) {
-			a.protosArr = append(a.protosArr, norm)
+		if isSupported(p) {
+			a.protosArr = append(a.protosArr, p)
 		} else {
-			a.errf("不支持的协议：%s（只留：xtls-reality / hysteria2 / tuic / vless-ws-tls / anytls-reality / naive / snell）", p)
+			a.errf("不支持的协议：%s（协议选择只接受字母：%s，如 --protocols bcdf）", p, protoLetterHint)
 			os.Exit(1)
 		}
 	}
@@ -424,7 +397,7 @@ func (a *app) protosInclude(name string) bool {
 func portsFor(list string, table []int) string {
 	var out []string
 	for _, p := range strings.Split(list, ",") {
-		i := protoIndex(normalizeProtocol(p))
+		i := protoIndex(p)
 		if i < 0 {
 			i = 0
 		}
@@ -440,7 +413,7 @@ func remapPortsFor(oldList, oldPorts, newList string) string {
 	for _, p := range strings.Split(newList, ",") {
 		found := ""
 		for j, o := range olds {
-			if normalizeProtocol(o) == normalizeProtocol(p) && j < len(ops) {
+			if o == p && j < len(ops) {
 				found = ops[j]
 				break
 			}
@@ -462,7 +435,10 @@ func portsListValid(list, protos string) bool {
 	}
 	eff := make([]int, len(parr))
 	for i, p := range parr {
-		name := normalizeProtocol(p)
+		name := p
+		if !isSupported(name) {
+			return false
+		}
 		portStr := ""
 		if i < len(ports) {
 			portStr = ports[i]
@@ -490,8 +466,8 @@ func portsListValid(list, protos string) bool {
 			if eff[i] != eff[j] {
 				continue
 			}
-			t1 := protoTransports[protoIndex(normalizeProtocol(parr[i]))]
-			t2 := protoTransports[protoIndex(normalizeProtocol(parr[j]))]
+			t1 := protoTransports[protoIndex(parr[i])]
+			t2 := protoTransports[protoIndex(parr[j])]
 			if t1 == "both" || t2 == "both" || t1 == t2 {
 				return false
 			}
