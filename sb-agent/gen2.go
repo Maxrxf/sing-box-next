@@ -211,7 +211,7 @@ func (g *genOut) mergeClientConfig() error {
 func (g *genOut) assembleServerConfig() error {
 	inbounds := g.inbounds
 	root := jObj{
-		{"log", jObj{{"level", "info"}, {"timestamp", true}}},
+		{"log", jObj{{"level", "warn"}, {"timestamp", true}}},
 		{"inbounds", inbounds},
 		{"outbounds", []any{jObj{{"type", "direct"}, {"tag", "direct"}}}},
 	}
