@@ -1,29 +1,28 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"crypto/ecdh"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
-	"unicode"
 )
 
 // app 核心：版本/默认地址常量、app 状态结构、日志与输出。
 // bash 只剩引导层（下载 agent 后 exec），sb 快捷指令直接指向 agent 二进制。
 
-const scriptVersion = "v7.42"
+const scriptVersion = "v7.43"
 const fallbackVersion = "1.14.11"
 
 // defaultTemplateURL var 仅供测试改指假仓库，生产恒默认。
@@ -145,7 +144,7 @@ type runtimeState struct {
 	initdDir                string
 	runDir                  string
 	prog                    string
-	in                      *bufio.Reader
+	in                      *lineReader
 	inputErrs               int  // 连续输入错误计数，达 5 退出，正确输入重置
 	nodesFull               bool // sb -n --full 显示参数明细
 	portMapCanon            bool // PORT_MAP 已按当前协议序重排（防 derive 重复重排）
@@ -246,13 +245,29 @@ func newApp() *app {
 			initdDir:   envOr("SB_INITD_DIR", "/etc/init.d"),
 			runDir:     envOr("SB_RUN_DIR", "/run"),
 			prog:       os.Args[0],
-			in:         bufio.NewReader(os.Stdin),
+			in:         newLineReader(os.Stdin),
 			out:        os.Stdout,
 			errOut:     os.Stderr,
 		},
 	}
 	a.applySettingDefaults() // 参数环境/默认值由 settingDefs 单表派生
 	return a
+}
+
+// daemonLogMu 守护日志行原子性（原 log 包的互斥语义）。
+var daemonLogMu sync.Mutex
+
+// daemonLogf 守护日志：与 CLI 共用 fmt+time 一套输出（原 log 包
+// 默认格式「日期 时间 消息」到 stderr），不再直引 log 包。
+func daemonLogf(format string, args ...any) {
+	daemonLogMu.Lock()
+	fmt.Fprintf(os.Stderr, "%s %s\n", time.Now().Format("2006/01/02 15:04:05"), fmt.Sprintf(format, args...))
+	daemonLogMu.Unlock()
+}
+
+func daemonLogFatalf(format string, args ...any) {
+	daemonLogf(format, args...)
+	os.Exit(1)
 }
 
 func (a *app) logLine(w io.Writer, s string) {
@@ -406,7 +421,7 @@ func lettersToProtocols(input string) (string, bool) {
 		seen[ch] = true
 		idx = append(idx, int(ch-lo))
 	}
-	sort.Ints(idx) // 归一化为协议表顺序，节点/端口列表顺序与输入顺序无关
+	insertionSort(idx, func(x, y int) bool { return x < y }) // 归一化为协议表顺序，节点/端口列表顺序与输入顺序无关
 	out := make([]string, len(idx))
 	for i, j := range idx {
 		out[i] = protoDefs[j].name
@@ -449,20 +464,36 @@ func (a *app) validateProtocols(list string) {
 func hasProto(list, name string) bool {
 	return strings.Contains(","+list+",", ","+name+",")
 }
-func (a *app) protosInclude(name string) bool {
-	for _, p := range a.protosArr {
-		if p == name {
-			return true
+
+// insertionSort 小切片插入排序（稳定）：协议/备份/统计行数都极小，
+// 免 slices.SortFunc 泛型 pdqsort 每类型实例化数 KB 体积；
+// 大切片排序仍用 slices.Sort（assemble 键序、备份）。
+func insertionSort[T any](s []T, less func(x, y T) bool) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && less(s[j], s[j-1]); j-- {
+			s[j], s[j-1] = s[j-1], s[j]
 		}
 	}
-	return false
+}
+
+func (a *app) protosInclude(name string) bool {
+	return slices.Contains(a.protosArr, name)
+}
+
+// parseIP 全仓唯一 IP 解析入口（net/netip）：拒 zone 形态
+// （fe80::1%eth0 旧 net.ParseIP 不认，存量值不会带 zone）；
+// 4in6（::ffff:1.2.3.4）与旧 ParseIP 一样接受，调用方需旧
+// String/To4 语义时用 Unmap 归一。
+func parseIP(s string) (netip.Addr, bool) {
+	ip, err := netip.ParseAddr(s)
+	return ip, err == nil && ip.Zone() == ""
 }
 
 // 入口字段校验：域名/IP/UUID/short_id/协议列表等，防注入与坏值落盘。
 
 // ---------- 入口字段校验 helpers ----------
 func hasControl(s string) bool {
-	return strings.ContainsFunc(s, func(r rune) bool { return unicode.IsControl(r) })
+	return strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || (r >= 0x7f && r <= 0x9f) })
 }
 
 // validDomainName 严格域名：标签字母数字/连字符、不以连字符起止、含点、TLD 字母
@@ -499,7 +530,7 @@ func validDomainName(s string) bool {
 
 func validHostOrIP(s string) bool {
 	s = strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
-	if ip := net.ParseIP(s); ip != nil {
+	if _, ok := parseIP(s); ok {
 		return true
 	}
 	if strings.Contains(s, ":") {
@@ -590,13 +621,8 @@ func sameProtoSet(a, b string) bool {
 }
 
 func removeProto(list, name string) string {
-	var out []string
-	for _, p := range strings.Split(list, ",") {
-		if p != name {
-			out = append(out, p)
-		}
-	}
-	return strings.Join(out, ",")
+	return strings.Join(slices.DeleteFunc(strings.Split(list, ","),
+		func(p string) bool { return p == name }), ",")
 }
 
 // 端口推算：CF443 默认端口、协议增删时端口重映射、NAT port-map、CDN 优选解析。
