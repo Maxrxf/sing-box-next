@@ -58,6 +58,7 @@ type genParams struct {
 	StatsEnabled bool
 	StatsSecret  string
 	StatsPort    int
+	Warp         *warpAccount // 非空注入 wireguard endpoint + 远程规则集分流
 	Info         *genInfo
 }
 
