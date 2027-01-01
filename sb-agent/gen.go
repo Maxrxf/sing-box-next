@@ -191,9 +191,8 @@ func (g *genOut) xtls(pr genProto) error {
 	p := g.p
 	g.addInbound(map[string]any{
 		"type": "vless", "tag": "xtls-reality", "listen": "::", "listen_port": pr.Port,
-		"tcp_fast_open": true,
-		"users":         []any{map[string]any{"uuid": p.UUID, "flow": "xtls-rprx-vision"}},
-		"tls":           realityTLS(p.SNI, p.Priv, pr.ShortID, true),
+		"users": []any{map[string]any{"uuid": p.UUID, "flow": "xtls-rprx-vision"}},
+		"tls":   realityTLS(p.SNI, p.Priv, pr.ShortID, true),
 	})
 	g.addOutbound("xtls-reality", map[string]any{
 		"type": "vless", "tag": p.NodeName + "-xtls-reality", "server": p.ServerIP,
@@ -485,7 +484,6 @@ func (g *genOut) anytls(pr genProto) error {
 	}
 	g.addInbound(map[string]any{
 		"type": "anytls", "tag": "anytls-reality", "listen": "::", "listen_port": pr.Port,
-		"tcp_fast_open":  true,
 		"users":          []any{map[string]any{"password": p.UUID}},
 		"padding_scheme": scheme,
 		"tls":            realityTLS(p.SNI, p.Priv, pr.ShortID, true),
@@ -521,9 +519,9 @@ func (g *genOut) naive(pr genProto) error {
 	p := g.p
 	g.addInbound(map[string]any{
 		"type": "naive", "tag": "naive", "listen": "::", "listen_port": pr.Port,
-		"tcp_fast_open": true, "quic_congestion_control": "bbr",
-		"users": []any{map[string]any{"username": p.UUID, "password": p.UUID}},
-		"tls":   map[string]any{"enabled": true, "certificate_path": p.Cert200, "key_path": p.Key},
+		"quic_congestion_control": "bbr",
+		"users":                   []any{map[string]any{"username": p.UUID, "password": p.UUID}},
+		"tls":                     map[string]any{"enabled": true, "certificate_path": p.Cert200, "key_path": p.Key},
 	})
 	certLines := splitNonEmpty(strings.ReplaceAll(p.Cert200Content, "\n", ","))
 	mk := func(tag string, quic bool) map[string]any {
@@ -560,7 +558,7 @@ func (g *genOut) snell(pr genProto) error {
 	p := g.p
 	g.addInbound(map[string]any{
 		"type": "snell", "tag": "snell", "listen": "::", "listen_port": pr.Port,
-		"tcp_fast_open": true, "version": 6, "psk": p.UUID, "mode": "default",
+		"version": 6, "psk": p.UUID, "mode": "default",
 	})
 	g.addOutbound("snell", map[string]any{
 		"type": "snell", "tag": p.NodeName + "-snell", "server": p.ServerIP,
