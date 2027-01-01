@@ -16,7 +16,6 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
-	"os/exec"
 	"os/signal"
 	"regexp"
 	"runtime"
@@ -59,7 +58,7 @@ import (
 //     计数清零。固定隧道（域名非 trycloudflare.com）不自愈；cloudflared
 //     metrics 无响应（隧道被手动停/进程不在）时不自愈，避免违背 sb -a。
 
-const agentVersion = "sb-agent v2.0.26"
+const agentVersion = "sb-agent v2.0.27"
 
 // daemon 守护进程全部状态：flag 参数（paths 内嵌 configDir 与
 // 全部固定路径）+ 运行时缓存/限流/待办。单进程单实例，main 构造
@@ -510,7 +509,7 @@ func rotateLogFile(path string) {
 	// 搬运轮转期间新追加的内容，避免截断时丢掉。追加量再大也
 	// 分块搬；中途失败 written 不前进，下面的 Truncate 会把
 	// 已搬的半截一并切掉（与原整段搬失败语义一致）。
-	for {
+	for rounds := 0; rounds < 16; rounds++ { // 追加搬运上限，日志洪泛不饿死调度器
 		cur, err := f.Stat()
 		if err != nil || cur.Size() <= size {
 			break
@@ -523,6 +522,7 @@ func rotateLogFile(path string) {
 		size = cur.Size()
 	}
 	if err := f.Truncate(written); err != nil {
+		log.Printf("日志轮转截断失败 %s：%v", path, err)
 		return
 	}
 	log.Printf("日志轮转：%s %d -> %d 字节", path, info.Size(), written)
@@ -596,9 +596,7 @@ func runRestartCmd(cmdStr string) error {
 	if len(parts) == 0 {
 		return fmt.Errorf("empty restart command")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, parts[0], parts[1:]...).CombinedOutput()
+	out, err := cmdCombined(60*time.Second, parts[0], parts[1:]...)
 	if err != nil {
 		return fmt.Errorf("%s: %v: %s", strings.Join(parts, " "), err, strings.TrimSpace(string(out)))
 	}
