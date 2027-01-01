@@ -90,6 +90,12 @@ func TestWarpInjectServerConfig(t *testing.T) {
 	if strings.Contains(s, "download_detour") {
 		t.Fatalf("download_detour 已弃用不应再生成:\n%s", s)
 	}
+	// allowed_ips 必须显式双栈：省略默认双栈是 1.15 才有，
+	// 1.14 check 报 missing allowed ips for peer 0
+	if !strings.Contains(s, `"allowed_ips"`) ||
+		!strings.Contains(s, `"0.0.0.0/0"`) || !strings.Contains(s, `"::/0"`) {
+		t.Fatalf("allowed_ips 应显式双栈生成:\n%s", s)
+	}
 	// tag 数组一条定义 8 个规则集，update_interval 省略（默认 1d）
 	if strings.Contains(s, "update_interval") || strings.Count(s, `"type": "remote"`) != 1 {
 		t.Fatalf("规则集应为 tag 数组单条定义且无 update_interval:\n%s", s)
