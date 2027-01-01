@@ -380,7 +380,7 @@ func TestAudit2RealmRandomAndPinRequired(t *testing.T) {
 }
 
 // ws: path 独立随机不含 UUID、去 fp/utls；reality 保留 fp
-func TestAudit2WsPathAndNoUtls(t *testing.T) {
+func TestAudit2WSPathAndNoUtls(t *testing.T) {
 	p := testParams()
 	out := runGenParams(t, p)
 	links, _ := os.ReadFile(filepath.Join(out, "links.txt"))
@@ -408,7 +408,7 @@ func TestAudit2WsPathAndNoUtls(t *testing.T) {
 		t.Errorf("utls count=%d want 2 (xtls+anytls only)", n)
 	}
 	// 指定旧 path 复用
-	p.WsPath = "/legacy123-vless"
+	p.WSPath = "/legacy123-vless"
 	out = runGenParams(t, p)
 	links, _ = os.ReadFile(filepath.Join(out, "links.txt"))
 	if !strings.Contains(string(links), "path=%2Flegacy123-vless") {
