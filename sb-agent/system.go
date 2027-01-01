@@ -3,15 +3,19 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -84,7 +88,7 @@ func cmdOK(name string, args ...string) bool {
 }
 
 // cmdCombined 合并 stdout+stderr 捕获：超时 + 1MB 上限（check/
-// status/openssl/重启命令等裸 exec 统一走这里，不无界不挂死）。
+// status/重启命令等裸 exec 统一走这里，不无界不挂死）。
 func cmdCombined(timeout time.Duration, name string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -340,31 +344,32 @@ func isMusl() bool {
 	return strings.Contains(strings.ToLower(string(out)), "musl")
 }
 
-// installDeps 装 curl/openssl 等依赖，返回是否就绪：包管理失败但
-// 两者已在 PATH 里算就绪；都没有则上报失败，调用方聚合进退出码，
+// installDeps 装 curl/ca-certificates 等依赖（证书 Go 原生生成，
+// 不再依赖 openssl），返回是否就绪：包管理失败但 curl 已在 PATH
+// 里算就绪；没有则上报失败，调用方聚合进退出码，
 // 不再只警告后结尾报完成。
 func (a *app) installDeps() bool {
 	var err error
 	switch a.pkg {
 	case "deb":
 		runCmd("apt-get", "update", "-qq")
-		err = runCmd("apt-get", "install", "-y", "-qq", "curl", "openssl", "ca-certificates")
+		err = runCmd("apt-get", "install", "-y", "-qq", "curl", "ca-certificates")
 	case "rpm":
-		if err = runCmd("dnf", "install", "-y", "-q", "curl", "openssl", "ca-certificates"); err != nil {
-			err = runCmd("yum", "install", "-y", "-q", "curl", "openssl", "ca-certificates")
+		if err = runCmd("dnf", "install", "-y", "-q", "curl", "ca-certificates"); err != nil {
+			err = runCmd("yum", "install", "-y", "-q", "curl", "ca-certificates")
 		}
 	case "apk":
-		err = runCmd("apk", "add", "--no-cache", "bash", "curl", "openssl", "ca-certificates", "openrc")
+		err = runCmd("apk", "add", "--no-cache", "bash", "curl", "ca-certificates", "openrc")
 	case "arch":
-		err = runCmd("pacman", "-Sy", "--noconfirm", "curl", "openssl", "ca-certificates")
+		err = runCmd("pacman", "-Sy", "--noconfirm", "curl", "ca-certificates")
 	default:
-		a.warnf("未知包管理器，请手动确保 curl / openssl 已安装")
-		err = os.ErrNotExist // 只认 PATH 里真有 curl/openssl
+		a.warnf("未知包管理器，请手动确保 curl 已安装")
+		err = os.ErrNotExist // 只认 PATH 里真有 curl
 	}
-	if err == nil || (lookPath("curl") && lookPath("openssl")) {
+	if err == nil || lookPath("curl") {
 		return true
 	}
-	a.warnf("依赖安装失败，curl/openssl 未就绪（证书生成可能失败）")
+	a.warnf("依赖安装失败，curl 未就绪")
 	return false
 }
 
@@ -843,30 +848,64 @@ func certMatchesSNI(c *x509.Certificate, sni string) bool {
 // certFatal 证书生成/配对失败即中止（签名保持兼容，沿用本代码库
 // errf+fixf+Exit(1) 机制，不让坏证书流进配置生成）。
 func (a *app) certFatal(what string, err error) {
-	a.fatalf(fmt.Sprintf("确认 openssl 已安装且 %s/cert 可写（sb -d 或重跑 install 会装依赖），删掉 %s/cert 下残缺的 cert.pem/key.pem/cert_200.pem 后重跑 generate-config", a.configDir, a.configDir), "%s：%v", what, err)
+	a.fatalf(fmt.Sprintf("确认 %s/cert 可写，删掉 %s/cert 下残缺的 cert.pem/key.pem/cert_200.pem 后重跑 generate-config", a.configDir, a.configDir), "%s：%v", what, err)
 }
 
 func (a *app) certSNI() string {
 	sni := strOr(a.sni, defaultSNI)
 	if !headCharsetOK(sni, ".-", -1) {
-		a.certFatal("SNI 含非法字符，拒绝拼进 openssl 参数", fmt.Errorf("%q", sni))
+		a.certFatal("SNI 含非法字符，拒绝签进证书", fmt.Errorf("%q", sni))
 	}
 	return sni
 }
 
-// runOpenssl 跑 openssl 并把失败输出带回（不吞错）。
-// 30s 超时：daemon cert 重签在调度器串行任务里跑，openssl
-// 挂死不能拖死整个调度器（统计/watcher/自愈全停摆）。
-func runOpenssl(args ...string) error {
-	out, err := cmdCombined(30*time.Second, "openssl", args...)
+// selfSignedPEM Go 原生自签证书（crypto/x509 已被 tls 拉入，不增
+// 体积，删 openssl 外部依赖）：CN 与唯一 SAN 都是 sni（旧 openssl
+// 主证书只有 CN，补 SAN 后 pin/校验口径不变），总有效期恰 days 天
+// （NotBefore 回拨 1 分钟容时钟偏差，cert_200 不超 200 天上限）。
+func selfSignedPEM(sni string, key crypto.Signer, days int) ([]byte, error) {
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	if err != nil {
-		msg := strings.TrimSpace(string(out))
-		if len(msg) > 300 {
-			msg = msg[:300]
-		}
-		return fmt.Errorf("openssl %s 失败：%v %s", strings.Join(args[:1], " "), err, msg)
+		return nil, err
 	}
-	return nil
+	now := time.Now().Add(-time.Minute).Truncate(time.Second)
+	tpl := &x509.Certificate{
+		SerialNumber: serial.Add(serial, big.NewInt(1)),
+		Subject:      pkix.Name{CommonName: sni},
+		DNSNames:     []string{sni},
+		NotBefore:    now,
+		NotAfter:     now.Add(time.Duration(days) * 24 * time.Hour),
+		// IsCA+CertSign 与旧 openssl req -x509 默认一致：钉整证的
+		// 客户端（naive）把自签证当信任锚验链，无 CA 标记会被拒。
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, key.Public(), key)
+	if err != nil {
+		return nil, err
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), nil
+}
+
+// parsePrivateKeyPEM 解析存量私钥（PKCS#8/PKCS#1/EC，openssl 与
+// Go 生成的都认），供 cert_200 用同一把 key 重签。
+func parsePrivateKeyPEM(data []byte) (crypto.Signer, error) {
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return nil, fmt.Errorf("私钥不是 PEM")
+	}
+	if k, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
+		if signer, ok := k.(crypto.Signer); ok {
+			return signer, nil
+		}
+		return nil, fmt.Errorf("私钥类型不支持签名")
+	}
+	if k, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
+		return k, nil
+	}
+	return x509.ParseECPrivateKey(block.Bytes)
 }
 
 func (a *app) ensureCert() (string, string) {
@@ -887,20 +926,22 @@ func (a *app) ensureCert() (string, string) {
 		tmpCert, tmpKey := atomicTmpPath(cert), atomicTmpPath(key)
 		defer os.Remove(tmpCert)
 		defer os.Remove(tmpKey)
-		// 预建 O_EXCL 占位：openssl -out/-keyout 只截断已有普通
-		// 文件，不跟随预置 symlink 写到别处。
-		if err := precreateTmpFile(tmpCert); err != nil {
-			a.certFatal("创建证书临时文件失败", err)
+		keyObj, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			a.certFatal("生成证书私钥失败", err)
 		}
-		if err := precreateTmpFile(tmpKey); err != nil {
-			a.certFatal("创建私钥临时文件失败", err)
-		}
-		if err := runOpenssl("req", "-x509", "-newkey", "rsa:2048", "-keyout", tmpKey, "-out", tmpCert,
-			"-days", "3650", "-nodes", "-subj", "/CN="+sni); err != nil {
+		certPEM, err := selfSignedPEM(sni, keyObj, 3650)
+		if err != nil {
 			a.certFatal("生成自签证书失败", err)
 		}
-		os.Chmod(tmpKey, 0o600)
-		os.Chmod(tmpCert, 0o644)
+		keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY",
+			Bytes: x509.MarshalPKCS1PrivateKey(keyObj)})
+		if err := writeFileAtomicSys(tmpKey, keyPEM, 0o600); err != nil {
+			a.certFatal("创建私钥临时文件失败", err)
+		}
+		if err := writeFileAtomicSys(tmpCert, certPEM, 0o644); err != nil {
+			a.certFatal("创建证书临时文件失败", err)
+		}
 		if _, err := tls.LoadX509KeyPair(tmpCert, tmpKey); err != nil {
 			a.certFatal("新生成的证书与私钥不配对，已中止（旧证书未动）", err)
 		}
@@ -921,16 +962,6 @@ func (a *app) ensureCert() (string, string) {
 		a.certFatal("证书与私钥不配对或缺失，已中止生成", err)
 	}
 	return cert, key
-}
-
-// precreateTmpFile O_EXCL 预建随机 tmp 占位（600），供 openssl
-// 等外部工具截断写入，避免跟随预置 symlink。
-func precreateTmpFile(path string) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
-	if err != nil {
-		return err
-	}
-	return f.Close()
 }
 
 // cert200Reusable cert_200 能否原样复用（生成流程与守护临期重签
@@ -962,19 +993,23 @@ func (a *app) ensureCert200() string {
 	sni := a.certSNI()
 	if !cert200Reusable(cert200, key, sni) {
 		a.ensureDirs()
-		if _, err := os.Stat(key); err != nil {
+		keyData, err := os.ReadFile(key)
+		if err != nil {
 			a.certFatal("Naive 200 天证书需要已有私钥 "+key+"，但它不存在（先生成主证书）", err)
+		}
+		keyObj, err := parsePrivateKeyPEM(keyData)
+		if err != nil {
+			a.certFatal("Naive 200 天证书私钥不可解析", err)
+		}
+		certPEM, err := selfSignedPEM(sni, keyObj, 200)
+		if err != nil {
+			a.certFatal("生成 Naive 200 天证书失败", err)
 		}
 		tmpCert := atomicTmpPath(cert200)
 		defer os.Remove(tmpCert)
-		if err := precreateTmpFile(tmpCert); err != nil {
+		if err := writeFileAtomicSys(tmpCert, certPEM, 0o644); err != nil {
 			a.certFatal("创建 Naive 证书临时文件失败", err)
 		}
-		if err := runOpenssl("req", "-x509", "-new", "-key", key, "-out", tmpCert,
-			"-days", "200", "-nodes", "-subj", "/CN="+sni, "-addext", "subjectAltName=DNS:"+sni); err != nil {
-			a.certFatal("生成 Naive 200 天证书失败", err)
-		}
-		os.Chmod(tmpCert, 0o644)
 		// 落盘前按守护复用判据全验（配对/SNI/有效期），不过不替换旧证
 		if !cert200Reusable(tmpCert, key, sni) {
 			a.certFatal("新生成的 Naive 证书校验不通过（配对/SNI/有效期），已中止（旧证书未动）", fmt.Errorf("cert_200 与 key/SNI %s 不符或有效期异常", sni))
