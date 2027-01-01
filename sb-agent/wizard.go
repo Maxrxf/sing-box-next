@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -139,15 +141,25 @@ func (a *app) customInstall() {
 			seq := 0
 			seen := map[int]string{}
 			var maps []string
-			for _, proto := range strings.Split(a.protocols, ",") {
+			// 去重键须是实际内网端口（手动端口优先），不是默认端口：
+			// 手动改端口后同内网端口共用外网、不同内网不被迫共用。
+			manualArr := strings.Split(a.ports, ",")
+			for i, proto := range strings.Split(a.protocols, ",") {
+				internal := cfPortOf(proto)
+				if i < len(manualArr) && manualArr[i] != "" {
+					internal, _ = strconv.Atoi(manualArr[i])
+				}
 				if proto == "vless-ws-tls" {
 					maps = append(maps, "")
-				} else if v, ok := seen[cfPortOf(proto)]; ok {
+				} else if v, ok := seen[internal]; ok {
 					maps = append(maps, v)
+				} else if extBase+seq > 65535 {
+					a.println("外网映射端口超出 65535，请换更小的起始端口后重跑向导。")
+					return
 				} else {
 					ext := strconv.Itoa(extBase + seq)
 					seq++
-					seen[cfPortOf(proto)] = ext
+					seen[internal] = ext
 					maps = append(maps, ext)
 				}
 			}
@@ -312,7 +324,8 @@ func (a *app) portMapWizard() int {
 	var internals []string
 	for i, proto := range protos {
 		if i < len(manualArr) && manualArr[i] != "" {
-			internals = append(internals, manualArr[i])
+			n, _ := strconv.Atoi(manualArr[i]) // 归一化前导零，去重按数值
+			internals = append(internals, strconv.Itoa(n))
 		} else {
 			internals = append(internals, strconv.Itoa(cfPortOf(proto)))
 		}
@@ -338,6 +351,10 @@ func (a *app) portMapWizard() int {
 			var external string
 			if extBase != "" {
 				base, _ := strconv.Atoi(extBase)
+				if base+seq > 65535 {
+					a.println("外网映射端口超出 65535，请换更小的起始端口后重跑。")
+					return 1
+				}
 				external = strconv.Itoa(base + seq)
 				seq++
 				extIn, ok := a.askInput(fmt.Sprintf("%s 内网 %s -> 外网 [%s]（回车确认，输入数字改，输入 - 跳过映射）: ", proto, internal, external), "", func(s string) bool {
@@ -386,12 +403,26 @@ func (a *app) readLine(prompt string) (string, bool) {
 	if prompt != "" {
 		fmt.Fprint(a.errOut, prompt)
 	}
-	line, err := a.in.ReadString('\n')
-	line = strings.TrimRight(line, "\r\n")
-	if err != nil && line == "" {
-		return "", false
+	// 64KB 上限：粘贴/管道灌入超长行不无界吃内存，超限部分丢弃到行尾。
+	var sb strings.Builder
+	for {
+		chunk, err := a.in.ReadSlice('\n')
+		if room := 64<<10 - sb.Len(); room > 0 {
+			if len(chunk) > room {
+				sb.Write(chunk[:room])
+			} else {
+				sb.Write(chunk)
+			}
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		line := strings.TrimRight(sb.String(), "\r\n")
+		if err != nil && line == "" {
+			return "", false
+		}
+		return line, true
 	}
-	return line, true
 }
 
 // noteInputError 记录一次交互输入错误；连续达 5 次退出。msg 为空用默认提示。
@@ -444,12 +475,18 @@ func vChoice(max byte) func(string) bool {
 func v12(s string) bool  { return vChoice('2')(s) && s != "0" }
 func v123(s string) bool { return vChoice('3')(s) && s != "0" }
 func vArgoJSON(s string) bool {
-	return strings.Contains(s, `"TunnelSecret"`) && strings.Contains(s, `"TunnelID"`)
+	// 真解析：含子串的垃圾不再放行到 cloudflared 启动才失败。
+	var cred struct {
+		TunnelID     string
+		TunnelSecret string
+	}
+	return json.Unmarshal([]byte(s), &cred) == nil &&
+		cred.TunnelID != "" && cred.TunnelSecret != ""
 }
 
 // isArgoJSONAuth 当前 argoAuth 是否 Json 固定隧道凭据（统一判定，与
-// vArgoJSON 同标准：含带引号的 "TunnelSecret" 与 "TunnelID"；Token 里
-// 恰含 TunnelSecret 子串不再误判为 Json）。
+// vArgoJSON 同标准：真 JSON 且 TunnelID/TunnelSecret 非空；Token
+// 里恰含 TunnelSecret 子串不再误判为 Json）。
 func (a *app) isArgoJSONAuth() bool { return vArgoJSON(a.argoAuth) }
 
 func vArgoToken(s string) bool { return argoTokenRe.MatchString(s) }
