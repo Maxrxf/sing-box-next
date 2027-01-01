@@ -149,8 +149,9 @@ func TestAudit2PortMapRemapAndReservedPorts(t *testing.T) {
 	for _, rp := range []string{"18080", "18081", "18083", "19090"} {
 		for _, def := range protoDefs {
 			proto := def.name
-			if portsListValid(rp, proto) {
-				t.Errorf("reserved port %s accepted for %s", rp, proto)
+			// ws 占位不监听，豁免保留口（v7.41）；其余真实监听拒绝
+			if got, want := portsListValid(rp, proto), proto == "vless-ws-tls"; got != want {
+				t.Errorf("reserved port %s for %s: valid=%v want %v", rp, proto, got, want)
 			}
 		}
 	}
@@ -650,7 +651,7 @@ func TestRefactorChangeParamsMenuSnapshot(t *testing.T) {
 	a.subscribe, a.subscribeArgo, a.dynamicSub, a.autoUpdate = "true", "true", "false", "true"
 	a.stats, a.hy2Realm, a.hy2RealmURL, a.warp = "true", "true", "https://realm.hy2.io", "false"
 	a.printChangeParamsMenu(a.paramItems())
-	want := "=== 修改参数（当前生效值，改完重新生成，凭证不变）===\n" +
+	want := "=== 修改参数（当前生效值，可连改多项，选 0 统一重新生成，凭证不变）===\n" +
 		"【协议/端口】\n" +
 		" 1. 端口            当前: CF443系默认\n" +
 		" 2. SNI             当前: example.com\n" +
@@ -669,7 +670,7 @@ func TestRefactorChangeParamsMenuSnapshot(t *testing.T) {
 		" 11. 流量统计      当前: 开（本地统计，sb -t 查看）\n" +
 		" 12. Hy2 Realm 打洞 当前: 开（https://realm.hy2.io）（无公网入口/NAT 机器用，与端口跳跃互斥）\n" +
 		" 15. WARP 出站      当前: 关（流媒体+AI 远程规则集分流走 WARP，其余直连；可重新注册）\n" +
-		" 0. 返回\n"
+		" 0. 完成（统一应用变更）\n"
 	if got := a.out.(*strings.Builder).String(); got != want {
 		t.Errorf("菜单输出不一致：\ngot:  %q\nwant: %q", got, want)
 	}
