@@ -25,11 +25,11 @@ func (a *app) requireInstalled() bool {
 
 // installSbShortcut：sb 指向 agent 二进制本体（$CONFIG_DIR/sb-agent），
 // 不再复制脚本。agent 无参数进菜单，-n/-d 等与旧 sb 一致。
-func (a *app) installSbShortcut() {
+func (a *app) installSbShortcut() bool {
 	a.resolveAgentMode()
 	if !a.agentMode {
-		a.warnf("sb-agent 不可用，sb 快捷指令未创建")
-		return
+		a.warnf("sb-agent 不可用，sb 未创建")
+		return false
 	}
 	a.ensureDirs()
 	os.MkdirAll(filepath.Dir(a.sbPath), 0o755)
@@ -37,23 +37,24 @@ func (a *app) installSbShortcut() {
 	// 不 clobber 别家工具，警告后跳过。
 	if target, err := os.Readlink(a.sbPath); err == nil {
 		if target != a.agentBin {
-			a.warnf("%s 已存在且指向 %s（非本脚本），sb 快捷指令未创建", a.sbPath, target)
-			return
+			a.warnf("%s 已存在且指向 %s（非本脚本），sb 未创建", a.sbPath, target)
+			return false
 		}
 	} else if _, err := os.Stat(a.sbPath); err == nil && agentVersionOf(a.sbPath) == "" {
-		a.warnf("%s 已存在且不是 sb-agent（别家工具？），sb 快捷指令未创建", a.sbPath)
-		return
+		a.warnf("%s 已存在且不是 sb-agent（别家工具？），sb 未创建", a.sbPath)
+		return false
 	}
 	os.Remove(a.sbPath)
 	if err := os.Symlink(a.agentBin, a.sbPath); err != nil {
 		// 软链失败（如跨文件系统限制）退回复制
 		data, e := os.ReadFile(a.agentBin)
 		if e != nil || os.WriteFile(a.sbPath, data, 0o755) != nil {
-			a.warnf("创建 %s 失败，sb 快捷指令未创建", a.sbPath)
-			return
+			a.warnf("创建 %s 失败，sb 未创建", a.sbPath)
+			return false
 		}
 	}
-	a.logf("创建快捷指令 [ sb ] 成功：sb 菜单 / sb -n 节点 / sb -d 改参数 / sb -r 增删协议 / sb -t 流量统计")
+	a.logf("创建快捷指令 [ sb ] 成功")
+	return true
 }
 func (a *app) removeSbShortcut() {
 	// 只删自己的：软链指向 configDir 内 agent，或探版是 sb-agent。
@@ -168,18 +169,34 @@ func (a *app) showNodes() int {
 	return 0
 }
 
-func (a *app) regenerateAndRestart() {
+// generateAndStart 清旧 Argo 残留 -> 生成 -> 启动 sing-box ->
+// Argo/统计服务（+可选 sb 快捷指令），子项返回值聚合。
+func (a *app) generateAndStart(shortcut bool) bool {
+	ok := a.clearStaleArgoFiles()
+	ok = a.generateConfig() && ok
+	a.startService()
+	ok = a.setupServices() && ok
+	if shortcut {
+		ok = a.installSbShortcut() && ok
+	}
+	return ok
+}
+
+// regenerateAndRestart 改参/改协议落底：各子项返回值聚合，任一
+// 失败结尾明说未完全成功并返回 1，不再只警告后报完成退出 0。
+func (a *app) regenerateAndRestart() int {
 	a.checkRoot()
 	a.detectOS()
 	a.detectArch()
 	a.trimTokenFields()
-	a.clearStaleArgoFiles()
-	a.generateConfig()
-	a.startService()
-	a.setupArgo()
-	a.setupStatsService()
-	a.installSbShortcut()
-	a.showNodes()
+	ok := a.generateAndStart(true)
+	if a.showNodes() != 0 {
+		ok = false
+	}
+	if !ok {
+		return a.partialFail("")
+	}
+	return 0
 }
 
 func (a *app) argoGuideSelect() bool {
@@ -274,7 +291,16 @@ func (a *app) paramItems() []paramItem {
 	return []paramItem{
 		{1, "协议/端口", "端口            ", a.portsLabel, a.changePortsParam},
 		{2, "协议/端口", "SNI             ", func() string { return strOr(a.sni, defaultSNI) },
-			func() (bool, int) { return a.askSNI(), 0 }},
+			func() (bool, int) {
+				was := a.sni
+				if !a.askSNI() {
+					return false, 0
+				}
+				if was == "" && a.sni == defaultSNI {
+					a.sni = "" // 空=默认，回车保持原表示
+				}
+				return true, 0
+			}},
 		{3, "协议/端口", "节点名          ", func() string {
 			if a.nodeName == "" {
 				return "sing-box（旧默认，重新生成时自动生成国旗+主机名）"
@@ -286,7 +312,9 @@ func (a *app) paramItems() []paramItem {
 			if !ok {
 				return false, 0
 			}
-			if nodeIn == "-" || nodeIn == "auto" {
+			if nodeIn == a.nodeName || ((nodeIn == "-" || nodeIn == "auto") && a.nodeName == "") {
+				// 与当前相同：不动 manual/forceAuto 标记
+			} else if nodeIn == "-" || nodeIn == "auto" {
 				a.setNodeName("", false)
 			} else {
 				a.setNodeName(nodeIn, true)
@@ -299,7 +327,9 @@ func (a *app) paramItems() []paramItem {
 				if !ok {
 					return false, 0
 				}
-				a.hy2Obfs = obfs
+				if !(a.hy2Obfs == "" && obfs == "gecko") {
+					a.hy2Obfs = obfs
+				}
 				return true, 0
 			}},
 		{7, "协议/端口", "服务器 IP       ", func() string { return strOr(a.serverIP, "自动探测") + "（输入 - 恢复自动）" },
@@ -308,7 +338,9 @@ func (a *app) paramItems() []paramItem {
 				if !ok {
 					return false, 0
 				}
-				if ip == "-" {
+				if ip == a.serverIP || (ip == "-" && a.serverIP == "") {
+					// 与当前相同：不动 override 表示
+				} else if ip == "-" {
 					a.serverIPOver, a.serverIP = "", ""
 				} else {
 					a.serverIPOver, a.serverIP = ip, ip
@@ -327,7 +359,11 @@ func (a *app) paramItems() []paramItem {
 		}, func() (bool, int) {
 			a.println(" 0. 关闭优选（Argo ws 连接地址回隧道域名）")
 			a.println(" 1. 更换优选地址（Argo ws 连接地址，SNI/Host=隧道域名）")
-			choice, ok := a.askInput("选择: ", "1", vChoice('1'))
+			def := "1"
+			if a.cdn == "off" {
+				def = "0"
+			}
+			choice, ok := a.askInput(fmt.Sprintf("选择 [%s]: ", def), def, vChoice('1'))
 			if !ok {
 				return false, 0
 			}
@@ -369,7 +405,7 @@ func (a *app) paramItems() []paramItem {
 			func() (bool, int) {
 				a.println(" 1. 开启订阅 Argo 访问 2. 关闭 3. 重置订阅 token")
 				a.dangerf("关闭后订阅链接不可达（本地订阅文件保留）；重置 token 后旧订阅链接立即失效，所有客户端需换新链接")
-				choice, ok := a.askInput("选择 [1]: ", "1", v123)
+				choice, ok := a.ask123(onOffChoice(a.subscribeArgo))
 				if !ok {
 					return false, 0
 				}
@@ -397,7 +433,13 @@ func (a *app) paramItems() []paramItem {
 				a.println(" 1. 恢复默认模板（Maxrxf/client_template，拉取失败用缓存/内嵌兜底）")
 				a.println(" 2. 自定义模板 URL（需含 <OUTBOUND_REPLACE>/<NODE_REPLACE> 占位符）")
 				a.println(" 3. 本地模板文件（需含 <OUTBOUND_REPLACE>/<NODE_REPLACE> 占位符）")
-				choice, ok := a.askInput("选择 [1]: ", "1", v123)
+				def := "1"
+				if strings.HasPrefix(a.clientTemplate, "https://") {
+					def = "2"
+				} else if a.clientTemplate != "" {
+					def = "3"
+				}
+				choice, ok := a.ask123(def)
 				if !ok {
 					return false, 0
 				}
@@ -423,7 +465,7 @@ func (a *app) paramItems() []paramItem {
 			func() (bool, int) {
 				a.println(" 1. 开启流量统计 2. 关闭 3. 重置统计基线")
 				a.dangerf("关闭后 clash_api 统计段移除、累计不再增长；重置只清累计不清配置，历史用量不可恢复")
-				choice, ok := a.askInput("选择 [1]: ", "1", v123)
+				choice, ok := a.ask123(onOffChoice(a.stats))
 				if !ok {
 					return false, 0
 				}
@@ -447,7 +489,7 @@ func (a *app) paramItems() []paramItem {
 			return "关（无公网入口/NAT 机器用，与端口跳跃互斥）"
 		}, func() (bool, int) {
 			a.println(" 1. 开启 Realm（默认公共 realm.hy2.io） 2. 关闭 3. 自定义 realm server")
-			choice, ok := a.askInput("选择 [1]: ", "1", v123)
+			choice, ok := a.ask123(onOffChoice(a.hy2Realm))
 			if !ok {
 				return false, 0
 			}
@@ -480,7 +522,11 @@ func (a *app) paramItems() []paramItem {
 func (a *app) changePortsParam() (bool, int) {
 	a.println(" 1. 恢复 " + cf443Label)
 	a.println(" 2. 手动指定端口列表（逗号分隔，与协议顺序对齐，空位=默认）")
-	choice, ok := a.askInput("选择 [1]: ", "1", v12)
+	def := "1"
+	if a.ports != "" {
+		def = "2"
+	}
+	choice, ok := a.ask12(def)
 	if !ok {
 		return false, 0
 	}
@@ -495,9 +541,11 @@ func (a *app) changePortsParam() (bool, int) {
 		if !ok {
 			return false, 0
 		}
-		a.ports = strings.ReplaceAll(portsIn, " ", "")
-		a.cliPortsSet = true
-		a.savedProtocols = protos
+		if portsIn = strings.ReplaceAll(portsIn, " ", ""); portsIn != a.ports {
+			a.ports = portsIn
+			a.cliPortsSet = true
+			a.savedProtocols = protos
+		}
 	}
 	return true, 0
 }
@@ -509,7 +557,7 @@ func (a *app) changeArgoParam() (bool, int) { return a.argoGuideSelect(), 0 }
 func (a *app) changeWarpParam() (bool, int) {
 	a.println(" 1. 开启 WARP 出站（首次自动注册，流媒体+AI 走 WARP） 2. 关闭 3. 重新注册账号")
 	a.dangerf("重新注册会废弃旧 WARP 账号换新出口；关闭后分流规则移除，全部直连")
-	choice, ok := a.askInput("选择 [1]: ", "1", v123)
+	choice, ok := a.ask123(onOffChoice(a.warp))
 	if !ok {
 		return false, 0
 	}
@@ -549,12 +597,16 @@ func (a *app) changeParams() int {
 	}
 	for _, it := range items {
 		if strconv.Itoa(it.num) == num {
+			before, beforeTok := a.settings, a.subscribeToken
 			regen, code := it.action()
 			if !regen {
 				return code
 			}
-			a.regenerateAndRestart()
-			return 0
+			if a.paramsUnchanged(before, beforeTok) {
+				a.println("未变更（与当前值相同），跳过重新生成与重启。")
+				return 0
+			}
+			return a.regenerateAndRestart()
 		}
 	}
 	a.noteInputError("无效编号")
@@ -576,11 +628,37 @@ func (a *app) printChangeParamsMenu(items []paramItem) {
 	a.println(" 0. 返回")
 }
 
-// askToggle 开/关二选一（1=开 2=关，默认 1）：落值返回 true，调用方落底
-// 重生成；取消/EOF 返回 false，调用方直接 return 0 不重生成。
+// onOffChoice 开/关菜单默认值：与当前值一致，回车不改配置
+// （曾恒默认 1，当前为关时回车即被打开）。
+func onOffChoice(v triState) string {
+	if v.or(false) {
+		return "1"
+	}
+	return "2"
+}
+
+// paramsUnchanged sb -d 动作后是否无实际变更：load 后各字段均为
+// 明确值，动作点对等价写法保原表示（SNI/CDN 空=默认等），故可
+// 直接比 settings；订阅 token 在 genCtx 不在 settings，单独比
+// （重置 token、或 subscribeArgo 开但 token 待铸，都须重生成）。
+func (a *app) paramsUnchanged(before settings, beforeTok string) bool {
+	return before == a.settings && beforeTok == a.subscribeToken &&
+		!(a.subscribeArgo.or(false) && a.subscribeToken == "")
+}
+
+// ask123/ask12 带当前值默认的编号选择（回车保持当前）。
+func (a *app) ask123(def string) (string, bool) {
+	return a.askInput(fmt.Sprintf("选择 [%s]: ", def), def, v123)
+}
+func (a *app) ask12(def string) (string, bool) {
+	return a.askInput(fmt.Sprintf("选择 [%s]: ", def), def, v12)
+}
+
+// askToggle 开/关二选一（1=开 2=关，默认=当前值）：落值返回 true，
+// 调用方落底重生成；取消/EOF 返回 false，调用方直接 return 0 不重生成。
 func (a *app) askToggle(label string, dst *triState) bool {
 	a.println(label)
-	v, ok := a.askInput("选择 [1]: ", "1", v12)
+	v, ok := a.ask12(onOffChoice(*dst))
 	if !ok {
 		return false
 	}
@@ -625,6 +703,10 @@ func (a *app) changeProtocols() int {
 		return 0
 	}
 	newProtos, _ := lettersToProtocols(letters)
+	if newProtos == cur {
+		a.println("未变更（与当前协议相同），跳过重新生成与重启。")
+		return 0
+	}
 	if a.argo == triUnset {
 		a.argo = triTrue
 	}
@@ -644,8 +726,7 @@ func (a *app) changeProtocols() int {
 	}
 	a.protocols = newProtos
 	// portMap 保留：generate 按协议名 remap 到新子集（portMapAligned 记录旧对齐）
-	a.regenerateAndRestart()
-	return 0
+	return a.regenerateAndRestart()
 }
 
 // systemctlToggle enable/disable --now，失败退 start/stop
