@@ -1,6 +1,6 @@
 # sb-agent
 
-sing-box 安装脚本的 Go 本体（v7.40，sb-agent v2.0.36）：菜单/向导/参数解析/下载/
+sing-box 安装脚本的 Go 本体（v7.41，sb-agent v2.0.37）：菜单/向导/参数解析/下载/
 防火墙/sysctl/服务注册/卸载/配置生成/常驻守护全部在此。bash 脚本只剩引导层
 （探测架构、找或下载 agent、exec 传参）；sb 快捷指令直接指向本二进制
 （无参数进菜单，-n/-d/-r/-s/-a/-t/-v/-u/-l 与旧 sb 一致；守护模式由服务定义
@@ -36,6 +36,8 @@ SHA256SUMS 哈希再执行，取不到校验和 fail-closed 拒绝。sing-box/cl
   Cloudflare WARP 存 .warp.json（600，复用、可重新注册），注入 wireguard
   endpoint + SagerNet geosite 远程规则集（流媒体+AI，每日更新）分流，
   其余直连；无 warp-cli、无新进程，卸载随 /etc/sing-box 全清。
+- sb -d 可连改多项、选 0 统一重生成一次；默认客户端模板缓存 24h
+  内零网络复用；自签证书 Go 原生生成，不依赖 openssl。
 - ws 只 Argo + CDN 优选（默认优选 openai.com，--cdn 可换、--cdn off 回隧道
   域名）；默认 SNI gateway.icloud.com。向导按协议跳无关步，sb -n 精简、
   --full 明细，报错附修复指引。
