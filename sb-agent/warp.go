@@ -40,8 +40,8 @@ type warpAccount struct {
 	PeerPublicKey string `json:"peer_public_key"`
 	PeerEndpoint  string `json:"peer_endpoint"` // host:port
 	Reserved      []int  `json:"reserved,omitempty"`
-	DeviceID      string `json:"device_id,omitempty"`
-	Token         string `json:"token,omitempty"`
+	// device_id/token 只写不读已删：Token 不再落盘，旧 .warp.json
+	// 里的多余字段 Unmarshal 时忽略。
 }
 
 func (w *warpAccount) valid() bool {
@@ -132,7 +132,7 @@ func registerWarp() (*warpAccount, error) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("CF-Client-Version", "a-6.33-3596")
 	req.Header.Set("User-Agent", "okhttp/3.12.1")
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := secureHTTPClient(30 * time.Second) // 禁 https->http 降级重定向，与下载链一致
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("WARP 注册请求失败: %w", err)
@@ -158,8 +158,6 @@ func parseWarpRegResponse(data []byte, privB64 string) (*warpAccount, error) {
 		data = wrap.Result
 	}
 	var r struct {
-		ID     string `json:"id"`
-		Token  string `json:"token"`
 		Config struct {
 			ClientID  string `json:"client_id"`
 			Interface struct {
@@ -201,8 +199,6 @@ func parseWarpRegResponse(data []byte, privB64 string) (*warpAccount, error) {
 		AddressV6:     cfg.Interface.Addresses.V6,
 		PeerPublicKey: peer.PublicKey,
 		PeerEndpoint:  endpoint,
-		DeviceID:      r.ID,
-		Token:         r.Token,
 	}
 	if cfg.ClientID != "" {
 		if raw, err := base64.StdEncoding.DecodeString(cfg.ClientID); err == nil {
