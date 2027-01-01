@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-const scriptVersion = "v7.9"
+const scriptVersion = "v7.10"
 const fallbackVersion = "1.14.11"
 const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
 const defaultAgentURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sb-agent-linux-{arch}"
@@ -60,7 +60,8 @@ type app struct {
 	runDir     string
 	prog       string
 	in         *bufio.Reader
-	inputErrs  int // 连续输入错误计数，达 5 退出，正确输入重置
+	inputErrs  int  // 连续输入错误计数，达 5 退出，正确输入重置
+	nodesFull  bool // sb -n --full 显示参数明细
 	out        io.Writer
 	errOut     io.Writer
 	// 参数（命令行 > last-args > 环境 > 默认）
@@ -215,6 +216,16 @@ func (a *app) warnf(format string, args ...any) {
 }
 func (a *app) errf(format string, args ...any) {
 	a.logLine(a.errOut, fmt.Sprintf("%s[ERROR] %s%s", red, fmt.Sprintf(format, args...), nc))
+}
+
+// fixf 错误修复指引：主要报错后附一行可执行修复路径
+func (a *app) fixf(format string, args ...any) {
+	a.logLine(a.errOut, fmt.Sprintf("%s修复：%s%s", yellow, fmt.Sprintf(format, args...), nc))
+}
+
+// dangerf 危险操作影响明示：确认前显示影响范围
+func (a *app) dangerf(format string, args ...any) {
+	a.logLine(a.out, fmt.Sprintf("%s影响：%s%s", yellow, fmt.Sprintf(format, args...), nc))
 }
 func (a *app) hint(s string)                     { fmt.Fprintf(a.out, "\033[33m\033[01m%s\033[0m\n", s) }
 func (a *app) printf(format string, args ...any) { fmt.Fprintf(a.out, format, args...) }
