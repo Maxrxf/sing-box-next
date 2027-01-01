@@ -130,7 +130,7 @@ func (g *genOut) mergeClientConfig() error {
 		if !pr.Enabled {
 			continue
 		}
-		for _, f := range g.outbounds[pr.Name] { // ws 无 CDN/Argo 时无出站，跳过
+		for _, f := range g.outbounds[pr.Name] { // ws 未开 Argo 时无出站，跳过
 			nodes = append(nodes, f)
 			if o, ok := f.(jObj); ok {
 				if tag, ok := o.get("tag"); ok {
@@ -229,7 +229,7 @@ func (g *genOut) assembleInfo(linksText string) string {
 	fmt.Fprintf(&b, "节点名：%s\n", p.NodeName)
 	b.WriteString(`  xtls-reality / anytls-reality：无本地伪装页，靠 Reality 握手转发到 SNI 站伪装
   hysteria2：无伪装页，靠混淆沉默抗探测
-  vless-ws-tls：无伪装页，只走 CDN/Argo 藏源站 IP
+  vless-ws-tls：无伪装页，只走 Argo 隧道（连接地址默认 CDN 优选）藏源站 IP
   naive：本身就是 HTTPS 形态，未认证请求不会暴露代理身份
   tuic / snell：无，没有 HTTP 层，无法在自己端口上提供网页
 `)
