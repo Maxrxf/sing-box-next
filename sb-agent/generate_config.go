@@ -10,7 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -206,7 +206,8 @@ func (a *app) httpDownloadRetry(url string) []byte {
 // 旧备份 mtime 被 touch 到未来时曾排第一、修剪误删新备份。
 func (a *app) sortedBackups() []string {
 	baks, _ := filepath.Glob(a.configFile() + ".bak.*")
-	sort.Slice(baks, func(i, j int) bool { return baks[i] > baks[j] })
+	slices.Sort(baks)
+	slices.Reverse(baks)
 	return baks
 }
 
@@ -676,8 +677,8 @@ func (a *app) writeGeneratedOutputs() bool {
 	return ok
 }
 
-// resolveServerIP SERVER_IP：显式/保存值优先（ParseIP 校验），否则 https 探测
-// （删 http 明文回退）；探测结果也过 ParseIP，非法/失败用占位符并警告。
+// resolveServerIP SERVER_IP：显式/保存值优先（parseIP 校验），否则 https 探测
+// （删 http 明文回退）；探测结果也过 parseIP，非法/失败用占位符并警告。
 // resolveServerIP 返回链接地址是否拿到真实 IP（占位符计失败）。
 func (a *app) resolveServerIP() bool {
 	explicit := strings.TrimSpace(strOr(a.serverIPOver, a.serverIP))
@@ -685,17 +686,17 @@ func (a *app) resolveServerIP() bool {
 		explicit = ""
 	}
 	if explicit != "" {
-		ip := net.ParseIP(strings.Trim(explicit, "[]"))
-		if ip == nil {
+		ip, ok := parseIP(strings.Trim(explicit, "[]"))
+		if !ok {
 			a.fatalf("sb -d 第 7 项改对或输入 - 恢复自动探测，或 --server-ip 传合法 IP", "服务器 IP 非法：%s（须合法 IPv4/IPv6）", explicit)
 		}
-		a.genServerIP = ip.String()
+		a.genServerIP = ip.Unmap().String()
 		a.serverIP = a.genServerIP
 		return true
 	}
 	fetched := strings.TrimSpace(a.httpGet("https://ifconfig.me", 5*time.Second))
-	if ip := net.ParseIP(fetched); ip != nil {
-		a.genServerIP = ip.String()
+	if ip, ok := parseIP(fetched); ok {
+		a.genServerIP = ip.Unmap().String()
 		a.serverIP = a.genServerIP
 		return true
 	}
@@ -712,7 +713,7 @@ func (a *app) validateGenerateInputs() {
 	fail := func(format string, args ...any) {
 		a.fatalf("改对该参数后重跑 generate-config（sb -d 对应项或命令行参数）", format, args...)
 	}
-	if !validDomainName(a.genSNI) && net.ParseIP(a.genSNI) == nil {
+	if _, isIP := parseIP(a.genSNI); !validDomainName(a.genSNI) && !isIP {
 		fail("SNI 非法：%s（须合法域名）", a.genSNI)
 	}
 	if !validUUID(a.genUUID) {
