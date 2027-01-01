@@ -33,6 +33,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"flag"
@@ -54,7 +55,7 @@ import (
 	"time"
 )
 
-const version = "sb-agent v2.0.8"
+const version = "sb-agent v2.0.9"
 
 type config struct {
 	configDir          string
@@ -195,6 +196,7 @@ func daemonScheduler() {
 		log.Printf("隧道健康自愈已启用：每 %s 检查临时域名解析，连续 %d 次失败重启 cloudflared（冷却 %s，最多连续 %d 次）",
 			healthInterval, tunnelHealFailThreshold, cooldown, tunnelHealMaxAttempts)
 	}
+	nextCert := now.Add(time.Hour) // naive cert_200 临期检查，之后每日
 	nextFree := now.Add(60 * time.Second)
 	nextUpdate := now.Add(time.Hour) // 首查延迟 1h，之后每 24h
 	ticker := time.NewTicker(time.Second)
@@ -231,6 +233,10 @@ func daemonScheduler() {
 			debug.FreeOSMemory()
 			nextFree = now.Add(60 * time.Second)
 		}
+		if !now.Before(nextCert) {
+			nextCert = now.Add(24 * time.Hour)
+			renewCert200IfNeeded()
+		}
 		if cfg.autoUpdate && !now.Before(nextUpdate) {
 			nextUpdate = now.Add(24 * time.Hour)
 			daemonAutoUpdate() // 有新版时替换二进制并重启本进程，不返回
@@ -263,7 +269,7 @@ func serveSubscribe(w http.ResponseWriter, r *http.Request) bool {
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	token := readStateFile(".subscribe-token")
 	// 入口固定 /<token>/sub；/<token>、/<token>/ 与其余子路径 404。
-	if token == "" || len(parts) != 2 || parts[0] != token || parts[1] != "sub" {
+	if token == "" || len(parts) != 2 || subtle.ConstantTimeCompare([]byte(parts[0]), []byte(token)) != 1 || parts[1] != "sub" {
 		return false
 	}
 	routeName := ""
@@ -490,7 +496,7 @@ var wsProxy = &httputil.ReverseProxy{
 	},
 	FlushInterval: -1, // 立即 flush，ws 帧不攒批
 	ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-		log.Printf("ws proxy %s: %v", r.URL.Path, err)
+		log.Printf("ws proxy: %v", err) // 不记 path（含 UUID）
 		http.Error(w, "bad gateway", http.StatusBadGateway)
 	},
 }
@@ -1001,4 +1007,80 @@ func (s *tunnelHealthState) step(domain, metricsDomain string) {
 	if err := s.restart(); err != nil {
 		log.Printf("隧道自愈：重启命令失败：%v", err)
 	}
+}
+
+// ---------- naive cert_200 临期自动重签 ----------
+// cert_200 是 200 天自签且整证钉进 naive 链接/outbound；临期（<7 天）或已过期时
+// 用原 key 重签同 SAN 证书，同步替换 sub/ 产物里的旧证书（PEM 行、链接内
+// tls_certificate 编码形态），重算 b64，再重启 sing-box 使新证书生效。
+func renewCert200IfNeeded() bool {
+	certPath := filepath.Join(cfg.configDir, "cert/cert_200.pem")
+	keyPath := filepath.Join(cfg.configDir, "cert/key.pem")
+	old := parseCertFile(certPath)
+	if old == nil {
+		return false // 没装 naive 或证书不存在，生成流程负责
+	}
+	if time.Until(old.NotAfter) > 7*24*time.Hour {
+		return false
+	}
+	sni := ""
+	if len(old.DNSNames) > 0 {
+		sni = old.DNSNames[0]
+	} else {
+		sni = old.Subject.CommonName
+	}
+	if sni == "" {
+		log.Printf("cert_200 临期但读不到 SAN/CN，无法自动重签，请重跑 generate-config")
+		return false
+	}
+	oldPEM, _ := os.ReadFile(certPath)
+	tmp := certPath + ".tmp"
+	out, err := exec.Command("openssl", "req", "-x509", "-new", "-key", keyPath, "-out", tmp,
+		"-days", "200", "-nodes", "-subj", "/CN="+sni, "-addext", "subjectAltName=DNS:"+sni).CombinedOutput()
+	if err != nil {
+		os.Remove(tmp)
+		log.Printf("cert_200 自动重签失败：%v %s", err, strings.TrimSpace(string(out)))
+		return false
+	}
+	newPEM, err := os.ReadFile(tmp)
+	if err != nil || os.Rename(tmp, certPath) != nil {
+		os.Remove(tmp)
+		return false
+	}
+	os.Chmod(certPath, 0o644)
+	// 同步订阅产物里的旧证书
+	for _, name := range []string{"sub/subscription.txt", "sub/sing-box.json", "sub/subscription-info.txt"} {
+		fp := filepath.Join(cfg.configDir, name)
+		data, err := os.ReadFile(fp)
+		if err != nil {
+			continue
+		}
+		s := string(data)
+		s = strings.ReplaceAll(s, string(oldPEM), string(newPEM))
+		s = strings.ReplaceAll(s, jqURI(string(oldPEM)), jqURI(string(newPEM)))
+		oldLines := strings.Split(strings.TrimSpace(string(oldPEM)), "\n")
+		newLines := strings.Split(strings.TrimSpace(string(newPEM)), "\n")
+		for i, ol := range oldLines {
+			if i < len(newLines) && ol != "" {
+				s = strings.ReplaceAll(s, ol, newLines[i])
+			}
+		}
+		if s != string(data) {
+			os.WriteFile(fp, []byte(s), 0o600)
+		}
+	}
+	if txt, err := os.ReadFile(filepath.Join(cfg.configDir, "sub/subscription.txt")); err == nil {
+		os.WriteFile(filepath.Join(cfg.configDir, "sub/subscription.b64"),
+			[]byte(base64.StdEncoding.EncodeToString(txt)), 0o600)
+	}
+	restart := "systemctl,restart,sing-box"
+	if _, err := os.Stat("/etc/init.d/sing-box"); err == nil {
+		restart = "rc-service,sing-box,restart"
+	}
+	if err := runRestartCmd(restart); err != nil {
+		log.Printf("cert_200 已重签（新到期 %s）但 sing-box 重启失败：%v，请手动重启", parseCertFile(certPath).NotAfter.Format("2006-01-02"), err)
+		return true
+	}
+	log.Printf("cert_200 临期已自动重签并重启 sing-box（SAN=%s，新到期 %s），订阅产物已同步新证书", sni, parseCertFile(certPath).NotAfter.Format("2006-01-02"))
+	return true
 }
