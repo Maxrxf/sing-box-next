@@ -51,7 +51,7 @@ func onOff(v string) string {
 	return "关"
 }
 func (a *app) askSNI() bool {
-	def := strOr(a.sni, "www.microsoft.com")
+	def := strOr(a.sni, "gateway.icloud.com")
 	if !a.askInput(fmt.Sprintf("SNI [%s]: ", def), def, vNonempty) {
 		return false
 	}
@@ -490,7 +490,7 @@ func (a *app) changeParams() int {
 	}
 	a.println("【协议/端口】")
 	a.printf(" 1. 端口            当前: %s\n", a.portsLabel())
-	a.printf(" 2. SNI             当前: %s\n", strOr(a.sni, "www.microsoft.com"))
+	a.printf(" 2. SNI             当前: %s\n", strOr(a.sni, "gateway.icloud.com"))
 	a.printf(" 3. 节点名          当前: %s\n", nodeLabel)
 	a.printf(" 6. Hy2 混淆        当前: %s\n", strOr(a.hy2Obfs, "gecko"))
 	a.printf(" 7. 服务器 IP       当前: %s（输入 - 恢复自动）\n", strOr(a.serverIP, "自动探测"))
