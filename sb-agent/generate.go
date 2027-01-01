@@ -807,7 +807,7 @@ func (a *app) generateConfig() {
 		enabled := !(proto == "vless-ws-tls" && !a.wsEnabled)
 		sid := a.derivedShortIDs[proto] // 各自 ShortID 读回复用，无则新生成
 		if sid == "" {
-			sid = randHex(4)
+			sid = randHex(8) // 新装 16 hex 字符（8 字节上限），存量读回复用
 		}
 		p.Protocols = append(p.Protocols, genProto{
 			Name: proto, Port: port, LinkPort: linkPort,
