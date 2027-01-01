@@ -1027,9 +1027,9 @@ func (a *app) setupAgentService() {
 	if serverIP == "" {
 		serverIP = a.serverIP
 	}
-	agentCmd := fmt.Sprintf("%s --config-dir %s --dispatch-port %d --subscribe-port %d --ws-origin 127.0.0.1:%d --metrics-port %d --stats-port %d --subscribe=%v --ws-proxy=%v --watch=%s --stats=%s --argo-restart-cmd=%s --server-ip=%s --dynamic-sub=%s",
+	agentCmd := fmt.Sprintf("%s --config-dir %s --dispatch-port %d --subscribe-port %d --ws-origin 127.0.0.1:%d --metrics-port %d --stats-port %d --subscribe=%v --ws-proxy=%v --watch=%s --stats=%s --argo-restart-cmd=%s --server-ip=%s --dynamic-sub=%s --auto-update=%s",
 		a.agentBin, a.configDir, agentPort, subscribePort, argoOriginPort, metricsPortWS, statsPort,
-		a.subscribeEnabled, a.argoEnabled, watch, strOr(a.stats, "true"), restartCmd, serverIP, strOr(a.dynamicSub, "false"))
+		a.subscribeEnabled, a.argoEnabled, watch, strOr(a.stats, "true"), restartCmd, serverIP, strOr(a.dynamicSub, "false"), strOr(a.autoUpdate, "false"))
 	a.registerService("agent", "sb-agent 守护进程", agentCmd)
 	if a.restartRegisteredService("agent", "sb-agent 守护进程", "sing-box-agent") && !a.isAlpine() {
 		a.logf("sb-agent 已启动（sing-box-agent.service，分流 127.0.0.1:%d）", agentPort)
