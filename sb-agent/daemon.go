@@ -13,15 +13,16 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"regexp"
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -57,10 +58,15 @@ import (
 //     计数清零。固定隧道（域名非 trycloudflare.com）不自愈；cloudflared
 //     metrics 无响应（隧道被手动停/进程不在）时不自愈，避免违背 sb -a。
 
-const version = "sb-agent v2.0.24"
+const version = "sb-agent v2.0.25"
 
-type config struct {
-	configDir          string
+// daemon 守护进程全部状态：flag 参数（paths 内嵌 configDir 与
+// 全部固定路径）+ 运行时缓存/限流/待办。单进程单实例，main 构造
+// 后传参给调度器与 HTTP handler，不再用包级全局（测试可独立构造
+// 多个实例互不污染）。测试注入缝（dohEndpoint、verify*PortOwner、
+// dispatchWriteTimeout）仍是包级变量，见各自注释。
+type daemon struct {
+	paths
 	dispatchPort       int
 	wsOrigin           string
 	metricsPort        int
@@ -75,9 +81,31 @@ type config struct {
 	autoUpdate         bool
 	tunnelHealthSec    int
 	tunnelHealCooldown int
+
+	certPending *certPendingState // cert_200 重签后未完成的同步/重启待办
+
+	wsPathMu     sync.Mutex // ws path 缓存（currentWSPath）
+	wsPathCached string
+	wsPathAt     time.Time
+
+	serverFieldReMu sync.Mutex // 动态订阅 server 字段正则缓存
+	serverFieldReIP string
+	serverFieldRe   *regexp.Regexp
+
+	limiter     *rateLimiter  // 非 ws 路径令牌桶
+	dispatchSem chan struct{} // 非 ws 并发上限
+	wsSem       chan struct{} // ws 并发上限
+	wsReverse   *httputil.ReverseProxy
 }
 
-var cfg config
+// certPendingState cert_200 重签后未完成的同步/重启：同步或重启
+// 失败时保留旧/新 PEM，下周期重试，不因新证书已不临期而吞掉失败。
+// 只存内存：守护重启后若仍未同步，订阅里旧证书与服务端新证书
+// 不一致，需重跑 generate-config（日志里已提示）。
+type certPendingState struct {
+	oldPEM, newPEM []byte
+	synced         bool // sub/ 产物已同步，只剩重启 sing-box
+}
 
 // 包级共享 http.Client（Client 本身并发安全）：本地回环请求
 // （metrics/统计）3s、DoH 复核 5s 两档，超时语义与原逐次新建
@@ -129,8 +157,8 @@ func unlockFlock(f *os.File) {
 
 // acquireStateLock 守护写状态锁，最多等 2 秒；拿不到返回错误，
 // 调用方跳过本周期/上报，下一周期重试，不阻塞守护主循环太久。
-func acquireStateLock(dir string) (*os.File, error) {
-	return tryFlockFile(filepath.Join(dir, stateLockName), 2*time.Second)
+func acquireStateLock(p paths) (*os.File, error) {
+	return tryFlockFile(p.stateLockFile(), 2*time.Second)
 }
 
 // isDaemonInvocation：服务定义恒以 --config-dir 开头，探活恒 --version；
@@ -150,22 +178,23 @@ func main() {
 	// 无参数：CLI 主菜单（sb 快捷指令指向本二进制）
 	os.Exit(runCLI(nil))
 daemon:
+	d := newDaemon()
 	var showVersion, once, reset bool
-	flag.StringVar(&cfg.configDir, "config-dir", "/etc/sing-box", "config directory")
-	flag.IntVar(&cfg.dispatchPort, "dispatch-port", agentPort, "ws/subscribe dispatch port (tunnel origin)")
-	flag.StringVar(&cfg.wsOrigin, "ws-origin", fmt.Sprintf("127.0.0.1:%d", argoOriginPort), "vless-ws origin host:port")
-	flag.IntVar(&cfg.metricsPort, "metrics-port", metricsPortWS, "cloudflared metrics port")
-	flag.IntVar(&cfg.statsPort, "stats-port", statsPort, "clash_api port")
-	flag.BoolVar(&cfg.subscribe, "subscribe", true, "serve subscription paths")
-	flag.BoolVar(&cfg.wsProxy, "ws-proxy", true, "proxy ws path to ws origin")
-	flag.BoolVar(&cfg.watch, "watch", false, "watch temp tunnel domain via metrics")
-	flag.BoolVar(&cfg.stats, "stats", false, "sample traffic stats")
-	flag.StringVar(&cfg.argoRestartCmd, "argo-restart-cmd", "", "temp tunnel restart command, comma-separated argv (empty=self-heal off)")
-	flag.StringVar(&cfg.serverIP, "server-ip", "", "current server IP in node links, for Host-based dynamic subscription rendering")
-	flag.BoolVar(&cfg.dynamicSub, "dynamic-sub", false, "render subscription by request Host (default off)")
-	flag.BoolVar(&cfg.autoUpdate, "auto-update", false, "check agent updates daily and auto-update (default off)")
-	flag.IntVar(&cfg.tunnelHealthSec, "tunnel-health-interval", 60, "temp tunnel domain DNS health check interval seconds")
-	flag.IntVar(&cfg.tunnelHealCooldown, "tunnel-heal-cooldown", 300, "minimum seconds between tunnel self-heal restarts")
+	flag.StringVar(&d.configDir, "config-dir", "/etc/sing-box", "config directory")
+	flag.IntVar(&d.dispatchPort, "dispatch-port", agentPort, "ws/subscribe dispatch port (tunnel origin)")
+	flag.StringVar(&d.wsOrigin, "ws-origin", fmt.Sprintf("127.0.0.1:%d", argoOriginPort), "vless-ws origin host:port")
+	flag.IntVar(&d.metricsPort, "metrics-port", metricsPortWS, "cloudflared metrics port")
+	flag.IntVar(&d.statsPort, "stats-port", statsPort, "clash_api port")
+	flag.BoolVar(&d.subscribe, "subscribe", true, "serve subscription paths")
+	flag.BoolVar(&d.wsProxy, "ws-proxy", true, "proxy ws path to ws origin")
+	flag.BoolVar(&d.watch, "watch", false, "watch temp tunnel domain via metrics")
+	flag.BoolVar(&d.stats, "stats", false, "sample traffic stats")
+	flag.StringVar(&d.argoRestartCmd, "argo-restart-cmd", "", "temp tunnel restart command, comma-separated argv (empty=self-heal off)")
+	flag.StringVar(&d.serverIP, "server-ip", "", "current server IP in node links, for Host-based dynamic subscription rendering")
+	flag.BoolVar(&d.dynamicSub, "dynamic-sub", false, "render subscription by request Host (default off)")
+	flag.BoolVar(&d.autoUpdate, "auto-update", false, "check agent updates daily and auto-update (default off)")
+	flag.IntVar(&d.tunnelHealthSec, "tunnel-health-interval", 60, "temp tunnel domain DNS health check interval seconds")
+	flag.IntVar(&d.tunnelHealCooldown, "tunnel-heal-cooldown", 300, "minimum seconds between tunnel self-heal restarts")
 	flag.BoolVar(&once, "once", false, "sample stats once and exit")
 	flag.BoolVar(&reset, "reset", false, "reset stats baseline and exit")
 	flag.BoolVar(&showVersion, "version", false, "print version and exit")
@@ -175,17 +204,17 @@ daemon:
 		fmt.Println(version)
 		return
 	}
-	if !configDirSafe(cfg.configDir) {
-		log.Fatalf("config-dir 不安全（须绝对路径、非系统目录）: %s", cfg.configDir)
+	if !configDirSafe(d.configDir) {
+		log.Fatalf("config-dir 不安全（须绝对路径、非系统目录）: %s", d.configDir)
 	}
 	if reset {
-		if err := statsReset(); err != nil {
+		if err := d.statsReset(); err != nil {
 			log.Fatalf("stats reset: %v", err)
 		}
 		return
 	}
 	if once {
-		if err := statsSampleOnce(); err != nil {
+		if err := d.statsSampleOnce(); err != nil {
 			log.Fatalf("stats sample: %v", err)
 		}
 		return
@@ -206,19 +235,19 @@ daemon:
 	}
 
 	log.Printf("%s starting: config-dir=%s dispatch=127.0.0.1:%d subscribe=%v ws-proxy=%v watch=%v stats=%v tunnel-heal=%v",
-		version, cfg.configDir, cfg.dispatchPort, cfg.subscribe, cfg.wsProxy, cfg.watch, cfg.stats,
-		cfg.argoRestartCmd != "")
+		version, d.configDir, d.dispatchPort, d.subscribe, d.wsProxy, d.watch, d.stats,
+		d.argoRestartCmd != "")
 
 	// SIGTERM/SIGINT 优雅退出：停调度器、关监听并等在途订阅请求收尾
 	// （ws 升级后的劫持连接不受 Shutdown 管理，进程退出时随之断开，
 	// 客户端靠隧道重连；服务管理器 stop 本来就会断 ws）。
 	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stopSignals()
-	go daemonScheduler(ctx)
+	go d.scheduler(ctx)
 
 	srv := &http.Server{
-		Addr:              fmt.Sprintf("127.0.0.1:%d", cfg.dispatchPort),
-		Handler:           http.HandlerFunc(dispatchHandler),
+		Addr:              fmt.Sprintf("127.0.0.1:%d", d.dispatchPort),
+		Handler:           http.HandlerFunc(d.dispatchHandler),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second, // 只回收空闲 keep-alive，ws 升级后劫持连接不受影响
 		MaxHeaderBytes:    64 << 10,
@@ -248,29 +277,33 @@ daemon:
 //
 // 原 logRotate/stats/watch/tunnelHealth 四个 goroutine 各自 Sleep 轮询，
 // 合并为一个 1 秒 ticker 按到期时间串行执行，省 goroutine 栈与定时器。
-// 各任务周期与首轮时机与合并前一致：轮转/统计/watcher 立即首跑，
-// 健康检查首轮延迟一个周期（给新域名留 DNS 传播时间）。
+// 任务表驱动：表序即同 tick 执行序，enabled 构建时定（flag 解析后
+// 不再变），run 返回下次到期时刻。各任务周期与首轮时机与合并前
+// 一致：轮转/统计/watcher 立即首跑，健康检查首轮延迟一个周期
+// （给新域名留 DNS 传播时间），cert/自动更新首查延迟 1 小时。
 // 串行代价：健康检查重启 cloudflared（罕见）期间其余任务顺延，
 // 到期任务在重启返回后立即补跑；统计是增量聚合，顺延只放大一次采样间隔。
 // 每 60 秒 FreeOSMemory：把订阅渲染/ws 转发突发后空闲的堆页还给 OS
 // （默认 scavenger 用 MADV_FREE，页仍计 RSS 直到内核回收）。
-func daemonScheduler(ctx context.Context) {
+type daemonTask struct {
+	enabled bool
+	next    time.Time
+	run     func(now time.Time) time.Time // 返回下次到期时刻
+}
+
+func (d *daemon) scheduler(ctx context.Context) {
 	now := time.Now()
-	nextRotate := now
-	nextStats := now
-	nextWatch := now
 	var health *tunnelHealthState
-	healthInterval := time.Duration(cfg.tunnelHealthSec) * time.Second
+	healthInterval := time.Duration(d.tunnelHealthSec) * time.Second
 	if healthInterval < time.Second {
 		healthInterval = 60 * time.Second
 	}
-	nextHealth := now.Add(healthInterval)
-	if cfg.argoRestartCmd != "" {
-		cooldown := time.Duration(cfg.tunnelHealCooldown) * time.Second
+	if d.argoRestartCmd != "" {
+		cooldown := time.Duration(d.tunnelHealCooldown) * time.Second
 		if cooldown < 0 {
 			cooldown = 300 * time.Second
 		}
-		restartCmd := cfg.argoRestartCmd
+		restartCmd := d.argoRestartCmd
 		health = &tunnelHealthState{
 			cooldown: cooldown,
 			check:    resolveDomainHealthy,
@@ -280,10 +313,64 @@ func daemonScheduler(ctx context.Context) {
 		log.Printf("隧道健康自愈已启用：每 %s 检查临时域名解析，连续 %d 次失败重启 cloudflared（冷却 %s，最多连续 %d 次）",
 			healthInterval, tunnelHealFailThreshold, cooldown, tunnelHealMaxAttempts)
 	}
-	nextCert := now.Add(time.Hour) // naive cert_200 临期检查，之后每日
-	nextFree := now.Add(60 * time.Second)
-	nextUpdate := now.Add(time.Hour) // 首查延迟 1h，之后每 24h
 	lastStatsErr := ""
+	tasks := []daemonTask{
+		{true, now, func(now time.Time) time.Time { // 日志轮转
+			for _, logFile := range logRotateFiles {
+				rotateLogFile(logFile(d.paths))
+			}
+			return now.Add(60 * time.Second)
+		}},
+		{d.stats, now, func(now time.Time) time.Time { // 流量统计采样
+			// 采样失败不吞错但也不刷屏：只在错误状态变化时记一行
+			// （sing-box 停机时每 5 秒失败是常态），下周期照常重试。
+			if err := d.statsSampleOnce(); err != nil {
+				if err.Error() != lastStatsErr {
+					log.Printf("流量统计采样失败（下周期重试）：%v", err)
+					lastStatsErr = err.Error()
+				}
+			} else if lastStatsErr != "" {
+				log.Printf("流量统计采样已恢复")
+				lastStatsErr = ""
+			}
+			return now.Add(5 * time.Second)
+		}},
+		{d.watch, now, func(now time.Time) time.Time { // 临时域名 watcher
+			if domain := fetchTempDomainFrom(d.metricsPort); domain != "" &&
+				domain != d.readStateFile(d.argoDomainFile()) {
+				// 刷新失败时 .argo-domain 不更新（见 refreshTempDomainFiles），
+				// 下一周期条件仍成立、自动重试；错误已在函数内记日志。
+				_ = d.refreshTempDomain(domain)
+			}
+			return now.Add(10 * time.Second)
+		}},
+		{health != nil, now.Add(healthInterval), func(time.Time) time.Time { // 隧道健康自愈
+			domain := d.readStateFile(d.argoDomainFile())
+			metricsDomain := ""
+			if d.metricsPort > 0 {
+				metricsDomain = fetchTempDomainFrom(d.metricsPort)
+			}
+			health.step(domain, metricsDomain)
+			return time.Now().Add(healthInterval) // 下次到期从本轮完成时刻起算（与旧实现一致）
+		}},
+		{true, now.Add(60 * time.Second), func(now time.Time) time.Time { // 归还空闲堆页
+			debug.FreeOSMemory()
+			return now.Add(60 * time.Second)
+		}},
+		{true, now.Add(time.Hour), func(now time.Time) time.Time { // naive cert_200 临期检查，之后每日
+			if _, err := d.renewCert200Checked(); err != nil {
+				// 重签/同步/重启任一步失败：10 分钟后重试，不等到明天
+				// （临期证书拖一天可能直接过期）。
+				return now.Add(10 * time.Minute)
+			}
+			return now.Add(24 * time.Hour)
+		}},
+		{d.autoUpdate, now.Add(time.Hour), func(now time.Time) time.Time { // agent 自动更新，首查延迟 1h 后每 24h
+			next := now.Add(24 * time.Hour)
+			d.daemonAutoUpdate() // 有新版时替换二进制并重启本进程，不返回
+			return next
+		}},
+	}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -293,60 +380,10 @@ func daemonScheduler(ctx context.Context) {
 		default:
 		}
 		now = time.Now()
-		if !now.Before(nextRotate) {
-			for _, name := range logRotateFiles {
-				rotateLogFile(filepath.Join(cfg.configDir, name))
+		for i := range tasks {
+			if tasks[i].enabled && !now.Before(tasks[i].next) {
+				tasks[i].next = tasks[i].run(now)
 			}
-			nextRotate = now.Add(60 * time.Second)
-		}
-		if cfg.stats && !now.Before(nextStats) {
-			// 采样失败不吞错但也不刷屏：只在错误状态变化时记一行
-			// （sing-box 停机时每 5 秒失败是常态），下周期照常重试。
-			if err := statsSampleOnce(); err != nil {
-				if err.Error() != lastStatsErr {
-					log.Printf("流量统计采样失败（下周期重试）：%v", err)
-					lastStatsErr = err.Error()
-				}
-			} else if lastStatsErr != "" {
-				log.Printf("流量统计采样已恢复")
-				lastStatsErr = ""
-			}
-			nextStats = now.Add(5 * time.Second)
-		}
-		if cfg.watch && !now.Before(nextWatch) {
-			if domain := fetchTempDomainFrom(cfg.metricsPort); domain != "" &&
-				domain != readStateFile(".argo-domain") {
-				// 刷新失败时 .argo-domain 不更新（见 refreshTempDomainFiles），
-				// 下一周期条件仍成立、自动重试；错误已在函数内记日志。
-				_ = refreshTempDomain(domain)
-			}
-			nextWatch = now.Add(10 * time.Second)
-		}
-		if health != nil && !now.Before(nextHealth) {
-			domain := readStateFile(".argo-domain")
-			metricsDomain := ""
-			if cfg.metricsPort > 0 {
-				metricsDomain = fetchTempDomainFrom(cfg.metricsPort)
-			}
-			health.step(domain, metricsDomain)
-			nextHealth = time.Now().Add(healthInterval)
-		}
-		if !now.Before(nextFree) {
-			debug.FreeOSMemory()
-			nextFree = now.Add(60 * time.Second)
-		}
-		if !now.Before(nextCert) {
-			if _, err := renewCert200Checked(); err != nil {
-				// 重签/同步/重启任一步失败：10 分钟后重试，不等到明天
-				// （临期证书拖一天可能直接过期）。
-				nextCert = now.Add(10 * time.Minute)
-			} else {
-				nextCert = now.Add(24 * time.Hour)
-			}
-		}
-		if cfg.autoUpdate && !now.Before(nextUpdate) {
-			nextUpdate = now.Add(24 * time.Hour)
-			daemonAutoUpdate() // 有新版时替换二进制并重启本进程，不返回
 		}
 		select {
 		case <-ctx.Done():
@@ -383,7 +420,10 @@ func copyRangeChunked(f *os.File, src, dst, n int64, buf []byte) bool {
 	return true
 }
 
-var logRotateFiles = []string{"log/sing-box.log", "log/argo.log", "log/argo-ws.log", "log/agent.log"}
+// logRotateFiles 轮转日志表（paths 方法引用，守护与 CLI 共用）。
+var logRotateFiles = []func(paths) string{
+	paths.singBoxLogFile, paths.argoLogFile, paths.argoWSLogFile, paths.agentLogFile,
+}
 
 // rotateLogFile：文件超阈值时把尾部 keep 字节搬到文件头再截断（copytruncate）。
 // sing-box/cloudflared/agent 自身均以 O_APPEND（shell >> / OpenRC output_log）
@@ -619,36 +659,27 @@ func (s *tunnelHealthState) step(domain, metricsDomain string) {
 // 重签复用 system.go 的 ensureCert200（随机 tmp 生成、验新证与私钥
 // 配对/SAN/有效期后才 rename 替换，不再在守护里另拼 openssl 与
 // 可预测 tmp）；守护以旧证书 SAN 为 SNI 构造 app 调用。
-// certPending 重签后未完成的同步/重启：同步或重启失败时保留旧/新 PEM，
-// 下一周期（调度器 10 分钟后）重试，不因新证书已不临期而把失败吞掉。
-// 只存内存：守护重启后若仍未同步，订阅里旧证书与服务端新证书不一致，
-// 需重跑 generate-config（日志里已提示）。
-var certPending *struct {
-	oldPEM, newPEM []byte
-	synced         bool // sub/ 产物已同步，只剩重启 sing-box
-}
-
 // renewCert200Checked 返回 (本次是否新重签, 错误)；错误非空时调度器
 // 缩短到 10 分钟重试。没装 naive/未临期是 (false, nil) 正常路径。
 // 重签+同步全程持 state 锁，与 generate 落盘段、watcher 互斥
 // （守护只拿 state 锁、永不拿 CLI 锁，锁序恒 CLI->state 不死锁）；
 // sing-box 重启在锁外做，不堵 generate 落盘。
-func renewCert200Checked() (bool, error) {
-	certPath := filepath.Join(cfg.configDir, "cert/cert_200.pem")
-	lock, err := acquireStateLock(cfg.configDir)
+func (d *daemon) renewCert200Checked() (bool, error) {
+	certPath := d.cert200File()
+	lock, err := acquireStateLock(d.paths)
 	if err != nil {
 		log.Printf("cert_200 检查失败（拿不到状态锁，下周期重试）：%v", err)
 		return false, err
 	}
-	renewed, sni, err := renewCert200Locked(certPath)
+	renewed, sni, err := d.renewCert200Locked(certPath)
 	unlockFlock(lock)
 	if err != nil {
 		return renewed, err
 	}
-	if certPending == nil {
+	if d.certPending == nil {
 		return renewed, nil // 未临期/没装 naive，无待办
 	}
-	if err := restartSingBoxForCert(certPath); err != nil {
+	if err := d.restartSingBoxForCert(certPath); err != nil {
 		return renewed, err
 	}
 	if renewed {
@@ -664,9 +695,9 @@ func renewCert200Checked() (bool, error) {
 // renewCert200Locked 持 state 锁执行：处理 pending 同步，或临期
 // 重签+同步。返回 (本次是否新重签, SNI, 错误)；同步成功后
 // certPending.synced=true，待锁外重启 sing-box 后清 pending。
-func renewCert200Locked(certPath string) (bool, string, error) {
-	if certPending != nil {
-		if err := syncCertRenewLocked(); err != nil {
+func (d *daemon) renewCert200Locked(certPath string) (bool, string, error) {
+	if d.certPending != nil {
+		if err := d.syncCertRenewLocked(); err != nil {
 			return false, "", err
 		}
 		return false, "", nil
@@ -689,7 +720,7 @@ func renewCert200Locked(certPath string) (bool, string, error) {
 		log.Printf("%v", err)
 		return false, "", err
 	}
-	keyPath := filepath.Join(cfg.configDir, "cert/key.pem")
+	keyPath := d.keyFile()
 	if _, err := os.Stat(keyPath); err != nil {
 		err := fmt.Errorf("cert_200 临期但私钥 %s 不存在，无法自动重签，请重跑 generate-config", keyPath)
 		log.Printf("%v", err)
@@ -705,11 +736,9 @@ func renewCert200Locked(certPath string) (bool, string, error) {
 	// certFatal 退出进程，服务管理器 respawn 后下周期再查；
 	// 上面已预检 SNI/私钥存在，正常路径不会触发。
 	a := &app{
-		configDir: cfg.configDir,
-		sni:       sni,
-		out:       os.Stderr,
-		errOut:    os.Stderr,
-		logFile:   filepath.Join(cfg.configDir, "log/agent.log"),
+		paths:        d.paths,
+		settings:     settings{sni: sni},
+		runtimeState: runtimeState{out: os.Stderr, errOut: os.Stderr, logFile: d.agentLogFile()},
 	}
 	a.ensureCert200()
 	newPEM, err := os.ReadFile(certPath)
@@ -734,11 +763,8 @@ func renewCert200Locked(certPath string) (bool, string, error) {
 		log.Printf("cert_200 新证书校验不通过，未同步订阅（下周期重试，也可重跑 generate-config）：%v", err)
 		return true, sni, err
 	}
-	certPending = &struct {
-		oldPEM, newPEM []byte
-		synced         bool
-	}{oldPEM: oldPEM, newPEM: newPEM}
-	if err := syncCertRenewLocked(); err != nil {
+	d.certPending = &certPendingState{oldPEM: oldPEM, newPEM: newPEM}
+	if err := d.syncCertRenewLocked(); err != nil {
 		return true, sni, err // 已重签但同步未完成，下周期凭 certPending 重试
 	}
 	return true, sni, nil
@@ -771,11 +797,11 @@ func verifyRenewedCert200(certPath, keyPath, sni string) error {
 
 // syncCertRenewLocked 持 state 锁把 sub/ 产物里的旧证书换成新证书
 // 并重算 b64；任一步失败保留 certPending 未同步状态返回错误。
-func syncCertRenewLocked() error {
-	if certPending == nil || certPending.synced {
+func (d *daemon) syncCertRenewLocked() error {
+	if d.certPending == nil || d.certPending.synced {
 		return nil
 	}
-	oldPEM, newPEM := certPending.oldPEM, certPending.newPEM
+	oldPEM, newPEM := d.certPending.oldPEM, d.certPending.newPEM
 	// 循环外预算三种形态（整 PEM / jqURI 编码 / 逐行）并拼成
 	// 单趟 Replacer：pair 顺序即原逐趟 ReplaceAll 顺序（整 PEM
 	// 先于 jqURI 先于逐行），同位置多形态可匹配时 Replacer 按
@@ -797,37 +823,36 @@ func syncCertRenewLocked() error {
 	replacer := strings.NewReplacer(pairs...)
 	var errs errCollector
 	var txtBytes []byte // 与磁盘一致的 txt 字节，同 refreshTempDomainFiles
-	for _, name := range []string{"sub/subscription.txt", "sub/sing-box.json", "sub/subscription-info.txt"} {
-		fp := filepath.Join(cfg.configDir, name)
+	for _, fp := range []string{d.subTxtFile(), d.clientConfigFile(), d.subInfoFile()} {
 		data, err := os.ReadFile(fp)
 		if err != nil {
 			errs.addUnlessNotExist(err)
 			continue
 		}
-		if name == "sub/subscription.txt" {
+		if fp == d.subTxtFile() {
 			txtBytes = data
 		}
 		s := replacer.Replace(string(data))
 		if s != string(data) {
 			if err := writeFileAtomic(fp, []byte(s), 0o600); err != nil {
 				errs.add(err)
-			} else if name == "sub/subscription.txt" {
+			} else if fp == d.subTxtFile() {
 				txtBytes = []byte(s)
 			}
 		}
 	}
-	errs.add(recomputeB64(cfg.configDir, txtBytes))
+	errs.add(recomputeB64(d.paths, txtBytes))
 	if errs.err != nil {
 		log.Printf("cert_200 已重签但订阅产物同步失败（下周期重试）：%v", errs.err)
 		return errs.err
 	}
-	certPending.synced = true
+	d.certPending.synced = true
 	return nil
 }
 
 // restartSingBoxForCert 同步完成后（锁外）重启 sing-box 使新证书
 // 生效；失败保留 certPending，下周期只重试重启不清同步进度。
-func restartSingBoxForCert(certPath string) error {
+func (d *daemon) restartSingBoxForCert(certPath string) error {
 	restart := "systemctl,restart,sing-box"
 	if _, err := os.Stat("/etc/init.d/sing-box"); err == nil {
 		restart = "rc-service,sing-box,restart"
@@ -840,7 +865,7 @@ func restartSingBoxForCert(certPath string) error {
 		log.Printf("cert_200 已重签（新到期 %s）但 sing-box 重启失败（下周期重试，也可手动重启）：%v", expiry, err)
 		return err
 	}
-	certPending = nil
+	d.certPending = nil
 	return nil
 }
 
@@ -898,8 +923,10 @@ func fetchTempDomainFrom(port int) string {
 	return ""
 }
 
-func readStateFile(name string) string {
-	data, err := os.ReadFile(filepath.Join(cfg.configDir, name))
+// readStateFile 现读状态文件全文并 TrimSpace（token/域名/secret
+// 每请求/每周期现读，重置立即生效）；path 由 paths 表给出。
+func (d *daemon) readStateFile(path string) string {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return ""
 	}
@@ -910,8 +937,8 @@ func readStateFile(name string) string {
 // .argo-domain，并重算 subscription.b64。临时隧道模式 ws/sub 同域名，订阅
 // 占位符一并刷；Token 模式订阅为固定域名、无订阅占位符，只刷 ws 链接，
 // 旧域名只可能是旧 ws 临时域名，不会碰固定订阅域名。等价原 bash watcher。
-func refreshTempDomain(domain string) error {
-	return refreshTempDomainFiles(cfg.configDir, domain)
+func (d *daemon) refreshTempDomain(domain string) error {
+	return refreshTempDomainFiles(d.paths, domain)
 }
 
 // errCollector firstErr 模式收敛：只记第一个错误，后续错误不覆盖
@@ -938,9 +965,9 @@ func (c *errCollector) addUnlessNotExist(err error) {
 // nil 时现读 txt（调用方没读到/没处理 txt 的路径）：txt 不存在
 // 是正常跳过返回 nil，其余读错与 b64 写错原样返回（与原两处
 // 内联逻辑逐字等价，写错不做 NotExist 过滤）。
-func recomputeB64(dir string, txtBytes []byte) error {
+func recomputeB64(p paths, txtBytes []byte) error {
 	if txtBytes == nil {
-		data, err := os.ReadFile(filepath.Join(dir, "sub/subscription.txt"))
+		data, err := os.ReadFile(p.subTxtFile())
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil
@@ -950,25 +977,25 @@ func recomputeB64(dir string, txtBytes []byte) error {
 		txtBytes = data
 	}
 	encoded := base64.StdEncoding.EncodeToString(txtBytes)
-	return writeFileAtomic(filepath.Join(dir, "sub/subscription.b64"), []byte(encoded), 0o600)
+	return writeFileAtomic(p.subB64File(), []byte(encoded), 0o600)
 }
 
 // refreshTempDomainFiles 共享实现（守护 watcher 与 CLI applyTempDomain 共用）。
 // 任一文件写失败都返回错误且不更新 .argo-domain：watcher 下一周期
 // 见域名仍不一致会自动重试（替换本身幂等），不再吞错假装刷新成功。
-func refreshTempDomainFiles(configDir, domain string) error {
+func refreshTempDomainFiles(p paths, domain string) error {
 	if !validTempDomain(domain) {
 		err := fmt.Errorf("临时域名形态不合法，拒绝刷新：%q", domain)
 		log.Printf("Argo 临时域名刷新失败（下周期重试）：%v", err)
 		return err
 	}
-	lock, err := acquireStateLock(configDir)
+	lock, err := acquireStateLock(p)
 	if err != nil {
 		log.Printf("Argo 临时域名刷新失败（拿不到状态锁，下周期重试）：%v", err)
 		return err
 	}
 	defer unlockFlock(lock)
-	oldB, _ := os.ReadFile(filepath.Join(configDir, ".argo-domain"))
+	oldB, _ := os.ReadFile(p.argoDomainFile())
 	old := strings.TrimSpace(string(oldB))
 	replacements := []string{
 		"TRY_CLOUDFLARE_WS", domain,
@@ -997,8 +1024,12 @@ func refreshTempDomainFiles(configDir, domain string) error {
 	// recomputeB64 省重读且失败时 b64 不超前于 txt；txt 没读到
 	// 时保持 nil，recomputeB64 现读兜底（与原重读语义一致）。
 	var txtBytes []byte
-	for _, name := range []string{"sub/subscription.txt", "sub/subscription-info.txt", "sub/sing-box.json"} {
-		path := filepath.Join(configDir, name)
+	for _, f := range []struct{ rel, path string }{
+		{"sub/subscription.txt", p.subTxtFile()},
+		{"sub/subscription-info.txt", p.subInfoFile()},
+		{"sub/sing-box.json", p.clientConfigFile()},
+	} {
+		name, path := f.rel, f.path
 		info, err := os.Stat(path)
 		if err != nil {
 			errs.addUnlessNotExist(err)
@@ -1028,12 +1059,12 @@ func refreshTempDomainFiles(configDir, domain string) error {
 			txtBytes = []byte(updated)
 		}
 	}
-	errs.add(recomputeB64(configDir, txtBytes))
+	errs.add(recomputeB64(p, txtBytes))
 	if errs.err != nil {
 		log.Printf("Argo 临时域名刷新失败（.argo-domain 未更新，下周期重试）：%v", errs.err)
 		return errs.err
 	}
-	if err := writeFileAtomic(filepath.Join(configDir, ".argo-domain"), []byte(domain), 0o644); err != nil {
+	if err := writeFileAtomic(p.argoDomainFile(), []byte(domain), 0o644); err != nil {
 		log.Printf("Argo 临时域名刷新失败（写 .argo-domain，下周期重试）：%v", err)
 		return err
 	}
