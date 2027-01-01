@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box 安装脚本 v7.27 —— 七个协议
+# sing-box 安装脚本 v7.28 —— 七个协议
 # 菜单/向导/参数/下载/防火墙/sysctl/服务/卸载全在 sb-agent（Go）；本脚本只
 #   探测架构、找到或下载 agent、exec 传参。sb 快捷指令直接指向 agent 二进制。
 #   一行安装：bash <(curl -fsSL https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sing-box-install-optimized.sh) -l
@@ -35,7 +35,7 @@ case "$CONFIG_DIR" in
     *) echo "[ERROR] CONFIG_DIR=$CONFIG_DIR 过浅（至少两级），拒绝使用；请用 /etc/sing-box 这类专用目录。" >&2; exit 1 ;;
 esac
 AGENT_URL="${SB_AGENT_URL:-}"
-[[ -z "$AGENT_URL" ]] && AGENT_URL="https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sb-agent-linux-{arch}"
+[[ -z "$AGENT_URL" ]] && AGENT_URL="https://github.com/Maxrxf/sing-box-next/releases/latest/download/sb-agent-linux-{arch}"
 
 # 探测架构（agent 二进制只有 amd64/arm64；armv7/armv6 需 --agent-bin 自备）
 case "$(uname -m)" in
