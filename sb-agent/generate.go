@@ -784,6 +784,16 @@ func (a *app) generateConfig() {
 		TemplateFile:  filepath.Join(a.genTmp, "client-template.json"),
 		StatsEnabled:  a.stats == "true", StatsSecret: a.statsSecret, StatsPort: statsPort,
 	}
+	if a.warp == "true" {
+		w, err := a.ensureWarp()
+		if err != nil {
+			a.errf("WARP 注册失败：%v", err)
+			a.fixf("检查外网后重跑 generate-config；或 --warp false 关闭 WARP 出站")
+			os.RemoveAll(a.genTmp)
+			os.Exit(1)
+		}
+		p.Warp = w
+	}
 	p.Hy2Up, _ = strconv.Atoi(a.hy2Up)
 	p.Hy2Down, _ = strconv.Atoi(a.hy2Down)
 	p.CDNPort, _ = strconv.Atoi(strOr(a.cdnPort, "443"))
@@ -824,8 +834,8 @@ func (a *app) generateConfig() {
 		SubscribeFiles: a.subscribe != "false", PortMap: a.portMap,
 		SubscribeEnabled: a.subscribeEnabled, SubscribeToken: a.subscribeToken,
 		DynamicSub: a.dynamicSub == "true", ArgoFlag: a.argo == "true",
-		SubscribeArgo: a.subscribeArgo == "true",
-		AlpineNote:    alpineNote,
+		SubscribeArgo: a.subscribeArgo == "true", WarpEnabled: a.warp == "true",
+		AlpineNote: alpineNote,
 	}
 	genErr := generate(p, a.genTmp)
 	if genErr != nil {
