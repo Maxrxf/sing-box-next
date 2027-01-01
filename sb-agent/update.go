@@ -1,6 +1,6 @@
 package main
 
-// agent 自动更新（v7.7）：仓库根 VERSION 文件（"v7.7 sb-agent v2.0.4"）
+// agent 自动更新（v7.8）：仓库根 VERSION 文件（"v7.8 sb-agent v2.0.5"）
 // 与当前 scriptVersion 比对；新版下载对应架构二进制、校验 --version、
 // 原子替换 configDir/sb-agent 并重启守护服务。
 // 手动 sb update-agent 立即更新；守护周期检查默认关，sb -d 第 14 项
@@ -47,7 +47,7 @@ func mirrorURLs(url string) []string {
 	return urls
 }
 
-// parseVersionFile 解析 "v7.7 sb-agent v2.0.4" -> (脚本版, agent 版)；
+// parseVersionFile 解析 "v7.8 sb-agent v2.0.5" -> (脚本版, agent 版)；
 // 只写脚本版时 agent 版为空（校验只验可执行）。
 func parseVersionFile(body string) (string, string) {
 	fields := strings.Fields(body)
