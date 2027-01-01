@@ -211,7 +211,8 @@ func (a *app) doInstall() int {
 	if !a.installSingbox(version) {
 		a.fatalf("检查网络/磁盘空间后重跑 install", "sing-box v%s 安装失败，已中止（现有配置未改动）", version)
 	}
-	ok = a.setupSystemd() && ok
+	// 服务定义已存在也刷新（覆盖 deb 包自带/旧版定义）
+	ok = a.registerService("sing-box", "sing-box", a.singboxCmd()) && ok
 	ok = a.optimizeSystem() && ok
 	needGen := false
 	if _, err := os.Stat(a.configFile()); err != nil {
@@ -470,49 +471,69 @@ func (a *app) doUninstall() int {
 		a.infof("已取消")
 		return 0 // 菜单里取消回菜单，不整进程退出；CLI sb -u 取消同样返回 0
 	}
-	a.clearHoppingRedirect()
+	// residual 收集删不掉/验仍在的残留，结尾如实报告并返回 1，
+	// 不恒报完全清除。
+	var residual []string
+	resid := func(format string, args ...any) {
+		residual = append(residual, fmt.Sprintf(format, args...))
+	}
+	if !a.clearHoppingRedirect() {
+		resid("hy2 端口跳跃 nat 规则可能残留")
+	}
 	if !a.stopServicesForUninstall() {
 		return 1
 	}
 	if a.isAlpine() {
 		for _, svc := range uninstallSvcs {
-			if svc.openrc != "" {
-				a.openrcRemove(svc.openrc)
+			if svc.openrc != "" && !a.openrcRemove(svc.openrc) {
+				resid("OpenRC 服务 %s 未完全移除", openrcSvcName(svc.openrc))
 			}
 		}
 	}
 	switch a.pkg {
 	case "deb":
-		if err := runCmd("apt-get", "remove", "-y", "sing-box"); err != nil {
-			a.warnf("apt-get remove sing-box 失败：%v（二进制可能残留，请手动移除）", err)
+		if err := runCmd("apt-get", "purge", "-y", "sing-box"); err != nil {
+			a.warnf("apt-get purge sing-box 失败：%v", err)
 		}
 	case "rpm":
 		if runCmd("dnf", "remove", "-y", "sing-box") != nil {
 			if err := runCmd("yum", "remove", "-y", "sing-box"); err != nil {
-				a.warnf("dnf/yum remove sing-box 失败：%v（二进制可能残留，请手动移除）", err)
+				a.warnf("dnf/yum remove sing-box 失败：%v", err)
 			}
 		}
-	default:
-		if err := os.Remove(a.binPath); err != nil && !os.IsNotExist(err) {
-			a.warnf("移除 sing-box 二进制 %s 失败：%v", a.binPath, err)
-		}
 	}
+	// binPath 副本（deb/rpm 从 /usr/bin 拷贝、tar 直装）所有分支
+	// 都删；删净与否结尾统一验残留（含包内 /usr/bin/sing-box）。
+	os.Remove(a.binPath)
+	unitRemoved := false
 	for _, svc := range uninstallSvcs {
 		if svc.unit == "" {
 			continue
 		}
 		unitFile := filepath.Join(a.systemdDir, svc.unit+".service")
+		if _, err := os.Stat(unitFile); err == nil {
+			unitRemoved = true
+		}
 		if err := os.Remove(unitFile); err != nil && !os.IsNotExist(err) {
-			a.warnf("移除 systemd unit 失败 %s：%v", unitFile, err)
+			resid("systemd unit %s 删除失败：%v", unitFile, err)
 		}
 	}
 	// 完全清除在下方 RemoveAll configDir 一并完成（含旧清单文件）
 	if data, err := os.ReadFile("/etc/local.d/sing-box.start"); err == nil && strings.Contains(string(data), "sing-box-manual-autostart") {
-		os.Remove("/etc/local.d/sing-box.start")
+		if err := os.Remove("/etc/local.d/sing-box.start"); err != nil {
+			resid("/etc/local.d/sing-box.start 删除失败：%v", err)
+		}
 	}
 	a.removeSbShortcut()
-	if lookPath("systemctl") {
-		cmdOK("systemctl", "daemon-reload")
+	if target, err := os.Readlink(a.sbPath); err == nil {
+		if strings.HasPrefix(target, a.configDir+"/") {
+			resid("sb 快捷方式 %s 残留", a.sbPath)
+		}
+	} else if agentVersionOf(a.sbPath) != "" {
+		resid("sb 快捷方式 %s 残留", a.sbPath)
+	}
+	if unitRemoved && lookPath("systemctl") && !cmdOK("systemctl", "daemon-reload") {
+		resid("systemctl daemon-reload 失败，systemd 可能仍记得已删 unit")
 	}
 	if err := os.RemoveAll(filepath.Join(a.systemdDir, "sing-box.service.d")); err != nil {
 		a.errf("卸载中止：删除 %s 失败：%v，配置未清除", filepath.Join(a.systemdDir, "sing-box.service.d"), err)
@@ -526,6 +547,7 @@ func (a *app) doUninstall() int {
 		return 1
 	}
 	stateF := a.installStateFile()
+	fwReload := false
 	if data, err := os.ReadFile(stateF); err == nil {
 		sysctlContent, _ := os.ReadFile(a.sysctlConf)
 		lines := strings.Split(string(sysctlContent), "\n")
@@ -566,22 +588,48 @@ func (a *app) doUninstall() int {
 				switch backend {
 				case "iptables", "ip6tables":
 					cmdOK(backend, "-D", "INPUT", "-p", proto, "--dport", port, "-j", "ACCEPT")
+					for i := 0; i < 10 && fwRuleExists(backend, proto, port); i++ {
+						if !cmdOK(backend, "-D", "INPUT", "-p", proto, "--dport", port, "-j", "ACCEPT") {
+							break
+						}
+					}
+					if fwRuleExists(backend, proto, port) {
+						resid("%s 放行规则 %s/%s 残留", backend, port, proto)
+					}
+					// 同步删持久化文件自有行，重启不复活（只删自有行）
+					if !stripPersistedFW(proto, port) {
+						resid("防火墙持久化文件中的 %s/%s 放行行删除失败", port, proto)
+					}
 				case "ufw":
 					cmdOK("ufw", "delete", "allow", port+"/"+proto)
+					if fwRuleExists("ufw", proto, port) ||
+						ufwPrefixRuleExists(cmdOut("ufw", "status"), port+"/"+proto+" (v6)") {
+						resid("ufw 放行规则 %s/%s 残留", port, proto)
+					}
 				case "firewalld":
 					cmdOK("firewall-cmd", "--permanent", "--remove-port="+port+"/"+proto)
+					fwReload = true
+					if fwRuleExists("firewalld", proto, port) {
+						resid("firewalld 放行规则 %s/%s 残留", port, proto)
+					}
 				}
 			}
 		}
 		if changed {
 			if err := writeFileAtomicSys(a.sysctlConf, []byte(strings.Join(lines, "\n")), 0o644); err != nil {
-				a.warnf("sysctl 恢复写回失败 %s：%v，请手动核对该文件", a.sysctlConf, err)
+				resid("sysctl 恢复写回失败 %s：%v", a.sysctlConf, err)
 			}
 		}
 		cmdOK("sysctl", "-p")
-		cmdOK("firewall-cmd", "--reload")
+		if fwReload && !cmdOK("firewall-cmd", "--reload") {
+			resid("firewalld reload 失败，运行时放行可能残留")
+		}
 	} else {
-		a.warnf("无安装状态记录（旧版本安装）：为避免误伤，未删除 sysctl 优化项与防火墙放行，请手动核对 /etc/sysctl.conf 与防火墙规则")
+		resid("无安装状态记录（旧版本安装），为避免误伤未恢复 sysctl 优化项与防火墙放行，请手动核对 /etc/sysctl.conf 与防火墙规则")
+	}
+	// 自有标记的 hopping 持久化行无状态记录也清（重启不复活）
+	if !stripPersistedFW("", "") {
+		resid("防火墙持久化文件中的 hy2 端口跳跃行删除失败")
 	}
 	if err := os.RemoveAll(a.configDir); err != nil {
 		a.errf("卸载未完成：删除 %s 失败：%v，未宣称清除（残留文件仍在）", a.configDir, err)
@@ -592,8 +640,21 @@ func (a *app) doUninstall() int {
 		a.errf("卸载未完成：%s 删除后仍存在，未宣称清除", a.configDir)
 		return 1
 	}
-	a.logf("已卸载并完全清除 %s，sysctl 与防火墙放行已恢复（重装为全新凭证和参数）", a.configDir)
+	if _, err := os.Stat(a.binPath); err == nil {
+		resid("sing-box 二进制 %s 残留", a.binPath)
+	}
+	if (a.pkg == "deb" || a.pkg == "rpm") && a.binPath != "/usr/bin/sing-box" {
+		if _, err := os.Stat("/usr/bin/sing-box"); err == nil {
+			resid("包内二进制 /usr/bin/sing-box 残留")
+		}
+	}
 	// B2：菜单保留但内存状态重置，旧 token/协议/Argo 不带进下一次安装
 	a.resetAppAfterUninstall()
+	if len(residual) > 0 {
+		a.errf("卸载未完全清除：%s 已删除，但有残留：%s", a.configDir, strings.Join(residual, "；"))
+		a.fixf("手动处理上述残留后确认；重装为全新凭证和参数")
+		return 1
+	}
+	a.logf("已卸载并完全清除 %s，sysctl 与防火墙放行已恢复（重装为全新凭证和参数）", a.configDir)
 	return 0
 }
