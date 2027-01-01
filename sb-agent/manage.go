@@ -70,7 +70,6 @@ func (a *app) removeSbShortcut() {
 }
 
 func (a *app) showNodes() int {
-	a.refreshTempDomainLive()
 	infoFile := a.subInfoFile()
 	txtFile := a.subTxtFile()
 	if _, e1 := os.Stat(infoFile); e1 != nil {
@@ -172,8 +171,7 @@ func (a *app) showNodes() int {
 // generateAndStart 清旧 Argo 残留 -> 生成 -> 启动 sing-box ->
 // Argo/统计服务（+可选 sb 快捷指令），子项返回值聚合。
 func (a *app) generateAndStart(shortcut bool) bool {
-	ok := a.clearStaleArgoFiles()
-	ok = a.generateConfig() && ok
+	ok := a.generateConfig()
 	a.startService()
 	ok = a.setupServices() && ok
 	if shortcut {
