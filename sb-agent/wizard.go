@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -18,15 +17,15 @@ func (a *app) fastInstall(preloaded bool) {
 	a.protocols = defaultProtocols()
 	a.ports, a.portMap = "", ""
 	a.cdn, a.cdnHost = "", ""
-	if a.argo == "false" {
+	if !a.argo.or(true) {
 		a.println("参数记忆里 Argo 是关的，极速安装沿用关闭（ws 将被跳过；想开用 sb -d 或重跑 install --argo true）。")
 	} else if a.argoAuth != "" {
-		a.argo = "true"
+		a.argo = triTrue
 		a.printf("沿用已配置的 Argo 固定隧道（%s），不换临时隧道。\n", a.argoDomain)
 	} else {
 		a.setArgoTemp()
 	}
-	a.subscribe, a.subscribeArgo, a.dynamicSub, a.stats, a.hy2Realm = "true", "true", "false", "true", "false"
+	a.subscribe, a.subscribeArgo, a.dynamicSub, a.stats, a.hy2Realm = triTrue, triTrue, triFalse, triTrue, triFalse
 	a.setNodeName("", false)
 	a.doInstall()
 }
@@ -40,10 +39,11 @@ func (a *app) customInstall() {
 	a.printf("[步骤 %d] 选择协议（字母多选，如 bcd；a=全选）\n", step)
 	a.printProtoLetters(false)
 	defLetters := protocolsToLetters(strOr(a.protocols, defaultProtocols()))
-	if !a.askProtocols(fmt.Sprintf("请选择 [%s]: ", defLetters), defLetters) {
+	letters, ok := a.askProtocols(fmt.Sprintf("请选择 [%s]: ", defLetters), defLetters)
+	if !ok {
 		return
 	}
-	a.protocols, _ = lettersToProtocols(inputVal)
+	a.protocols, _ = lettersToProtocols(letters)
 	hasWS := hasProto(a.protocols, "vless-ws-tls")
 	hasHy2 := hasProto(a.protocols, "hysteria2")
 	// SNI 只被 reality 类/hy2/tuic/naive 用；只选 ws/snell 时跳过 SNI 问题
@@ -52,7 +52,7 @@ func (a *app) customInstall() {
 	// 直连协议才占公网端口；只选 ws 时端口/NAT 映射都无关
 	hasDirect := a.protocols != "vless-ws-tls"
 	if !hasHy2 {
-		a.hy2Realm = "false"
+		a.hy2Realm = triFalse
 	}
 	if hasDirect {
 		step++
@@ -69,10 +69,11 @@ func (a *app) customInstall() {
 				curPorts = a.ports
 			}
 		}
-		if !a.askInput(fmt.Sprintf("请选择 [%s]: ", defChoice), defChoice, v12) {
+		choice, ok := a.askInput(fmt.Sprintf("请选择 [%s]: ", defChoice), defChoice, v12)
+		if !ok {
 			return
 		}
-		if inputVal == "1" {
+		if choice == "1" {
 			a.ports = ""
 		} else {
 			a.printf("协议顺序：%s\n", a.protocols)
@@ -81,12 +82,13 @@ func (a *app) customInstall() {
 				hint = " [" + curPorts + "]"
 			}
 			protos := a.protocols
-			if !a.askInput(fmt.Sprintf("端口列表（如 443,443,8443，空位=默认）%s: ", hint), curPorts, func(s string) bool {
+			portsIn, ok := a.askInput(fmt.Sprintf("端口列表（如 443,443,8443，空位=默认）%s: ", hint), curPorts, func(s string) bool {
 				return portsListValid(s, protos)
-			}) {
+			})
+			if !ok {
 				return
 			}
-			a.ports = strings.ReplaceAll(inputVal, " ", "")
+			a.ports = strings.ReplaceAll(portsIn, " ", "")
 			a.cliPortsSet = true
 			a.savedProtocols = a.protocols
 		}
@@ -94,7 +96,7 @@ func (a *app) customInstall() {
 		a.ports = ""
 	}
 	// 没选 ws 且订阅关/订阅不走 Argo：隧道无用途，跳过引导细节
-	needArgo := hasWS || (a.subscribe != "false" && a.subscribeArgo != "false")
+	needArgo := hasWS || (a.subscribe.or(true) && a.subscribeArgo.or(true))
 	if needArgo {
 		step++
 		a.println("")
@@ -107,14 +109,14 @@ func (a *app) customInstall() {
 		if !a.argoGuideSelect() {
 			return
 		}
-		if a.argo != "true" && a.protocols == "vless-ws-tls" {
+		if !a.argo.or(false) && a.protocols == "vless-ws-tls" {
 			a.println("只选了 vless-ws-tls，关闭 Argo 没法装，请重新选。")
 			continue
 		}
 		break
 	}
 	if !needArgo {
-		a.argo = "false"
+		a.argo = triFalse
 	}
 	if hasDirect {
 		step++
@@ -124,26 +126,28 @@ func (a *app) customInstall() {
 		if a.portMap != "" {
 			defNat = "y"
 		}
-		if !a.askInput("宿主机是端口映射的吗 [y/N]: ", defNat, vYN) {
+		nat, ok := a.askInput("宿主机是端口映射的吗 [y/N]: ", defNat, vYN)
+		if !ok {
 			return
 		}
-		if inputVal == "y" || inputVal == "Y" {
-			if !a.askInput("外网映射起始端口: ", "", vPort) {
+		if nat == "y" || nat == "Y" {
+			extIn, ok := a.askInput("外网映射起始端口: ", "", vPort)
+			if !ok {
 				return
 			}
-			extBase, _ := strconv.Atoi(inputVal)
+			extBase, _ := strconv.Atoi(extIn)
 			seq := 0
 			seen := map[int]string{}
 			var maps []string
 			for _, proto := range strings.Split(a.protocols, ",") {
 				if proto == "vless-ws-tls" {
 					maps = append(maps, "")
-				} else if v, ok := seen[protoCFPorts[protoIndex(proto)]]; ok {
+				} else if v, ok := seen[cfPortOf(proto)]; ok {
 					maps = append(maps, v)
 				} else {
 					ext := strconv.Itoa(extBase + seq)
 					seq++
-					seen[protoCFPorts[protoIndex(proto)]] = ext
+					seen[cfPortOf(proto)] = ext
 					maps = append(maps, ext)
 				}
 			}
@@ -160,19 +164,20 @@ func (a *app) customInstall() {
 		a.println("")
 		a.printf("[步骤 %d] Hy2 Realm 打洞（无公网入口/NAT 机器用，有公网入口回车跳过）\n", step)
 		defRealm := "n"
-		if a.hy2Realm == "true" {
+		if a.hy2Realm.or(false) {
 			defRealm = "y"
 		}
-		if !a.askInput("启用 Realm 吗 [y/N]: ", defRealm, vYN) {
+		realm, ok := a.askInput("启用 Realm 吗 [y/N]: ", defRealm, vYN)
+		if !ok {
 			return
 		}
-		if inputVal == "y" || inputVal == "Y" {
-			a.hy2Realm, a.hy2Hopping = "true", ""
+		if realm == "y" || realm == "Y" {
+			a.hy2Realm, a.hy2Hopping = triTrue, ""
 			if !a.askRealmCreds() {
 				return
 			}
 		} else {
-			a.hy2Realm = "false"
+			a.hy2Realm = triFalse
 		}
 	}
 	step++
@@ -186,10 +191,11 @@ func (a *app) customInstall() {
 	if nodeDef == "" {
 		nodeDef = a.autoNodeName()
 	}
-	if !a.askInput(fmt.Sprintf("节点名主机名部分，国旗固定（回车用主机名）[%s]: ", nodeDef), nodeDef, vNonempty) {
+	nodeIn, ok := a.askInput(fmt.Sprintf("节点名主机名部分，国旗固定（回车用主机名）[%s]: ", nodeDef), nodeDef, vNonempty)
+	if !ok {
 		return
 	}
-	a.setNodeName(inputVal, true)
+	a.setNodeName(nodeIn, true)
 	if needSNI && !a.askSNI() {
 		return
 	}
@@ -217,31 +223,31 @@ func (a *app) customInstall() {
 			a.printf("  %s 端口 %d\n", p2, lp)
 		}
 	}
-	if a.argo == "true" && a.argoAuth == "" {
+	if a.argo.or(false) && a.argoAuth == "" {
 		a.println("Argo：临时隧道（默认开启）")
 	}
-	if a.argo == "true" && a.argoAuth != "" {
+	if a.argo.or(false) && a.argoAuth != "" {
 		if a.isArgoJSONAuth() {
 			a.printf("Argo：固定隧道 Json %s（ws+订阅共用固定域名）\n", a.argoDomain)
 		} else {
 			a.printf("Argo：固定隧道 Token %s（订阅固定、ws 临时；面板 ingress 需指 127.0.0.1:%d）\n", a.argoDomain, agentPort)
 		}
 	}
-	if a.argo != "true" {
+	if !a.argo.or(false) {
 		a.println("Argo：关（ws 与订阅无隧道，sb -d 可开启）")
 	}
 	switch {
 	case a.cdn == "off":
 		a.println("CDN 优选：关（Argo ws 连接地址=隧道域名）")
-	case a.argo == "true":
+	case a.argo.or(false):
 		a.printf("CDN 优选：%s（Argo ws 连接地址，SNI/Host=隧道域名）\n", strOr(a.cdn, "默认 "+cdnDomains[0]))
 	}
-	if a.argo == "true" && a.subscribeArgo == "true" {
+	if a.argo.or(false) && a.subscribeArgo.or(false) {
 		a.println("订阅：经 Argo 隧道对外（独立 token 链接，装完在节点信息里看）")
 	} else {
 		a.println("订阅：无外部链接（Argo 未开或订阅 Argo 已关，本地文件仍生成）")
 	}
-	if a.hy2Realm == "true" {
+	if a.hy2Realm.or(false) {
 		a.printf("Hy2 Realm：开（%s，与端口跳跃互斥）\n", a.hy2RealmURL)
 	}
 	if needSNI {
@@ -249,10 +255,11 @@ func (a *app) customInstall() {
 	} else {
 		a.printf("节点名：%s\n", a.nodeName)
 	}
-	if !a.askInput("确认安装吗 [Y/n]: ", "y", vYN) {
+	confirm, ok := a.askInput("确认安装吗 [Y/n]: ", "y", vYN)
+	if !ok {
 		return
 	}
-	if inputVal != "y" && inputVal != "Y" {
+	if confirm != "y" && confirm != "Y" {
 		a.println("已取消，未做任何改动。")
 		return
 	}
@@ -263,36 +270,40 @@ func (a *app) portMapWizard() int {
 	a.println("=== 端口映射设置（NAT/LXC 主机用）===")
 	a.printf("可选协议（字母对照）：%s\n", protoLetterHint)
 	var protos []string
-	if !a.askInput("要装哪些协议（字母组合如 bcd，a=全选，回车=全选 7 个）: ", "", func(s string) bool {
+	letters, ok := a.askInput("要装哪些协议（字母组合如 bcd，a=全选，回车=全选 7 个）: ", "", func(s string) bool {
 		if s == "" {
 			return true
 		}
 		_, ok := lettersToProtocols(s)
 		return ok
-	}) {
+	})
+	if !ok {
 		return 1
 	}
-	if inputVal == "" {
-		protos = append(protos, protoNames...)
+	if letters == "" {
+		for _, d := range protoDefs {
+			protos = append(protos, d.name)
+		}
 	} else {
-		joined, _ := lettersToProtocols(inputVal)
+		joined, _ := lettersToProtocols(letters)
 		protos = strings.Split(joined, ",")
 	}
 	a.println("内网监听端口：1. " + cf443Label)
 	a.println("              2. 手动指定（逗号分隔，与协议顺序对齐，空位=默认）")
-	if !a.askInput("请选择 [1]: ", "1", v12) {
+	layoutInput, ok := a.askInput("请选择 [1]: ", "1", v12)
+	if !ok {
 		return 1
 	}
-	layoutInput := inputVal
 	manualPorts := ""
 	if layoutInput == "2" {
 		protoStr := strings.Join(protos, ",")
-		if !a.askInput("端口列表（如 443,443,8443，空位=默认）: ", "", func(s string) bool {
+		portsIn, ok := a.askInput("端口列表（如 443,443,8443，空位=默认）: ", "", func(s string) bool {
 			return portsListValid(s, protoStr)
-		}) {
+		})
+		if !ok {
 			return 1
 		}
-		manualPorts = strings.ReplaceAll(inputVal, " ", "")
+		manualPorts = strings.ReplaceAll(portsIn, " ", "")
 	}
 	var manualArr []string
 	if manualPorts != "" {
@@ -303,15 +314,15 @@ func (a *app) portMapWizard() int {
 		if i < len(manualArr) && manualArr[i] != "" {
 			internals = append(internals, manualArr[i])
 		} else {
-			internals = append(internals, strconv.Itoa(protoCFPorts[protoIndex(proto)]))
+			internals = append(internals, strconv.Itoa(cfPortOf(proto)))
 		}
 	}
-	if !a.askInput("外网映射起始端口（宿主机分给你的起始端口，直接回车=逐项填写）: ", "", func(s string) bool {
+	extBase, ok := a.askInput("外网映射起始端口（宿主机分给你的起始端口，直接回车=逐项填写）: ", "", func(s string) bool {
 		return s == "" || vPort(s)
-	}) {
+	})
+	if !ok {
 		return 1
 	}
-	extBase := inputVal
 	var maps []string
 	seen := map[string]string{}
 	seq := 0
@@ -329,23 +340,25 @@ func (a *app) portMapWizard() int {
 				base, _ := strconv.Atoi(extBase)
 				external = strconv.Itoa(base + seq)
 				seq++
-				if !a.askInput(fmt.Sprintf("%s 内网 %s -> 外网 [%s]（回车确认，输入数字改，输入 - 跳过映射）: ", proto, internal, external), "", func(s string) bool {
+				extIn, ok := a.askInput(fmt.Sprintf("%s 内网 %s -> 外网 [%s]（回车确认，输入数字改，输入 - 跳过映射）: ", proto, internal, external), "", func(s string) bool {
 					return s == "" || s == "-" || vPort(s)
-				}) {
+				})
+				if !ok {
 					return 1
 				}
-				if inputVal == "-" {
+				if extIn == "-" {
 					external = ""
-				} else if inputVal != "" {
-					external = inputVal
+				} else if extIn != "" {
+					external = extIn
 				}
 			} else {
-				if !a.askInput(fmt.Sprintf("%s 内网 %s -> 外网端口（回车=同号）: ", proto, internal), "", func(s string) bool {
+				extIn, ok := a.askInput(fmt.Sprintf("%s 内网 %s -> 外网端口（回车=同号）: ", proto, internal), "", func(s string) bool {
 					return s == "" || vPort(s)
-				}) {
+				})
+				if !ok {
 					return 1
 				}
-				external = inputVal
+				external = extIn
 			}
 			seen[internal] = external
 			maps = append(maps, external)
@@ -381,14 +394,11 @@ func (a *app) readLine(prompt string) (string, bool) {
 	return line, true
 }
 
-var inputVal string
-
 // noteInputError 记录一次交互输入错误；连续达 5 次退出。msg 为空用默认提示。
 func (a *app) noteInputError(msg string) {
 	a.inputErrs++
 	if a.inputErrs >= 5 {
-		a.errf("输入错误达 5 次，脚本退出")
-		os.Exit(1)
+		a.fatalf("", "输入错误达 5 次，脚本退出")
 	}
 	if msg == "" {
 		msg = "输入有误，请重新输入"
@@ -396,19 +406,20 @@ func (a *app) noteInputError(msg string) {
 	a.printf("%s（剩余 %d 次）\n", msg, 5-a.inputErrs)
 }
 
-func (a *app) askInput(prompt, def string, validator func(string) bool) bool {
+// askInput 提问并校验（空输入取 def，校验失败重试、连续 5 次退出）；
+// 返回 (值, true)，EOF/取消返回 ("", false)，调用方直接落底返回。
+func (a *app) askInput(prompt, def string, validator func(string) bool) (string, bool) {
 	for {
 		v, ok := a.readLine(prompt)
 		if !ok {
-			return false
+			return "", false
 		}
 		if v == "" {
 			v = def
 		}
-		inputVal = v
 		if validator == nil || validator(v) {
 			a.inputErrs = 0
-			return true
+			return v, true
 		}
 		a.noteInputError("")
 	}
