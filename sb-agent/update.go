@@ -1,0 +1,183 @@
+package main
+
+// agent 自动更新（v7.6）：仓库根 VERSION 文件（"v7.6 sb-agent v2.0.3"）
+// 与当前 scriptVersion 比对；新版下载对应架构二进制、校验 --version、
+// 原子替换 configDir/sb-agent 并重启守护服务。
+// 手动 sb update-agent 立即更新；守护周期检查默认关，sb -d 第 14 项
+// 或 --auto-update true 开启后每 24h 检查并自动更新。
+
+import (
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+)
+
+const defaultVersionURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/VERSION"
+
+// agentVersionURL 版本文件 URL：SB_AGENT_VERSION_URL 覆盖；否则由 agent
+// 下载 URL 推导（.../sb-agent-linux-{arch} -> .../VERSION），自定义 URL
+// 推导不出时回退默认仓库。
+func agentVersionURL(agentURL string) string {
+	if v := os.Getenv("SB_AGENT_VERSION_URL"); v != "" {
+		return v
+	}
+	if strings.Contains(agentURL, "sb-agent-linux-{arch}") {
+		return strings.Replace(agentURL, "sb-agent-linux-{arch}", "VERSION", 1)
+	}
+	return defaultVersionURL
+}
+
+// mirrorURLs 直连 + GitHub 镜像 fallback（与 downloadBinary 同策略）
+func mirrorURLs(url string) []string {
+	urls := []string{url}
+	mirror := envOr("SB_GH_MIRROR", "https://gh-proxy.com/")
+	if mirror == "none" || mirror == "off" || mirror == "-" {
+		mirror = ""
+	}
+	if mirror != "" && (strings.HasPrefix(url, "https://github.com/") ||
+		strings.HasPrefix(url, "https://raw.githubusercontent.com/")) {
+		urls = append(urls, strings.TrimSuffix(mirror, "/")+"/"+url)
+	}
+	return urls
+}
+
+// parseVersionFile 解析 "v7.6 sb-agent v2.0.3" -> (脚本版, agent 版)；
+// 只写脚本版时 agent 版为空（校验只验可执行）。
+func parseVersionFile(body string) (string, string) {
+	fields := strings.Fields(body)
+	if len(fields) == 0 {
+		return "", ""
+	}
+	script := strings.TrimPrefix(fields[0], "v")
+	agent := ""
+	for _, f := range fields[1:] {
+		if strings.HasPrefix(f, "v") && strings.Contains(f, ".") {
+			agent = f
+		}
+	}
+	return script, agent
+}
+
+func fetchRemoteVersion(agentURL string) (string, string, error) {
+	var lastErr error
+	for _, u := range mirrorURLs(agentVersionURL(agentURL)) {
+		client := &http.Client{Timeout: 30 * time.Second}
+		resp, err := client.Get(u)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		buf := make([]byte, 4096)
+		n, _ := resp.Body.Read(buf)
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			lastErr = fmt.Errorf("%s 返回 %d", u, resp.StatusCode)
+			continue
+		}
+		script, agent := parseVersionFile(string(buf[:n]))
+		if script == "" {
+			lastErr = fmt.Errorf("%s 内容无法解析", u)
+			continue
+		}
+		return script, agent, nil
+	}
+	return "", "", lastErr
+}
+
+// agentArch 当前架构的二进制后缀（只发布 amd64/arm64）
+func agentArch() string {
+	switch runtime.GOARCH {
+	case "amd64", "arm64":
+		return runtime.GOARCH
+	}
+	return ""
+}
+
+// downloadAgentBinary 下载并原子替换 dest；verify 验 --version 可执行
+// 且（版本文件给了 agent 版时）版本串匹配。失败不动现有 dest。
+func downloadAgentBinary(agentURL, dest, wantAgentVer string) bool {
+	arch := agentArch()
+	if arch == "" || agentURL == "" {
+		return false
+	}
+	url := strings.ReplaceAll(agentURL, "{arch}", arch)
+	verify := func(p string) bool {
+		out := cmdOut(p, "--version")
+		if !strings.Contains(out, "sb-agent") {
+			return false
+		}
+		return wantAgentVer == "" || strings.Contains(out, wantAgentVer)
+	}
+	a := &app{out: os.Stdout, errOut: os.Stderr, logFile: os.DevNull}
+	return a.downloadBinary(url, dest, verify)
+}
+
+// updateAgentCore 检查并（有新版时）更新；返回 (已更新, 错误说明)
+func updateAgentCore(agentURL, configDir string) (bool, string) {
+	remote, wantAgent, err := fetchRemoteVersion(agentURL)
+	if err != nil {
+		return false, fmt.Sprintf("查最新版失败：%v", err)
+	}
+	cur := strings.TrimPrefix(scriptVersion, "v")
+	if versionCompare(remote, cur) <= 0 {
+		return false, fmt.Sprintf("已是最新版 %s（仓库 v%s）", scriptVersion, remote)
+	}
+	dest := filepath.Join(configDir, "sb-agent")
+	if !downloadAgentBinary(agentURL, dest, wantAgent) {
+		return false, fmt.Sprintf("下载/校验新版 v%s 失败，现有二进制未动", remote)
+	}
+	return true, fmt.Sprintf("已更新到 v%s", remote)
+}
+
+// sb update-agent：手动立即更新 + 重启守护
+func (a *app) doUpdateAgent() int {
+	a.checkRoot()
+	a.loadLastArgs()
+	if a.agentURL == "" {
+		a.errf("agent 下载 URL 已禁用（--agent-url -），无法自动更新")
+		return 1
+	}
+	a.infof("当前 %s（%s），检查仓库最新版...", scriptVersion, version)
+	updated, msg := updateAgentCore(a.agentURL, a.configDir)
+	if !updated {
+		if strings.HasPrefix(msg, "已是最新版") {
+			a.logf("%s", msg)
+			return 0
+		}
+		a.errf("%s", msg)
+		return 1
+	}
+	a.logf("sb-agent %s", msg)
+	a.detectOS()
+	if a.restartRegisteredService("agent", "sb-agent 守护进程", "sing-box-agent") {
+		a.logf("守护进程已重启到新版")
+	} else {
+		a.warnf("守护服务重启失败或未注册，新二进制下次启动服务时生效")
+	}
+	return 0
+}
+
+// daemonAutoUpdate 守护周期检查（开启时每 24h）：有新版下载替换后
+// 拉起 detached 重启命令再退出本进程，由 init 用新二进制拉起。
+func daemonAutoUpdate() {
+	agentURL := envOr("SB_AGENT_URL", defaultAgentURL)
+	updated, msg := updateAgentCore(agentURL, cfg.configDir)
+	if !updated {
+		log.Printf("agent 自动更新检查：%s", msg)
+		return
+	}
+	log.Printf("agent 自动更新：%s，重启守护进程", msg)
+	restart := "systemctl restart sing-box-agent"
+	if _, err := os.Stat("/etc/init.d/sing-box-agent"); err == nil {
+		restart = "rc-service sing-box-agent restart"
+	}
+	cmd := exec.Command("sh", "-c", "sleep 1; "+restart)
+	cmd.Start()
+	os.Exit(0)
+}
