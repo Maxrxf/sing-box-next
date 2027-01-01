@@ -750,14 +750,17 @@ func TestDoUninstallCancelAndFull(t *testing.T) {
 		t.Error("cancel must keep configDir")
 	}
 
+	rules := overrideFWDirs(t)
+	writeFile(t, filepath.Join(rules, "rules.v4"),
+		"*filter\n-A INPUT -p tcp -m tcp --dport 443 -j ACCEPT\n-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT\nCOMMIT\n")
 	log := filepath.Join(t.TempDir(), "cmds.log")
 	fakePATH(t, map[string]string{
 		"apt-get":             "echo apt-get \"$@\" >> " + log,
 		"systemctl":           "echo systemctl \"$@\" >> " + log + "; [ \"$1\" = is-active ] && exit 1; exit 0",
 		"sysctl":              "echo sysctl \"$@\" >> " + log,
 		"firewall-cmd":        "echo firewall-cmd \"$@\" >> " + log,
-		"iptables":            "echo iptables \"$@\" >> " + log,
-		"ip6tables":           "echo ip6tables \"$@\" >> " + log,
+		"iptables":            "echo iptables \"$@\" >> " + log + "; [ \"$1\" = -C ] && exit 1; exit 0",
+		"ip6tables":           "echo ip6tables \"$@\" >> " + log + "; [ \"$1\" = -C ] && exit 1; exit 0",
 		"ufw":                 "echo ufw \"$@\" >> " + log,
 		"journalctl":          "exit 0",
 		"rc-service":          "exit 1",
@@ -790,13 +793,77 @@ func TestDoUninstallCancelAndFull(t *testing.T) {
 	}
 	// sysctlConf 在 configDir 内随目录删除，恢复逻辑已执行（命令日志为证）
 	cmds, _ := os.ReadFile(log)
-	for _, want := range []string{"sysctl -p", "iptables -D INPUT -p tcp --dport 443"} {
+	for _, want := range []string{"sysctl -p", "iptables -D INPUT -p tcp --dport 443", "apt-get purge -y sing-box"} {
 		if !strings.Contains(string(cmds), want) {
 			t.Errorf("uninstall commands missing %q:\n%s", want, cmds)
 		}
 	}
 	if strings.Contains(string(cmds), "ufw delete") {
 		t.Errorf("pre-existing ufw rule must not be deleted:\n%s", cmds)
+	}
+	// 持久化文件只删自有 443 行，22 行保留（重启不复活自有规则）
+	data, _ := os.ReadFile(filepath.Join(rules, "rules.v4"))
+	if strings.Contains(string(data), "--dport 443") ||
+		!strings.Contains(string(data), "--dport 22") {
+		t.Errorf("persisted rules strip wrong:\n%s", data)
+	}
+}
+
+// deb/rpm 分支也删 binPath 副本；删不掉如实报残留、返回 1，
+// 不恒报完全清除。
+func TestDoUninstallBinPathAndResidual(t *testing.T) {
+	requireRoot(t)
+	if _, err := os.Stat("/usr/bin/sing-box"); err == nil {
+		t.Skip("本机有包内 /usr/bin/sing-box，残留判定受环境影响")
+	}
+	overrideFWDirs(t)
+	fakePATH(t, map[string]string{
+		"apt-get":      "exit 0",
+		"dnf":          "exit 0",
+		"systemctl":    `[ "$1" = is-active ] && exit 1; exit 0`,
+		"sysctl":       "exit 0",
+		"firewall-cmd": "exit 0",
+		"iptables":     `[ "$1" = -C ] && exit 1; exit 0`,
+		"ip6tables":    `[ "$1" = -C ] && exit 1; exit 0`,
+		"ufw":          "exit 0",
+		"rc-service":   "exit 1",
+		"rc-update":    "exit 0",
+	})
+	setup := func() *app {
+		a := installedFixture(t, "y\n")
+		a.sysctlConf = filepath.Join(t.TempDir(), "sysctl.conf")
+		writeFile(t, a.sysctlConf, "net.core.default_qdisc=fq\n")
+		writeFile(t, a.installStateFile(), "sysctl|net.core.default_qdisc|1|fq\n")
+		writeFile(t, filepath.Join(a.systemdDir, "sing-box.service"), "[Service]\n")
+		os.Symlink(filepath.Join(a.configDir, "sb-agent"), a.sbPath)
+		return a
+	}
+	a := setup()
+	a.binPath = filepath.Join(t.TempDir(), "sing-box") // configDir 外的副本
+	writeFile(t, a.binPath, "fakebin")
+	if code := a.doUninstall(); code != 0 {
+		t.Fatalf("uninstall code=%d out:\n%s\n%s", code, outStr(a), a.errOut)
+	}
+	if _, err := os.Stat(a.binPath); !os.IsNotExist(err) {
+		t.Error("binPath copy must be removed in deb/rpm branch too")
+	}
+	if !strings.Contains(outStr(a), "已卸载并完全清除") {
+		t.Errorf("clean uninstall should claim complete:\n%s", outStr(a))
+	}
+	// binPath 是非空目录删不掉 -> 残留报告 + 返回 1
+	b := setup()
+	b.binPath = filepath.Join(t.TempDir(), "sing-box")
+	writeFile(t, filepath.Join(b.binPath, "keep"), "x")
+	if code := b.doUninstall(); code != 1 {
+		t.Fatalf("residual uninstall code=%d want 1 out:\n%s\n%s", code, outStr(b), b.errOut)
+	}
+	all := outStr(b) + b.errOut.(*strings.Builder).String()
+	if !strings.Contains(all, "残留") || !strings.Contains(all, b.binPath) ||
+		strings.Contains(all, "已卸载并完全清除") {
+		t.Errorf("residual must be reported, complete-clear must not be claimed:\n%s", all)
+	}
+	if _, err := os.Stat(b.configDir); !os.IsNotExist(err) {
+		t.Error("configDir should still be removed")
 	}
 }
 
