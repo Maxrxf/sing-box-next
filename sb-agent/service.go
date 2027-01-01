@@ -272,8 +272,7 @@ func (a *app) ensureOpenRC() {
 		cmdOK("rc-service", "openrc", "start")
 	}
 	if !a.hasOpenRC() {
-		a.errf("Alpine 强制 OpenRC，但 OpenRC 不可用（rc-service/rc-update/openrc-run 缺失或 /etc/init.d 不可写）。请手动 apk add openrc 并确认 OpenRC 已启动后重跑。")
-		os.Exit(1)
+		a.fatalf("", "Alpine 强制 OpenRC，但 OpenRC 不可用（rc-service/rc-update/openrc-run 缺失或 /etc/init.d 不可写）。请手动 apk add openrc 并确认 OpenRC 已启动后重跑。")
 	}
 }
 func (a *app) serviceConfigured(name string) bool {
@@ -288,14 +287,12 @@ func (a *app) writeOpenRCServiceEnv(name, label, cmd, envFile string) {
 	svc := openrcSvcName(name)
 	path := filepath.Join(a.initdDir, svc)
 	if err := writeFileAtomicSys(path, []byte(openrcDefinitionEnv(name, label, cmd, a.configDir, envFile)), 0o755); err != nil {
-		a.errf("OpenRC 服务定义落盘失败 %s：%v", path, err)
-		a.fixf("确认 %s 可写且 OpenRC 已安装（apk add openrc），修好后重跑 generate-config", a.initdDir)
-		os.Exit(1)
+		a.fatalf(fmt.Sprintf("确认 %s 可写且 OpenRC 已安装（apk add openrc），修好后重跑 generate-config", a.initdDir), "OpenRC 服务定义落盘失败 %s：%v", path, err)
 	}
 	if !cmdOK("rc-update", "add", svc, "default") {
 		a.warnf("rc-update add %s default 失败，开机自启可能未注册（手动：rc-update add %s default）", svc, svc)
 	}
-	os.Remove(filepath.Join(a.configDir, "run-"+name+".sh"))
+	os.Remove(a.runScriptFile(name))
 }
 
 // waitServiceDead 停服务后验进程已死（最多约 5 秒），仍活着上报 false。
@@ -331,7 +328,7 @@ func (a *app) openrcRemove(name string) {
 		a.warnf("rc-update del %s default 失败，开机自启项可能残留", svc)
 	}
 	for _, f := range []string{filepath.Join(a.initdDir, svc), filepath.Join(a.runDir, svc+".pid"),
-		filepath.Join(a.configDir, "run-"+name+".sh"), filepath.Join(a.configDir, name+".pid")} {
+		a.runScriptFile(name), a.manualPidFile(name)} {
 		if err := os.Remove(f); err != nil && !os.IsNotExist(err) {
 			a.warnf("移除服务文件失败 %s：%v", f, err)
 		}
@@ -354,9 +351,7 @@ func (a *app) registerServiceEnv(key, label, cmd, envFile string) {
 	unit := systemdUnitName(key)
 	path := filepath.Join(a.systemdDir, unit+".service")
 	if err := writeFileAtomicSys(path, []byte(systemdDefinitionEnv(key, cmd, a.configDir, envFile)), 0o644); err != nil {
-		a.errf("systemd 服务定义落盘失败 %s：%v", path, err)
-		a.fixf("确认 %s 可写，修好后重跑 generate-config", a.systemdDir)
-		os.Exit(1)
+		a.fatalf(fmt.Sprintf("确认 %s 可写，修好后重跑 generate-config", a.systemdDir), "systemd 服务定义落盘失败 %s：%v", path, err)
 	}
 	if !cmdOK("systemctl", "daemon-reload") {
 		a.warnf("systemctl daemon-reload 失败，%s 新定义可能未被 systemd 读到", unit)
@@ -405,7 +400,7 @@ func (a *app) manualStart(name, label string) bool {
 		a.printf("%s 已在运行（pid %s）\n", label, a.manualPID(name))
 		return true
 	}
-	os.Remove(filepath.Join(a.configDir, "run-"+name+".sh"))
+	os.Remove(a.runScriptFile(name))
 	if cmdOK("rc-service", svc, "start") {
 		time.Sleep(time.Second)
 		if a.manualRunning(name) {
@@ -459,29 +454,26 @@ var (
 func (a *app) detectArgoType(protocols string) {
 	a.argoEnabled, a.argoTunnel, a.subscribeEnabled = false, false, false
 	a.argoType, a.argoRuns, a.argoDomainEff = "", "", ""
-	if a.argo != "true" {
+	if !a.argo.or(false) {
 		return
 	}
 	hasWS := strings.Contains(protocols, "vless-ws-tls")
-	if !hasWS && a.subscribeArgo != "true" {
+	if !hasWS && !a.subscribeArgo.or(false) {
 		a.warnf("没选 vless-ws-tls 且订阅 Argo 已关闭，Argo 已跳过")
 		return
 	}
 	// 固定域名进 tunnel.yml/链接前字段级校验：带空格/控制字符的
 	// last-args 值不得注入 yml 或守护参数。
 	if a.argoDomain != "" && !vDomain(a.argoDomain) {
-		a.errf("Argo 固定域名非法：%q（须合法域名，如 tunnel.example.com）", a.argoDomain)
-		a.fixf("sb -d 第 5 项改对 --argo-domain，或清空走临时隧道")
-		os.Exit(1)
+		a.fatalf("sb -d 第 5 项改对 --argo-domain，或清空走临时隧道", "Argo 固定域名非法：%q（须合法域名，如 tunnel.example.com）", a.argoDomain)
 	}
 	if !vArgoToken(a.argoAuth) {
-		os.Remove(filepath.Join(a.configDir, ".argo-token"))
+		os.Remove(a.argoTokenFile())
 	}
 	switch {
 	case a.argoAuth != "" && strings.Contains(a.argoAuth, "TunnelSecret"):
 		if a.argoDomain == "" {
-			a.errf("Json 模式 Argo 需要 --argo-domain（固定隧道域名）")
-			os.Exit(1)
+			a.fatalf("", "Json 模式 Argo 需要 --argo-domain（固定隧道域名）")
 		}
 		a.argoType, a.argoDomainEff = "json", a.argoDomain
 		var authObj map[string]any
@@ -495,41 +487,34 @@ func (a *app) detectArgoType(protocols string) {
 			}
 		}
 		if tunnelID == "" {
-			a.errf("Argo Json 里找不到 TunnelID，请检查 --argo-auth 的内容")
-			os.Exit(1)
+			a.fatalf("", "Argo Json 里找不到 TunnelID，请检查 --argo-auth 的内容")
 		}
 		if !tunnelIDShapeRe.MatchString(tunnelID) {
-			a.errf("Argo Json 里 TunnelID 形态非法：%q（拒绝拼进 tunnel.yml）", tunnelID)
-			a.fixf("从 Cloudflare 面板重新复制隧道 Json 凭证后重跑")
-			os.Exit(1)
+			a.fatalf("从 Cloudflare 面板重新复制隧道 Json 凭证后重跑", "Argo Json 里 TunnelID 形态非法：%q（拒绝拼进 tunnel.yml）", tunnelID)
 		}
 		a.ensureDirs()
-		if err := writeFileAtomicSys(filepath.Join(a.configDir, "tunnel.json"), []byte(a.argoAuth), 0o600); err != nil {
-			a.errf("写入 tunnel.json 失败：%v", err)
-			os.Exit(1)
+		if err := writeFileAtomicSys(a.tunnelJSONFile(), []byte(a.argoAuth), 0o600); err != nil {
+			a.fatalf("", "写入 tunnel.json 失败：%v", err)
 		}
-		if a.subscribeArgo == "true" {
+		if a.subscribeArgo.or(false) {
 			a.ensureSubscribeToken()
 		}
 		yml := fmt.Sprintf("tunnel: %s\ncredentials-file: %s/tunnel.json\ningress:\n  - hostname: %s\n    service: http://127.0.0.1:%d\n  - service: http_status:404\n",
 			tunnelID, a.configDir, a.argoDomainEff, agentPort)
-		if err := writeFileAtomicSys(filepath.Join(a.configDir, "tunnel.yml"), []byte(yml), 0o644); err != nil {
-			a.errf("写入 tunnel.yml 失败：%v", err)
-			os.Exit(1)
+		if err := writeFileAtomicSys(a.tunnelYMLFile(), []byte(yml), 0o644); err != nil {
+			a.fatalf("", "写入 tunnel.yml 失败：%v", err)
 		}
-		a.argoRuns = fmt.Sprintf("%s tunnel --no-autoupdate --edge-ip-version auto --protocol http2 --config %s run", svcQuoteArg(a.cloudflaredBin()), svcQuoteArg(filepath.Join(a.configDir, "tunnel.yml")))
+		a.argoRuns = fmt.Sprintf("%s tunnel --no-autoupdate --edge-ip-version auto --protocol http2 --config %s run", svcQuoteArg(a.cloudflaredBin()), svcQuoteArg(a.tunnelYMLFile()))
 		a.infof("Argo：Json 模式，隧道域名 %s", a.argoDomainEff)
 	case vArgoToken(a.argoAuth):
 		if a.argoDomain == "" {
-			a.errf("Token 模式 Argo 需要 --argo-domain（固定隧道域名）")
-			os.Exit(1)
+			a.fatalf("", "Token 模式 Argo 需要 --argo-domain（固定隧道域名）")
 		}
 		a.argoType, a.argoDomainEff = "token", ""
 		a.ensureDirs()
-		envPath := filepath.Join(a.configDir, ".argo-token")
+		envPath := a.argoTokenFile()
 		if err := writeFileAtomicSys(envPath, []byte("TUNNEL_TOKEN='"+strings.ReplaceAll(a.argoAuth, "'", "'\\''")+"'\n"), 0o600); err != nil {
-			a.errf("写入 Argo Token 环境文件失败：%v", err)
-			os.Exit(1)
+			a.fatalf("", "写入 Argo Token 环境文件失败：%v", err)
 		}
 		a.argoRuns = fmt.Sprintf("%s tunnel --no-autoupdate --edge-ip-version auto --protocol http2 run", svcQuoteArg(a.cloudflaredBin()))
 		a.infof("Argo：Token 模式，订阅走固定域名 %s（面板 ingress 请指向 http://127.0.0.1:%d），ws 走独立临时隧道", a.argoDomain, agentPort)
@@ -538,14 +523,12 @@ func (a *app) detectArgoType(protocols string) {
 		a.argoRuns = a.tempTunnelCmd()
 		a.infof("Argo：临时隧道模式，域名将从启动日志里抓（trycloudflare.com，每次重启都会变）")
 	case a.argoDomain != "" && a.argoAuth == "":
-		a.errf("给了 --argo-domain 却没给 --argo-auth：固定隧道需要 Json 或 Token 认证；想用临时隧道就别给域名，用 --argo-temp")
-		os.Exit(1)
+		a.fatalf("", "给了 --argo-domain 却没给 --argo-auth：固定隧道需要 Json 或 Token 认证；想用临时隧道就别给域名，用 --argo-temp")
 	default:
-		a.errf("ARGO_AUTH 无法识别：要么是含 TunnelSecret 的 Json，要么是 120-250 字符的 Token；API 建隧道那套本脚本没做")
-		os.Exit(1)
+		a.fatalf("", "ARGO_AUTH 无法识别：要么是含 TunnelSecret 的 Json，要么是 120-250 字符的 Token；API 建隧道那套本脚本没做")
 	}
 	a.argoEnabled = hasWS
-	a.subscribeEnabled = a.subscribeArgo == "true"
+	a.subscribeEnabled = a.subscribeArgo.or(false)
 	a.argoTunnel = true
 }
 func (a *app) tempTunnelCmd() string {
@@ -584,7 +567,7 @@ func (a *app) setupStatsService() {
 		return
 	}
 	a.resolveAgentMode()
-	if a.stats == "true" {
+	if a.stats.or(false) {
 		a.requireAgent()
 		a.ensureStatsSecret()
 	}
@@ -616,7 +599,7 @@ func (a *app) applyTempDomain(domain string) bool {
 	if domain == "" {
 		return false
 	}
-	if err := refreshTempDomainFiles(a.configDir, domain); err != nil {
+	if err := refreshTempDomainFiles(a.paths, domain); err != nil {
 		a.warnf("Argo 临时域名 %s 写入订阅文件失败：%v（链接暂仍是旧域名，守护会重试）", domain, err)
 		a.fixf("确认 %s/sub 可写后 sb -n 查看；持续失败重跑 generate-config", a.configDir)
 		return false
@@ -650,7 +633,7 @@ func (a *app) refreshTempDomainLive() {
 func (a *app) startCloudflaredService(name, cmd, label string) {
 	envFile := ""
 	if name == "argo" && a.argoType == "token" {
-		envFile = filepath.Join(a.configDir, ".argo-token")
+		envFile = a.argoTokenFile()
 	}
 	a.registerServiceEnv(name, label, cmd, envFile)
 	if a.restartRegisteredService(name, label, name) && !a.isAlpine() {
@@ -722,7 +705,7 @@ func (a *app) startService() {
 		}
 		a.errf("sing-box 启动失败（常见：端口被占用/配置错误）")
 		a.fixf("看日志 tail -n 50 %s/log/sing-box.log；端口占用则 sb -d 第 1 项换端口，配置问题重跑 generate-config", a.configDir)
-		if data, err := os.ReadFile(filepath.Join(a.configDir, "log/sing-box.log")); err == nil {
+		if data, err := os.ReadFile(a.singBoxLogFile()); err == nil {
 			lines := strings.Split(string(data), "\n")
 			if len(lines) > 50 {
 				lines = lines[len(lines)-50:]
@@ -804,16 +787,16 @@ func (a *app) showStats(action string) int {
 	}
 	// stats 开关以 config 反推为准（与 derive 一致）
 	a.deriveStateFromConfig()
-	if a.stats != "true" {
+	if !a.stats.or(false) {
 		a.println("流量统计已关闭（sb -d 第 11 项或 --stats true 可开启，开启后重新生成配置生效）。")
 		return 0
 	}
-	secretB, err := os.ReadFile(filepath.Join(a.configDir, ".stats-secret"))
+	secretB, err := os.ReadFile(a.statsSecretFile())
 	if err != nil {
 		a.println("流量统计还没生效：当前配置是旧版本生成的，没有统计段。重跑一次 generate-config（或 sb -d 改任意参数）即可开启，凭证不变。")
 		return 0
 	}
-	agentPath := filepath.Join(a.configDir, "sb-agent")
+	agentPath := a.agentFile()
 	if action == "reset" {
 		a.dangerf("重置将清零累计流量与按协议统计，历史用量不可恢复（配置与节点不受影响）")
 		if _, err := os.Stat(agentPath); err == nil &&
@@ -834,7 +817,7 @@ func (a *app) showStats(action string) int {
 	if live == nil {
 		a.printf("sing-box 未运行或统计 API（127.0.0.1:%d）不可达，下面是采样守护最后记录的累计值。\n修复：sb -s 启动 sing-box 后再 sb -t；仍不可达重跑 generate-config。\n", statsPort)
 	}
-	stateData, err := os.ReadFile(filepath.Join(a.configDir, ".stats-state.json"))
+	stateData, err := os.ReadFile(a.statsStateFile())
 	if err != nil {
 		a.println("还没有采样数据（采样守护刚启动或 sing-box 还没跑起来），稍后再 sb -t。")
 		return 0
