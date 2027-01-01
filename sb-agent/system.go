@@ -953,6 +953,7 @@ func (a *app) resolveAgentMode() {
 			return
 		}
 		a.warnf("sb-agent 下载/校验失败（%s）", url)
+		a.fixf("检查网络/GitHub 可达性（直连失败会自动试镜像，SB_GH_MIRROR 可换镜像），或 --agent-bin 指定本地二进制")
 	}
 }
 func (a *app) requireAgent() {
@@ -960,7 +961,8 @@ func (a *app) requireAgent() {
 	if a.agentMode {
 		return
 	}
-	a.errf("未找到 sb-agent 二进制，订阅/流量统计/Argo 分流无法工作。获取方式任选其一：把 sb-agent-linux-<arch> 放到脚本同目录；或 --agent-bin <路径> 指定；或 --agent-url <URL> 下载（URL 支持 {arch} 占位符）。")
+	a.errf("未找到 sb-agent 二进制，订阅/流量统计/Argo 分流无法工作")
+	a.fixf("把 sb-agent-linux-<arch> 放到脚本同目录，或 --agent-bin <路径> 指定，或 --agent-url <URL> 下载（支持 {arch} 占位符）；已有旧版可 sb update-agent")
 	os.Exit(1)
 }
 func (a *app) agentNeeded() bool {
@@ -1161,7 +1163,8 @@ func (a *app) installCloudflared() bool {
 		a.infof("cloudflared 已安装")
 		return true
 	}
-	a.warnf("cloudflared 下载/校验失败，Argo 服务跳过")
+	a.warnf("cloudflared 下载/校验失败，Argo 服务跳过（订阅/ws 隧道暂不可用）")
+	a.fixf("检查网络后重跑 generate-config，或 sb -a 重启 Argo")
 	return false
 }
 func (a *app) setupSubscribeService() {
@@ -1225,7 +1228,8 @@ func (a *app) fetchTempDomain() {
 		time.Sleep(time.Second)
 	}
 	if domain == "" {
-		a.warnf("还没取到 ws 临时隧道域名（Argo 可能还在连 Cloudflare），sb-agent 守护会继续盯，拿到后自动回填；也可稍后看日志（systemd: journalctl -u argo -u argo-ws；Alpine: tail %s/log/argo.log %s/log/argo-ws.log）", a.configDir, a.configDir)
+		a.warnf("还没取到 ws 临时隧道域名（Argo 可能还在连 Cloudflare），sb-agent 守护会继续盯，拿到后自动回填")
+		a.fixf("稍后 sb -n 查看；持续无域名则 sb -a 重启 Argo，并看日志（systemd: journalctl -u argo -u argo-ws；Alpine: tail %s/log/argo.log %s/log/argo-ws.log）", a.configDir, a.configDir)
 		return
 	}
 	a.applyTempDomain(domain)
@@ -1257,7 +1261,8 @@ func (a *app) setupArgo() {
 	a.setupSubscribeService()
 	a.setupAgentService()
 	if !a.installCloudflared() {
-		a.warnf("cloudflared 不可用，Argo 隧道未启动（修好网络后重跑 generate-config）")
+		a.warnf("cloudflared 不可用，Argo 隧道未启动（订阅/ws 不可达）")
+		a.fixf("检查网络后重跑 generate-config，或 sb -d 第 5 项重新配置 Argo")
 		return
 	}
 	switch a.argoType {
@@ -1305,7 +1310,8 @@ func (a *app) startService() {
 			a.logf("sing-box 运行中 ✅（pid %s，日志 %s/log/sing-box.log，sb -s 可启停）", a.manualPID("sing-box"), a.configDir)
 			return
 		}
-		a.errf("sing-box 启动失败，看日志：tail -n 50 %s/log/sing-box.log", a.configDir)
+		a.errf("sing-box 启动失败（常见：端口被占用/配置错误）")
+		a.fixf("看日志 tail -n 50 %s/log/sing-box.log；端口占用则 sb -d 第 1 项换端口，配置问题重跑 generate-config", a.configDir)
 		if data, err := os.ReadFile(filepath.Join(a.configDir, "log/sing-box.log")); err == nil {
 			lines := strings.Split(string(data), "\n")
 			if len(lines) > 50 {
@@ -1329,7 +1335,8 @@ func (a *app) startService() {
 		}
 		a.println(strings.Join(lines, "\n"))
 	} else {
-		a.errf("启动失败，看 log：journalctl -u sing-box -n 50 --no-pager")
+		a.errf("sing-box 启动失败（常见：端口被占用/配置错误）")
+		a.fixf("看日志 journalctl -u sing-box -n 50 --no-pager；端口占用则 sb -d 第 1 项换端口，配置问题重跑 generate-config")
 		a.println(cmdOut("journalctl", "-u", "sing-box", "-n", "50", "--no-pager"))
 		os.Exit(1)
 	}
@@ -1399,6 +1406,7 @@ func (a *app) showStats(action string) int {
 	}
 	agentPath := filepath.Join(a.configDir, "sb-agent")
 	if action == "reset" {
+		a.dangerf("重置将清零累计流量与按协议统计，历史用量不可恢复（配置与节点不受影响）")
 		if _, err := os.Stat(agentPath); err == nil &&
 			cmdOK(agentPath, "--config-dir", a.configDir, "--stats-port", strconv.Itoa(statsPort), "--reset") {
 			a.println("流量统计已重置，从现在起重新累计。")
@@ -1415,7 +1423,7 @@ func (a *app) showStats(action string) int {
 	a.println(" 流量统计（本地统计，不上报；上传=客户端→服务器，下载=服务器→客户端）")
 	a.println("==================================================")
 	if live == nil {
-		a.printf("sing-box 未运行或统计 API（127.0.0.1:%d）不可达，下面是采样守护最后记录的累计值。\n", statsPort)
+		a.printf("sing-box 未运行或统计 API（127.0.0.1:%d）不可达，下面是采样守护最后记录的累计值。\n修复：sb -s 启动 sing-box 后再 sb -t；仍不可达重跑 generate-config。\n", statsPort)
 	}
 	stateData, err := os.ReadFile(filepath.Join(a.configDir, ".stats-state.json"))
 	if err != nil {
