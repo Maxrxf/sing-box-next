@@ -198,3 +198,26 @@ func TestGenArgoWSPreferred(t *testing.T) {
 		}
 	}
 }
+
+// v7.20：入站关 tcp_fast_open、服务端 log warn、short_id 新装 16 hex
+func TestGenNoTFOWarnLogShortID16(t *testing.T) {
+	out := runGenParams(t, testParams())
+	cfgText, _ := os.ReadFile(filepath.Join(out, "config.json"))
+	if strings.Contains(string(cfgText), "tcp_fast_open") {
+		t.Errorf("server config should not contain tcp_fast_open:\n%s", cfgText)
+	}
+	cfg := readJSON(t, filepath.Join(out, "config.json"))
+	if logObj, _ := cfg["log"].(map[string]any); logObj["level"] != "warn" {
+		t.Errorf("server log level = %v, want warn", logObj["level"])
+	}
+	if sid := randHex(8); len(sid) != 16 || !validShortID(sid) {
+		t.Errorf("new short_id = %q, want 16 hex chars valid", sid)
+	}
+	if validShortID(randHex(9)) {
+		t.Error("18 hex chars should be invalid short_id")
+	}
+	// 存量 8 hex 读回复用仍合法（不断链）
+	if !validShortID("aaaa1111") {
+		t.Error("legacy 8 hex short_id should stay valid")
+	}
+}
