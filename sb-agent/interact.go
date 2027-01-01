@@ -498,7 +498,10 @@ func (a *app) changeParams() int {
 		a.println(" 12. Hy2 Realm 打洞 当前: 关（无公网入口/NAT 机器用，与端口跳跃互斥）")
 	}
 	a.println(" 0. 返回")
-	if !a.askInput("请选择要改的编号: ", "0", nil) {
+	if !a.askInput("请选择要改的编号: ", "0", func(s string) bool {
+		n, err := strconv.Atoi(s)
+		return err == nil && n >= 0 && n <= 13
+	}) {
 		return 0
 	}
 	switch inputVal {
@@ -574,12 +577,10 @@ func (a *app) changeParams() int {
 			a.serverIPOver, a.serverIP = inputVal, inputVal
 		}
 	case "8":
-		if !a.askInput(fmt.Sprintf("生成订阅 true/false [%s]: ", strOr(a.subscribe, "true")), strOr(a.subscribe, "true"), vNonempty) {
+		if !a.askInput(fmt.Sprintf("生成订阅 true/false [%s]: ", strOr(a.subscribe, "true")), strOr(a.subscribe, "true"), func(s string) bool {
+			return s == "true" || s == "false"
+		}) {
 			return 0
-		}
-		if inputVal != "true" && inputVal != "false" {
-			a.println("只能填 true 或 false")
-			return 1
 		}
 		a.subscribe = inputVal
 	case "9":
@@ -660,7 +661,7 @@ func (a *app) changeParams() int {
 			a.subscribeArgo, a.subscribeToken = "true", ""
 		}
 	default:
-		a.println("无效编号")
+		a.noteInputError("无效编号")
 		return 1
 	}
 	a.regenerateAndRestart()
@@ -1060,35 +1061,36 @@ func (a *app) customInstall() {
 func (a *app) portMapWizard() int {
 	a.println("=== 端口映射设置（NAT/LXC 主机用）===")
 	a.printf("可选协议：%s\n", strings.Join(protoNames, ", "))
-	protoInput, ok := a.readLine("要装哪些协议（逗号分隔，回车=全选 7 个）: ")
-	if !ok {
+	var protos []string
+	if !a.askInput("要装哪些协议（逗号分隔，回车=全选 7 个）: ", "", func(s string) bool {
+		if s == "" {
+			return true
+		}
+		seen := map[string]bool{}
+		for _, raw := range strings.Split(s, ",") {
+			norm := normalizeProtocol(strings.ReplaceAll(raw, " ", ""))
+			if !isSupported(norm) || seen[norm] {
+				return false
+			}
+			seen[norm] = true
+		}
+		return true
+	}) {
 		return 1
 	}
-	var protos []string
-	if protoInput == "" {
+	if inputVal == "" {
 		protos = append(protos, protoNames...)
 	} else {
-		for _, raw := range strings.Split(protoInput, ",") {
-			norm := normalizeProtocol(strings.ReplaceAll(raw, " ", ""))
-			if !isSupported(norm) {
-				a.errf("不支持的协议：%s（只留：xtls-reality / hysteria2 / tuic / vless-ws-tls / anytls-reality / naive / snell）", raw)
-				return 1
-			}
-			for _, p := range protos {
-				if p == norm {
-					a.errf("协议重复：%s", norm)
-					return 1
-				}
-			}
-			protos = append(protos, norm)
+		for _, raw := range strings.Split(inputVal, ",") {
+			protos = append(protos, normalizeProtocol(strings.ReplaceAll(raw, " ", "")))
 		}
 	}
 	a.println("内网监听端口：1. " + cf443Label + "")
 	a.println("              2. 手动指定（逗号分隔，与协议顺序对齐，空位=默认）")
-	layoutInput, _ := a.readLine("请选择 [1]: ")
-	if layoutInput == "" {
-		layoutInput = "1"
+	if !a.askInput("请选择 [1]: ", "1", v12) {
+		return 1
 	}
+	layoutInput := inputVal
 	manualPorts := ""
 	switch layoutInput {
 	case "1":
@@ -1100,9 +1102,6 @@ func (a *app) portMapWizard() int {
 			return 1
 		}
 		manualPorts = strings.ReplaceAll(inputVal, " ", "")
-	default:
-		a.errf("只能选 1（CF443系默认）或 2（手动指定）")
-		return 1
 	}
 	var manualArr []string
 	if manualPorts != "" {
@@ -1116,7 +1115,12 @@ func (a *app) portMapWizard() int {
 			internals = append(internals, strconv.Itoa(protoCFPorts[protoIndex(proto)]))
 		}
 	}
-	extBase, _ := a.readLine("外网映射起始端口（宿主机分给你的起始端口，直接回车=逐项填写）: ")
+	if !a.askInput("外网映射起始端口（宿主机分给你的起始端口，直接回车=逐项填写）: ", "", func(s string) bool {
+		return s == "" || vPort(s)
+	}) {
+		return 1
+	}
+	extBase := inputVal
 	var maps []string
 	seen := map[string]string{}
 	seq := 0
@@ -1134,14 +1138,23 @@ func (a *app) portMapWizard() int {
 				base, _ := strconv.Atoi(extBase)
 				external = strconv.Itoa(base + seq)
 				seq++
-				ans, _ := a.readLine(fmt.Sprintf("%s 内网 %s -> 外网 [%s]（回车确认，输入数字改，输入 - 跳过映射）: ", proto, internal, external))
-				if ans == "-" {
+				if !a.askInput(fmt.Sprintf("%s 内网 %s -> 外网 [%s]（回车确认，输入数字改，输入 - 跳过映射）: ", proto, internal, external), "", func(s string) bool {
+					return s == "" || s == "-" || vPort(s)
+				}) {
+					return 1
+				}
+				if inputVal == "-" {
 					external = ""
-				} else if ans != "" {
-					external = ans
+				} else if inputVal != "" {
+					external = inputVal
 				}
 			} else {
-				external, _ = a.readLine(fmt.Sprintf("%s 内网 %s -> 外网端口（回车=同号）: ", proto, internal))
+				if !a.askInput(fmt.Sprintf("%s 内网 %s -> 外网端口（回车=同号）: ", proto, internal), "", func(s string) bool {
+					return s == "" || vPort(s)
+				}) {
+					return 1
+				}
+				external = inputVal
 			}
 			seen[internal] = external
 			maps = append(maps, external)
@@ -1256,10 +1269,18 @@ func (a *app) mainMenu() {
 		a.hint(" 9. 流量统计 (sb -t) ")
 		a.hint(" 10. 卸载 (sb -u) ")
 		a.hint(" 0. 退出 ")
-		choice, ok := a.readLine("\n 请选择: ")
-		if !ok {
-			a.println("")
-			return
+		var choice string
+		for {
+			c, ok := a.readLine("\n 请选择: ")
+			if !ok {
+				a.println("")
+				return
+			}
+			if n, err := strconv.Atoi(c); err == nil && n >= 0 && n <= 10 {
+				choice = c
+				break
+			}
+			a.noteInputError("请输入正确数字 [0-10]")
 		}
 		switch choice {
 		case "1":
@@ -1286,9 +1307,8 @@ func (a *app) mainMenu() {
 			a.doUninstall()
 		case "0":
 			return
-		default:
-			a.println("请输入正确数字 [0-10]")
 		}
+		a.inputErrs = 0
 		a.println("")
 		if isTTY(os.Stdin) {
 			if _, ok := a.readLine("按回车返回菜单..."); !ok {
