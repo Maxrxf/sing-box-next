@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/rsa"
@@ -10,10 +11,12 @@ import (
 	"encoding/pem"
 	"math/big"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 )
 
 func TestPortsAndLetters(t *testing.T) {
@@ -364,7 +367,7 @@ func TestResetAppAfterUninstall(t *testing.T) {
 func TestConfirmStatsReset(t *testing.T) {
 	for input, want := range map[string]bool{"y\n": true, "Y\n": true, "n\n": false, "\n": false, "": false} {
 		a := testApp(t)
-		a.in = newLineReader(strings.NewReader(input))
+		a.in = bufio.NewReader(strings.NewReader(input))
 		if got := a.confirmStatsReset(); got != want {
 			t.Errorf("confirmStatsReset(%q) = %v, want %v", input, got, want)
 		}
@@ -973,14 +976,13 @@ func TestParseIPNetipEquivalence(t *testing.T) {
 	}
 }
 
-// 标准包收敛手工等价物：urlPathBase/siblingURL（原 path）、
-// isSpaceRune/hasControl（原 unicode）、lineReader（原 bufio）。
+// 标准包收敛：siblingURL（path.Base）、hasControl（unicode）、bufio 读行。
 func TestStdlibConvergenceEquivalence(t *testing.T) {
 	for in, want := range map[string]string{
-		"": ".", "/": ".", "/a/b/c": "c", "/a/b/": "b", "file": "file", "/file": "file",
+		"": ".", "/": "/", "/a/b/c": "c", "/a/b/": "b", "file": "file", "/file": "file",
 	} {
-		if got := urlPathBase(in); got != want {
-			t.Errorf("urlPathBase(%q)=%q want %q", in, got, want)
+		if got := path.Base(in); got != want {
+			t.Errorf("path.Base(%q)=%q want %q", in, got, want)
 		}
 	}
 	for in, want := range map[string]string{
@@ -995,26 +997,26 @@ func TestStdlibConvergenceEquivalence(t *testing.T) {
 		}
 	}
 	for _, r := range []rune{'\t', '\n', '\v', '\f', '\r', ' ', 0x85, 0xa0, 0x1680, 0x2000, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000} {
-		if !isSpaceRune(r) {
-			t.Errorf("isSpaceRune(%U)=false", r)
+		if !unicode.IsSpace(r) {
+			t.Errorf("unicode.IsSpace(%U)=false", r)
 		}
 	}
 	for _, r := range []rune{'a', 0x200b, 0xfeff, 0x00ad} {
-		if isSpaceRune(r) {
-			t.Errorf("isSpaceRune(%U)=true", r)
+		if unicode.IsSpace(r) {
+			t.Errorf("unicode.IsSpace(%U)=true", r)
 		}
 	}
 	if !hasControl("a\x00b") || !hasControl("a\x7fb") || !hasControl("a\u009fb") || hasControl("abc") {
 		t.Error("hasControl wrong")
 	}
-	lr := newLineReader(strings.NewReader("one\ntwo\npartial"))
+	lr := bufio.NewReader(strings.NewReader("one\ntwo\npartial"))
 	for _, want := range []string{"one\n", "two\n", "partial"} {
 		chunk, err := lr.ReadSlice('\n')
 		if string(chunk) != want {
-			t.Errorf("lineReader chunk=%q want %q err=%v", chunk, want, err)
+			t.Errorf("bufio chunk=%q want %q err=%v", chunk, want, err)
 		}
 	}
 	if chunk, err := lr.ReadSlice('\n'); len(chunk) != 0 || err == nil {
-		t.Errorf("lineReader EOF chunk=%q err=%v", chunk, err)
+		t.Errorf("bufio EOF chunk=%q err=%v", chunk, err)
 	}
 }
