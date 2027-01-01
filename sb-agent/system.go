@@ -567,7 +567,7 @@ func (a *app) ensureCert() (string, string) {
 	key := filepath.Join(a.configDir, "cert/key.pem")
 	if _, e1 := os.Stat(cert); e1 != nil {
 		if _, e2 := os.Stat(key); e2 != nil {
-			sni := strOr(a.sni, "www.microsoft.com")
+			sni := strOr(a.sni, "gateway.icloud.com")
 			exec.Command("openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", key, "-out", cert,
 				"-days", "3650", "-nodes", "-subj", "/CN="+sni).Run()
 			os.Chmod(key, 0o600)
@@ -580,7 +580,7 @@ func (a *app) ensureCert() (string, string) {
 func (a *app) ensureCert200() string {
 	cert200 := filepath.Join(a.configDir, "cert/cert_200.pem")
 	key := filepath.Join(a.configDir, "cert/key.pem")
-	sni := strOr(a.sni, "www.microsoft.com")
+	sni := strOr(a.sni, "gateway.icloud.com")
 	need := false
 	if c := parseCertFile(cert200); c == nil {
 		need = true
