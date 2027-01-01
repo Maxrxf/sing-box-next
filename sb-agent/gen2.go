@@ -4,8 +4,11 @@ package main
 // 服务端 config.json 组装、subscription.b64。
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -66,12 +69,247 @@ func validateTemplateData(data []byte) bool {
 	return hasOutbound && hasNode
 }
 
-// 内嵌等价模板兜底（dns/tun+mixed/分组/分流骨架，自有编写）
+// defaultTemplateHashOK 默认模板 SHA256 pin 校验：常量为空（未 pin）时放行，
+// 靠白名单+客户端 check 兜底；填入真实哈希后不符即拒绝。
+func defaultTemplateHashOK(data []byte) bool {
+	if defaultTemplateSHA256 == "" {
+		return true
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]) == strings.ToLower(defaultTemplateSHA256)
+}
+
+func jFilterKeys(obj jObj, allowed ...string) jObj {
+	set := map[string]bool{}
+	for _, k := range allowed {
+		set[k] = true
+	}
+	var out jObj
+	for _, pr := range obj {
+		if set[pr.k] {
+			out = append(out, pr)
+		}
+	}
+	return out
+}
+
+func jSet(obj jObj, key string, val any) jObj {
+	for i, pr := range obj {
+		if pr.k == key {
+			obj[i].v = val
+			return obj
+		}
+	}
+	return append(obj, jPair{key, val})
+}
+
+func isLoopbackHost(h string) bool {
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(h, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+// sanitizeTemplateData 模板字段白名单：顶层只留 log/dns/inbounds/outbounds/
+// route/experimental 的安全字段。剔除 log.output/cache_file.path 等写文件字段、
+// clash_api secret 与非回环 external_controller、非客户端型 inbounds、
+// 模板自带代理 outbounds、本地/http rule_set；inbounds 监听强制回环（tun 除外）；
+// route rules 原样保留（含未知字段，兼容新版规则字段）。
+func sanitizeTemplateData(data []byte) ([]byte, bool) {
+	if !validateTemplateData(data) {
+		return nil, false
+	}
+	v, err := parseOrdered(data)
+	if err != nil {
+		return nil, false
+	}
+	obj, ok := v.(jObj)
+	if !ok {
+		return nil, false
+	}
+	obj = jFilterKeys(obj, "log", "dns", "inbounds", "outbounds", "route", "experimental")
+	for i, pr := range obj {
+		switch pr.k {
+		case "log":
+			if o, ok := pr.v.(jObj); ok {
+				obj[i].v = jFilterKeys(o, "level", "timestamp", "disabled")
+			}
+		case "dns":
+			if o, ok := pr.v.(jObj); ok {
+				o = jFilterKeys(o, "servers", "rules", "final", "strategy", "disable_cache",
+					"disable_expire", "independent_cache", "cache_capacity", "optimistic",
+					"reverse_mapping", "client_subnet")
+				if sv, ok := o.get("servers"); ok {
+					if arr, ok := sv.([]any); ok {
+						for j, e := range arr {
+							if so, ok := e.(jObj); ok {
+								so = jFilterKeys(so, "type", "tag", "server", "server_port",
+									"detour", "domain_resolver", "predefined", "inet4_range", "inet6_range", "tls")
+								if tv, ok := so.get("tls"); ok {
+									if to, ok := tv.(jObj); ok {
+										so = jSet(so, "tls", jFilterKeys(to, "enabled", "server_name", "alpn"))
+									}
+								}
+								arr[j] = so
+							}
+						}
+						o = jSet(o, "servers", arr)
+					}
+				}
+				obj[i].v = o
+			}
+		case "inbounds":
+			if arr, ok := pr.v.([]any); ok {
+				var kept []any
+				for _, e := range arr {
+					iobj, ok := e.(jObj)
+					if !ok {
+						continue
+					}
+					typ, _ := iobj.get("type")
+					switch typ {
+					case "tun":
+						iobj = jFilterKeys(iobj, "type", "tag", "address", "mtu", "auto_route",
+							"strict_route", "route_address", "route_exclude_address", "stack", "platform")
+						if pv, ok := iobj.get("platform"); ok {
+							if po, ok := pv.(jObj); ok {
+								po = jFilterKeys(po, "http_proxy")
+								if hv, ok := po.get("http_proxy"); ok {
+									if ho, ok := hv.(jObj); ok {
+										ho = jFilterKeys(ho, "enabled", "server", "server_port")
+										if srv, _ := ho.get("server"); srv != nil {
+											if str, ok := srv.(string); !ok || !isLoopbackHost(str) {
+												ho = jSet(ho, "server", "127.0.0.1")
+											}
+										}
+										po = jSet(po, "http_proxy", ho)
+									}
+								}
+								iobj = jSet(iobj, "platform", po)
+							}
+						}
+						kept = append(kept, iobj)
+					case "mixed", "socks", "http":
+						iobj = jFilterKeys(iobj, "type", "tag", "listen", "listen_port", "udp_timeout")
+						if lv, _ := iobj.get("listen"); lv != nil {
+							if str, ok := lv.(string); !ok || !isLoopbackHost(str) {
+								iobj = jSet(iobj, "listen", "127.0.0.1")
+							}
+						} else {
+							iobj = jSet(iobj, "listen", "127.0.0.1")
+						}
+						kept = append(kept, iobj)
+					}
+					// 其余 inbound 类型（服务端协议监听）一律剔除
+				}
+				obj[i].v = kept
+			}
+		case "outbounds":
+			if arr, ok := pr.v.([]any); ok {
+				var kept []any
+				for _, e := range arr {
+					if str, ok := e.(string); ok {
+						if str == "<OUTBOUND_REPLACE>" {
+							kept = append(kept, e)
+						}
+						continue
+					}
+					oobj, ok := e.(jObj)
+					if !ok {
+						continue
+					}
+					typ, _ := oobj.get("type")
+					switch typ {
+					case "selector":
+						kept = append(kept, jFilterKeys(oobj, "type", "tag", "outbounds", "default", "interrupt_exist_connections"))
+					case "urltest":
+						kept = append(kept, jFilterKeys(oobj, "type", "tag", "outbounds", "url", "interval", "tolerance", "idle_timeout", "interrupt_exist_connections"))
+					case "direct", "block", "dns":
+						kept = append(kept, jFilterKeys(oobj, "type", "tag"))
+					}
+					// 模板自带代理出站（带服务器/凭证）剔除，节点只来自注入
+				}
+				obj[i].v = kept
+			}
+		case "route":
+			if o, ok := pr.v.(jObj); ok {
+				o = jFilterKeys(o, "rules", "rule_set", "final", "auto_detect_interface",
+					"default_domain_resolver", "default_interface", "override_android_vpn")
+				if rv, ok := o.get("rule_set"); ok {
+					if arr, ok := rv.([]any); ok {
+						var kept []any
+						for _, e := range arr {
+							ro, ok := e.(jObj)
+							if !ok {
+								continue
+							}
+							typ, _ := ro.get("type")
+							switch typ {
+							case "remote":
+								url, _ := ro.get("url")
+								if str, ok := url.(string); ok && strings.HasPrefix(str, "https://") {
+									kept = append(kept, jFilterKeys(ro, "type", "tag", "format", "url", "update_interval"))
+								}
+							case "inline":
+								kept = append(kept, jFilterKeys(ro, "type", "tag", "rules"))
+							}
+							// local/path rule_set（读本地文件）剔除
+						}
+						o = jSet(o, "rule_set", kept)
+					}
+				}
+				obj[i].v = o
+			}
+		case "experimental":
+			if o, ok := pr.v.(jObj); ok {
+				o = jFilterKeys(o, "cache_file", "clash_api")
+				if cv, ok := o.get("cache_file"); ok {
+					if co, ok := cv.(jObj); ok {
+						o = jSet(o, "cache_file", jFilterKeys(co, "enabled", "store_fakeip", "store_dns", "store_rdrc"))
+					}
+				}
+				if cv, ok := o.get("clash_api"); ok {
+					if co, ok := cv.(jObj); ok {
+						co = jFilterKeys(co, "external_controller", "default_mode") // secret/external_ui 剔除
+						keep := true
+						if ev, ok := co.get("external_controller"); ok {
+							str, _ := ev.(string)
+							host, port, err := net.SplitHostPort(str)
+							if err != nil || !vPort(port) {
+								keep = false
+							} else if !isLoopbackHost(host) {
+								co = jSet(co, "external_controller", net.JoinHostPort("127.0.0.1", port))
+							}
+						}
+						if keep {
+							o = jSet(o, "clash_api", co)
+						} else {
+							o = jFilterKeys(o, "cache_file")
+						}
+					}
+				}
+				obj[i].v = o
+			}
+		}
+	}
+	out := marshalOrdered(obj)
+	if !validateTemplateData(out) {
+		return nil, false
+	}
+	return out, true
+}
+
+// 内嵌等价模板兜底（dns/tun+mixed/分组/分流骨架，自有编写）。
+// clash_api 只听回环 127.0.0.1:9090 且不设 secret：secret 写死在模板会变成
+// 所有安装共用的已知值，比无 secret 更差；回环监听下本机进程可达是客户端
+// dashboard 的固有取舍，sanitizeTemplateData 会剔除模板注入的 secret 并
+// 把非回环 external_controller 强制改回回环。
 const embeddedTemplate = `{
   "log": {"level": "warn", "timestamp": true},
   "experimental": {
     "cache_file": {"enabled": true, "store_fakeip": true, "store_dns": true},
-    "clash_api": {"external_controller": "127.0.0.1:9090", "external_ui": "ui", "default_mode": "rule"}
+    "clash_api": {"external_controller": "127.0.0.1:9090", "default_mode": "rule"}
   },
   "dns": {
     "servers": [
@@ -146,6 +384,11 @@ func (g *genOut) mergeClientConfig() error {
 	if err != nil {
 		return err
 	}
+	clean, ok := sanitizeTemplateData(tplData)
+	if !ok {
+		return fmt.Errorf("客户端模板白名单清洗后不可用（占位符丢失或结构非法）")
+	}
+	tplData = clean
 	tpl, err := parseOrdered(tplData)
 	if err != nil {
 		return fmt.Errorf("客户端模板解析失败: %w", err)
