@@ -25,10 +25,11 @@ import (
 	"unicode"
 )
 
-const scriptVersion = "v7.26"
+const scriptVersion = "v7.27"
 const fallbackVersion = "1.14.11"
 const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
 const defaultAgentURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sb-agent-linux-{arch}"
+const defaultSNI = "gateway.icloud.com"
 
 var protoNames = []string{"xtls-reality", "hysteria2", "anytls-reality", "tuic", "naive", "snell", "vless-ws-tls"}
 var protoLetters = []string{"b", "c", "d", "e", "f", "g", "h"}
@@ -331,6 +332,12 @@ func v123(s string) bool { return vChoice('3')(s) && s != "0" }
 func vArgoJSON(s string) bool {
 	return strings.Contains(s, `"TunnelSecret"`) && strings.Contains(s, `"TunnelID"`)
 }
+
+// isArgoJSONAuth 当前 argoAuth 是否 Json 固定隧道凭据（统一判定，与
+// vArgoJSON 同标准：含带引号的 "TunnelSecret" 与 "TunnelID"；Token 里
+// 恰含 TunnelSecret 子串不再误判为 Json）。
+func (a *app) isArgoJSONAuth() bool { return vArgoJSON(a.argoAuth) }
+
 func vArgoToken(s string) bool { return argoTokenRe.MatchString(s) }
 
 // ---------- 入口字段校验 helpers ----------
@@ -469,7 +476,13 @@ func isSupported(name string) bool { return protoIndex(name) >= 0 }
 // 协议选择输入只接受字母：a=全选，b-h 组合如 bcdf。
 // 全名/别名不再解析（展示文案仍保留全名+字母保可读性）；
 // 内部 a.protocols 仍存全名逗号串（配置反推/生成用）。
-const protoLetterHint = "a=全选 b=xtls-reality c=hysteria2 d=anytls-reality e=tuic f=naive g=snell h=vless-ws-tls"
+var protoLetterHint = func() string {
+	parts := make([]string, len(protoNames))
+	for i, p := range protoNames {
+		parts[i] = protoLetters[i] + "=" + p
+	}
+	return "a=全选 " + strings.Join(parts, " ")
+}()
 
 func lettersToProtocols(input string) (string, bool) {
 	input = strings.TrimSpace(input)
@@ -479,15 +492,16 @@ func lettersToProtocols(input string) (string, bool) {
 	if input == "a" {
 		return defaultProtocols(), true
 	}
+	lo, hi := protoLetters[0][0], protoLetters[len(protoLetters)-1][0]
 	var idx []int
 	seen := map[byte]bool{}
 	for i := 0; i < len(input); i++ {
 		ch := input[i]
-		if ch < 'b' || ch > 'h' || seen[ch] {
+		if ch < lo || ch > hi || seen[ch] {
 			return "", false
 		}
 		seen[ch] = true
-		idx = append(idx, int(ch-'b'))
+		idx = append(idx, int(ch-lo))
 	}
 	sort.Ints(idx) // 归一化为协议表顺序，节点/端口列表顺序与输入顺序无关
 	out := make([]string, len(idx))
@@ -504,7 +518,7 @@ func protocolsToLetters(list string) string {
 			b.WriteString(protoLetters[i])
 		}
 	}
-	if b.String() == "bcdefgh" {
+	if b.String() == strings.Join(protoLetters, "") {
 		return "a"
 	}
 	return b.String()
@@ -540,18 +554,17 @@ func (a *app) protosInclude(name string) bool {
 }
 
 // ---------- 端口推算 ----------
-func portsFor(list string, table []int) string {
+func defaultPortsFor(list string) string {
 	var out []string
 	for _, p := range strings.Split(list, ",") {
 		i := protoIndex(p)
 		if i < 0 {
 			i = 0
 		}
-		out = append(out, strconv.Itoa(table[i]))
+		out = append(out, strconv.Itoa(protoCFPorts[i]))
 	}
 	return strings.Join(out, ",")
 }
-func defaultPortsFor(list string) string { return portsFor(list, protoCFPorts) }
 func remapPortsFor(oldList, oldPorts, newList string) string {
 	olds := strings.Split(oldList, ",")
 	ops := strings.Split(oldPorts, ",")
@@ -1112,7 +1125,6 @@ func (a *app) loadLastArgsFile(path string) {
 	if a.nodeName == "sing-box" {
 		a.nodeName = ""
 	}
-
 }
 
 func (a *app) ensureDirs() {
@@ -1396,6 +1408,37 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+// lastArgRow saveLastArgs 的一行（always=空也写，带默认值）。
+type lastArgRow struct {
+	key, val string
+	always   bool
+}
+
+// lastArgRows 落盘行表：键集须与 lastArgFields 一一对应（refactor_test 守）。
+func (a *app) lastArgRows(sip, intent string) []lastArgRow {
+	return []lastArgRow{
+		{"PROTOCOLS", intent, false},
+		{"SERVER_IP", sip, false},
+		{"HY2_HOPPING", a.hy2Hopping, false},
+		{"HY2_UP", a.hy2Up, false},
+		{"HY2_DOWN", a.hy2Down, false},
+		{"PORT_MAP", a.portMap, false},
+		{"CDN", a.cdn, false},
+		{"CDN_PORT", a.cdnPort, false},
+		{"SUBSCRIBE", strOr(a.subscribe, "true"), true},
+		{"SUBSCRIBE_ARGO", strOr(a.subscribeArgo, "true"), true},
+		{"DYNAMIC_SUB", strOr(a.dynamicSub, "false"), true},
+		{"AUTO_UPDATE", strOr(a.autoUpdate, "false"), true},
+		{"WARP", strOr(a.warp, "false"), true},
+		{"ARGO", strOr(a.argo, "false"), true},
+		{"ARGO_DOMAIN", a.argoDomain, false},
+		{"ARGO_AUTH", a.argoAuth, false},
+		{"NODE_NAME", a.nodeName, false},
+		{"AGENT_URL", a.agentURL, false},
+		{"CLIENT_TEMPLATE", a.clientTemplate, false},
+	}
+}
+
 func (a *app) saveLastArgs() {
 	os.MkdirAll(filepath.Join(a.configDir, "conf"), 0o755)
 	var b strings.Builder
@@ -1420,30 +1463,7 @@ func (a *app) saveLastArgs() {
 	}
 	// 所有值一律 shellQuote（load 的 parseShellValue 兼容带引号/裸值旧格式）；
 	// always=空也写（带默认值）。含控制字符的值拒绝落盘（防换行注入伪造行）。
-	rows := []struct {
-		key, val string
-		always   bool
-	}{
-		{"PROTOCOLS", intent, false},
-		{"SERVER_IP", sip, false},
-		{"HY2_HOPPING", a.hy2Hopping, false},
-		{"HY2_UP", a.hy2Up, false},
-		{"HY2_DOWN", a.hy2Down, false},
-		{"PORT_MAP", a.portMap, false},
-		{"CDN", a.cdn, false},
-		{"CDN_PORT", a.cdnPort, false},
-		{"SUBSCRIBE", strOr(a.subscribe, "true"), true},
-		{"SUBSCRIBE_ARGO", strOr(a.subscribeArgo, "true"), true},
-		{"DYNAMIC_SUB", strOr(a.dynamicSub, "false"), true},
-		{"AUTO_UPDATE", strOr(a.autoUpdate, "false"), true},
-		{"WARP", strOr(a.warp, "false"), true},
-		{"ARGO", strOr(a.argo, "false"), true},
-		{"ARGO_DOMAIN", a.argoDomain, false},
-		{"ARGO_AUTH", a.argoAuth, false},
-		{"NODE_NAME", a.nodeName, false},
-		{"AGENT_URL", a.agentURL, false},
-		{"CLIENT_TEMPLATE", a.clientTemplate, false},
-	}
+	rows := a.lastArgRows(sip, intent)
 	for _, r := range rows {
 		if r.val == "" && !r.always {
 			continue
