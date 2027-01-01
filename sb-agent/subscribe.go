@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // 订阅服务：/<token>/sub 按 UA 分格式、Host 动态渲染、ws/订阅分流与限流。
@@ -215,6 +216,30 @@ func replaceServerAddr(s, serverIP, host string) string {
 	return strings.ReplaceAll(s, "@"+serverIP+":", "@"+urlHost(host)+":")
 }
 
+// writeReplacedAddr 是 replaceServerAddr 的字节版：单趟扫描把
+// @[IP]: / @IP: 换成 @host: 直接写 buffer。host 经 requestHost
+// 校验（主机名/IP，无 @），替换结果不会再构成待替换模式，
+// 与原两次 ReplaceAll 顺序执行等价。
+func writeReplacedAddr(buf *bytes.Buffer, line, bracket, plain []byte, repl string) {
+	for {
+		ib := bytes.Index(line, bracket)
+		ip := bytes.Index(line, plain)
+		var idx, patLen int
+		switch {
+		case ib < 0 && ip < 0:
+			buf.Write(line)
+			return
+		case ip < 0 || (ib >= 0 && ib < ip):
+			idx, patLen = ib, len(bracket)
+		default:
+			idx, patLen = ip, len(plain)
+		}
+		buf.Write(line[:idx])
+		buf.WriteString(repl)
+		line = line[idx+patLen:]
+	}
+}
+
 // urlHost：链接里写地址的形态，IPv6 加方括号。
 func urlHost(host string) string {
 	if strings.Contains(host, ":") {
@@ -228,15 +253,30 @@ func urlHost(host string) string {
 // snell 链接地址藏在 base64 里（method:psk@IP:端口），解码替换后重编码。
 func (d *daemon) renderLinks(data []byte, host string) []byte {
 	serverIP := d.normalizedServerIP()
-	lines := strings.Split(string(data), "\n")
-	for i, line := range lines {
-		if strings.HasPrefix(line, "snell://") {
-			lines[i] = renderSnellLink(line, serverIP, host)
-			continue
+	bracket := []byte("@[" + serverIP + "]:")
+	plain := []byte("@" + serverIP + ":")
+	repl := "@" + urlHost(host) + ":"
+	// 字节行扫描 + 单 buffer 输出（原 Split/Join 逐行分配字符串）
+	var buf bytes.Buffer
+	buf.Grow(len(data) + 64)
+	for len(data) > 0 {
+		line := data
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			line, data = data[:i+1], data[i+1:]
+		} else {
+			data = nil
 		}
-		lines[i] = replaceServerAddr(line, serverIP, host)
+		trimmed := bytes.TrimSuffix(line, []byte("\n"))
+		if bytes.HasPrefix(trimmed, []byte("snell://")) {
+			buf.WriteString(renderSnellLink(string(trimmed), serverIP, host))
+		} else {
+			writeReplacedAddr(&buf, trimmed, bracket, plain, repl)
+		}
+		if len(line) > len(trimmed) {
+			buf.WriteByte('\n')
+		}
 	}
-	return []byte(strings.Join(lines, "\n"))
+	return buf.Bytes()
 }
 
 func renderSnellLink(line, serverIP, host string) string {
@@ -580,27 +620,62 @@ type listenSocket struct {
 // parseListenSockets 解析 /proc/net/tcp{,6} 内容，取指定端口的
 // LISTEN（state 0A）socket。字段：sl local rem st tx:rx tr:tm
 // retrnsmt uid timeout inode ...
+// parseListenSockets 零分配扫描（原 Split+Fields 每行分配，
+// /proc/net/tcp 连接多时每 5 秒采样都付一遍）：逐行取第
+// 1/3/7/9 字段切片，不复制。字段分隔为空格/tab（/proc 格式）。
 func parseListenSockets(data []byte, port int) []listenSocket {
 	var out []listenSocket
-	for _, line := range strings.Split(string(data), "\n")[1:] {
-		fields := strings.Fields(line)
-		if len(fields) < 10 || fields[3] != "0A" { // 0A = LISTEN
+	// 跳过表头行
+	if i := bytes.IndexByte(data, '\n'); i >= 0 {
+		data = data[i+1:]
+	} else {
+		return nil
+	}
+	// 端口预筛：匹配行的 local_address 必含 ":XXXX "（大写补零
+	// 十六进制），不含的行整行跳过不解析字段；远端地址偶然
+	// 命中只是多解析一行，最终仍以 local 字段判定为准。
+	hexPort := []byte(fmt.Sprintf(":%04X ", port))
+	for len(data) > 0 {
+		line := data
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			line, data = data[:i], data[i+1:]
+		} else {
+			data = nil
+		}
+		if !bytes.Contains(line, hexPort) {
 			continue
 		}
-		local := fields[1]
-		colon := strings.LastIndex(local, ":")
+		var f [10][]byte
+		n := 0
+		for len(line) > 0 && n < 10 {
+			line = bytes.TrimLeft(line, " \t")
+			if len(line) == 0 {
+				break
+			}
+			end := bytes.IndexAny(line, " \t")
+			if end < 0 {
+				f[n], line = line, nil
+			} else {
+				f[n], line = line[:end], line[end:]
+			}
+			n++
+		}
+		if n < 10 || string(f[3]) != "0A" { // 0A = LISTEN
+			continue
+		}
+		colon := bytes.LastIndexByte(f[1], ':')
 		if colon < 0 {
 			continue
 		}
-		p, err := strconv.ParseInt(local[colon+1:], 16, 32)
+		p, err := strconv.ParseInt(string(f[1][colon+1:]), 16, 32)
 		if err != nil || int(p) != port {
 			continue
 		}
-		uid, err := strconv.Atoi(fields[7])
+		uid, err := strconv.Atoi(string(f[7]))
 		if err != nil {
 			uid = -1 // uid 解析不了按非 0 处理，fail-closed
 		}
-		out = append(out, listenSocket{inode: fields[9], uid: uid})
+		out = append(out, listenSocket{inode: string(f[9]), uid: uid})
 	}
 	return out
 }
@@ -627,6 +702,17 @@ func procEffectiveUID(pid string) (int, error) {
 		}
 	}
 	return -1, fmt.Errorf("/proc/%s/status 无 Uid 行", pid)
+}
+
+// readDirNames 列目录名不排序（os.ReadDir 会排序并分配 DirEntry，
+// 属主扫描不需要）。
+func readDirNames(dir string) ([]string, error) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.Readdirnames(-1)
 }
 
 // checkPortOwner 核对 port 全部监听属主是否为 uid=0 的 wantBase。
@@ -657,24 +743,34 @@ func checkPortOwner(port int, wantBase string) (bool, error) {
 		}
 		want[sock.inode] = true
 	}
-	procs, err := os.ReadDir("/proc")
+	procs, err := readDirNames("/proc")
 	if err != nil {
 		return true, fmt.Errorf("127.0.0.1:%d 属主不明（/proc 不可读：%v），拒绝信任该端口", port, err)
 	}
 	matched := map[string]bool{}
-	for _, proc := range procs {
+	for _, pid := range procs {
 		if len(matched) == len(want) {
 			break
 		}
-		if !proc.IsDir() || !isAllDigits(proc.Name()) {
+		if !isAllDigits(pid) {
 			continue
 		}
-		fds, err := os.ReadDir(filepath.Join("/proc", proc.Name(), "fd"))
-		if err != nil {
-			continue // 看不到的进程若是属主，最终 unmatched 判定 fail-closed
+		// exe 先过滤：每进程一次 readlink，只有名字精确匹配的
+		// 才扫 fd 目录（原每进程 ReadDir fd + 逐 fd readlink，
+		// 统计每 5 秒/metrics 每 10 秒全扫一遍）。名字不符或
+		// exe 不可读的进程若是属主，最终 unmatched fail-closed，
+		// 拒绝结论不变。
+		exe, err := os.Readlink("/proc/" + pid + "/exe")
+		if err != nil || !exactExeName(exe, wantBase) {
+			continue
 		}
+		fds, err := readDirNames("/proc/" + pid + "/fd")
+		if err != nil {
+			continue
+		}
+		euidChecked := false
 		for _, fd := range fds {
-			target, err := os.Readlink(filepath.Join("/proc", proc.Name(), "fd", fd.Name()))
+			target, err := os.Readlink("/proc/" + pid + "/fd/" + fd)
 			if err != nil || !strings.HasPrefix(target, "socket:[") {
 				continue
 			}
@@ -682,21 +778,17 @@ func checkPortOwner(port int, wantBase string) (bool, error) {
 			if !want[inode] || matched[inode] {
 				continue
 			}
-			exe, err := os.Readlink(filepath.Join("/proc", proc.Name(), "exe"))
-			if err != nil {
-				return true, fmt.Errorf("127.0.0.1:%d 属主进程 %s 的 exe 不可读，拒绝信任该端口", port, proc.Name())
-			}
-			if !exactExeName(exe, wantBase) {
-				return true, fmt.Errorf("127.0.0.1:%d 监听进程是 %s 而非 %s，拒绝信任该端口（端口可能被其他进程抢占）", port, filepath.Base(strings.TrimSuffix(exe, " (deleted)")), wantBase)
-			}
-			if euid, err := procEffectiveUID(proc.Name()); err != nil || euid != 0 {
-				return true, fmt.Errorf("127.0.0.1:%d 属主进程 %s 有效 uid 非 0（%d, %v），拒绝信任该端口", port, proc.Name(), euid, err)
+			if !euidChecked {
+				euidChecked = true
+				if euid, err := procEffectiveUID(pid); err != nil || euid != 0 {
+					return true, fmt.Errorf("127.0.0.1:%d 属主进程 %s 有效 uid 非 0（%d, %v），拒绝信任该端口", port, pid, euid, err)
+				}
 			}
 			matched[inode] = true
 		}
 	}
 	if len(matched) != len(want) {
-		return true, fmt.Errorf("127.0.0.1:%d 有监听但属主进程不可见（%d/%d 个 socket 找到属主），拒绝信任该端口", port, len(matched), len(want))
+		return true, fmt.Errorf("127.0.0.1:%d 有监听但未找到 uid=0 的 %s 属主（%d/%d 个 socket 找到属主），拒绝信任该端口", port, wantBase, len(matched), len(want))
 	}
 	return true, nil
 }
@@ -785,10 +877,15 @@ func connTag(typ string) string {
 	if i := strings.LastIndex(typ, "/"); i >= 0 {
 		typ = typ[i+1:]
 	}
-	if fields := strings.Fields(typ); len(fields) > 0 {
-		return fields[0]
+	// 等价 strings.Fields(typ)[0]，但不分配（每连接每采样调用）
+	typ = strings.TrimLeftFunc(typ, unicode.IsSpace)
+	if i := strings.IndexFunc(typ, unicode.IsSpace); i >= 0 {
+		typ = typ[:i]
 	}
-	return "unknown"
+	if typ == "" {
+		return "unknown"
+	}
+	return typ
 }
 
 // normalizeProtoKey 修复旧状态键 "tag\tup\tdown"（值为空时取键内数字）
@@ -808,34 +905,59 @@ func normalizeProtoKey(key string, up, down int64) (string, int64, int64) {
 	return fields[0], up, down
 }
 
-func sampleStats(st *statsState, data *clashConnections) {
+// sampleStats 聚合一轮采样，返回状态是否变化（调用方据此决定
+// 落盘，替代原每 5 秒 Marshal 前后对比）。变化判定与字节对比
+// 等价：总量/offset 变、新连接、连接消失、连接 tag/流量变、
+// 重复连接 id（病态输入，保守判变多写一次同内容）任一成立。
+// 已有连接的 connState 原地复用，空闲采样不再逐连接分配。
+func sampleStats(st *statsState, data *clashConnections) bool {
 	curUp, curDown := data.UploadTotal, data.DownloadTotal
+	changed := curUp != st.LastUp || curDown != st.LastDown
 	// 任一总量回落 = sing-box 重启过，把上次总量并入 offset 跨重启累计
 	if curUp < st.LastUp || curDown < st.LastDown {
 		st.OffsetUp += st.LastUp
 		st.OffsetDown += st.LastDown
 	}
 	st.LastUp, st.LastDown = curUp, curDown
-	newConns := map[string]*connState{}
+	newConns := make(map[string]*connState, len(data.Connections))
 	for _, conn := range data.Connections {
 		tag := connTag(conn.Metadata.Type)
+		if _, dup := newConns[conn.ID]; dup {
+			changed = true
+		}
 		var dUp, dDown int64
-		if prev, ok := st.Conns[conn.ID]; ok && prev != nil {
+		prev, ok := st.Conns[conn.ID]
+		if ok && prev != nil {
 			dUp = max(0, conn.Upload-prev.Up)
 			dDown = max(0, conn.Download-prev.Down)
+			if prev.Tag != tag || prev.Up != conn.Upload || prev.Down != conn.Download {
+				changed = true
+			}
+			prev.Tag = tag // Up/Down 循环后统一更新：重复 id 时增量仍按原值算，与旧实现一致
+			newConns[conn.ID] = prev
 		} else {
 			dUp, dDown = conn.Upload, conn.Download
+			changed = true
+			newConns[conn.ID] = &connState{Tag: tag, Up: conn.Upload, Down: conn.Download}
 		}
 		proto := st.Proto[tag]
 		if proto == nil {
 			proto = &protoState{}
 			st.Proto[tag] = proto
+			changed = true
 		}
 		proto.Up += dUp
 		proto.Down += dDown
-		newConns[conn.ID] = &connState{Tag: tag, Up: conn.Upload, Down: conn.Download}
+	}
+	if len(newConns) != len(st.Conns) {
+		changed = true // 连接消失（新增已在上面判变）
+	}
+	for _, conn := range data.Connections {
+		cs := newConns[conn.ID]
+		cs.Up, cs.Down = conn.Upload, conn.Download
 	}
 	st.Conns = newConns
+	return changed
 }
 
 func (d *daemon) statsSampleOnce() error {
@@ -851,18 +973,10 @@ func (d *daemon) statsSampleOnce() error {
 		return err
 	}
 	st, dirty := d.loadStatsStateEx()
-	before, _ := json.Marshal(st)
-	sampleStats(st, data)
-	after, afterErr := json.Marshal(st)
-	if !dirty && bytes.Equal(before, after) {
+	if !sampleStats(st, data) && !dirty {
 		return nil // 无变化跳过落盘（空闲时每 5 秒不再写盘）
 	}
-	if afterErr != nil {
-		return afterErr
-	}
-	// 复用 after 落盘，省 saveStatsState 再 Marshal 一遍（同字节、
-	// 同 0600 原子写，零语义变化）
-	return writeFileAtomic(d.statsStateFile(), after, 0o600)
+	return d.saveStatsState(st)
 }
 
 func (d *daemon) statsReset() error {
