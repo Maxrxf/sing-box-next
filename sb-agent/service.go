@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -874,7 +875,16 @@ func protoRows(proto map[string]*protoState) []protoRow {
 	for _, r := range merged {
 		rows = append(rows, *r)
 	}
-	insertionSort(rows, func(x, y protoRow) bool { return x.up+x.down > y.up+y.down })
+	slices.SortStableFunc(rows, func(x, y protoRow) int {
+		xt, yt := x.up+x.down, y.up+y.down
+		if xt > yt {
+			return -1
+		}
+		if xt < yt {
+			return 1
+		}
+		return 0
+	})
 	return rows
 }
 
