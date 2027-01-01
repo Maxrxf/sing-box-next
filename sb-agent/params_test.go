@@ -110,8 +110,8 @@ func TestAudit2Validators(t *testing.T) {
 		validHostOrIP("bad host") || validHostOrIP("1.2.3.4:443") {
 		t.Error("hostOrIP validator wrong")
 	}
-	if !validWsPath("/abc123-vless") || validWsPath("/"+strings.Repeat("a", 200)+"-vless") ||
-		validWsPath("abc-vless") || validWsPath("/a b-vless") {
+	if !validWSPath("/abc123-vless") || validWSPath("/"+strings.Repeat("a", 200)+"-vless") ||
+		validWSPath("abc-vless") || validWSPath("/a b-vless") {
 		t.Error("wsPath validator wrong")
 	}
 }
@@ -846,4 +846,106 @@ func TestAudit2DerivePureProtocolsAndCorrupt(t *testing.T) {
 	if !d.configCorrupt {
 		t.Fatal("corrupt config not marked")
 	}
+}
+
+// v7.30 补测：exitError 冒泡——fatal 路径可 recover 断言退出码，
+// 不再杀测试进程；runCLI 统一出口转码（help=0、未知参数=1）。
+func TestExitErrorBubbling(t *testing.T) {
+	mustExit := func(code int, fn func()) {
+		t.Helper()
+		defer func() {
+			r := recover()
+			e, ok := r.(exitError)
+			if !ok || e.code != code {
+				t.Errorf("panic=%v, want exitError{%d}", r, code)
+			}
+		}()
+		fn()
+		t.Errorf("未抛出 exitError{%d}", code)
+	}
+	a := testApp(t)
+	mustExit(1, func() { a.fatalf("", "测试致命错误") })
+	mustExit(0, func() { a.parseArgs([]string{"--help"}) })
+	mustExit(1, func() { a.parseArgs([]string{"install", "--bogus-flag"}) })
+	mustExit(1, func() { a.parseArgs([]string{"install", "--sni"}) }) // 缺值
+	// runCLI 统一出口：help 返回 0 不退出进程
+	t.Setenv("CONFIG_DIR", t.TempDir()+"/sb")
+	t.Setenv("SB_RUN_DIR", t.TempDir())
+	if code := runCLI([]string{"--help"}); code != 0 {
+		t.Errorf("runCLI --help code=%d want 0", code)
+	}
+	if code := runCLI([]string{"install", "--bogus-flag"}); code != 1 {
+		t.Errorf("runCLI 未知参数 code=%d want 1", code)
+	}
+}
+
+// v7.30 补测：parseArgs 特殊 flag 形态（--argo 无值/--no-argo/
+// --argo-temp/--hy2-realm 三形态/--server-ip/--fresh）。
+func TestParseArgsSpecialFlags(t *testing.T) {
+	a := testApp(t)
+	a.parseArgs([]string{"install", "--argo"})
+	if a.argo != triTrue {
+		t.Errorf("--argo 无值应开: %q", a.argo)
+	}
+	a = testApp(t)
+	a.parseArgs([]string{"install", "--no-argo"})
+	if a.argo != triFalse {
+		t.Errorf("--no-argo 应关: %q", a.argo)
+	}
+	a = testApp(t)
+	a.parseArgs([]string{"install", "--argo-temp"})
+	if a.argo != triTrue || a.argoAuth != "" {
+		t.Errorf("--argo-temp: argo=%q auth=%q", a.argo, a.argoAuth)
+	}
+	for in, want := range map[string]triState{"true": triTrue, "false": triFalse} {
+		a = testApp(t)
+		a.parseArgs([]string{"install", "--hy2-realm", in})
+		if a.hy2Realm != want {
+			t.Errorf("--hy2-realm %s: %q", in, a.hy2Realm)
+		}
+	}
+	a = testApp(t)
+	a.parseArgs([]string{"install", "--server-ip", "203.0.113.7", "--force-config", "--full"})
+	if a.serverIP != "203.0.113.7" || !a.forceConfig || !a.nodesFull {
+		t.Errorf("server-ip/force/full: %q %v %v", a.serverIP, a.forceConfig, a.nodesFull)
+	}
+}
+
+// v7.30 补测：prepareEffectivePorts 协议集变化 remap + normalizePortMap
+// NAT 按内网端口去重 canon（历史 bug 区）。
+func TestPortsRemapAndPortMapCanon(t *testing.T) {
+	a := testApp(t)
+	// 存量协议 xtls,hy2,anytls 端口 8443,,2053；现选 anytls,xtls
+	// 应按协议名 remap：anytls=2053, xtls=8443
+	a.savedProtocols = "xtls-reality,hysteria2,anytls-reality"
+	a.ports = "8443,,2053"
+	a.portsArr = []string{"8443", "", "2053"}
+	a.protosArr = []string{"anytls-reality", "xtls-reality"}
+	a.prepareEffectivePorts()
+	if len(a.effPorts) != 2 || a.effPorts[0] != 2053 || a.effPorts[1] != 8443 {
+		t.Fatalf("remap effPorts=%v", a.effPorts)
+	}
+	// port-map canon：xtls/hy2 同内网 443 共用外网，填不一致纠正为首个
+	a = testApp(t)
+	a.protosArr = []string{"xtls-reality", "hysteria2", "vless-ws-tls"}
+	a.effPorts = []int{443, 443, 2096}
+	a.mapArr = []string{"59876", "60000", "12345"}
+	a.portMap = "59876,60000,12345"
+	a.normalizePortMap()
+	if a.mapArr[0] != "59876" || a.mapArr[1] != "59876" || a.mapArr[2] != "" {
+		t.Fatalf("canon mapArr=%v", a.mapArr)
+	}
+	// 非法外网端口 fatal 冒泡
+	a = testApp(t)
+	a.protosArr = []string{"xtls-reality"}
+	a.effPorts = []int{443}
+	a.mapArr = []string{"99999"}
+	a.portMap = "99999"
+	defer func() {
+		if e, ok := recover().(exitError); !ok || e.code != 1 {
+			t.Errorf("非法 port-map 应 exitError{1}")
+		}
+	}()
+	a.normalizePortMap()
+	t.Error("非法 port-map 未致命退出")
 }
