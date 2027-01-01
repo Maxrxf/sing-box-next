@@ -1,8 +1,12 @@
 package main
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net"
 	"net/http"
@@ -262,22 +266,22 @@ func TestLogRotateIncludesArgoWS(t *testing.T) {
 }
 
 func TestRenewCert200Checked(t *testing.T) {
-	if _, err := os.Stat("/usr/bin/openssl"); err != nil {
-		if !lookPath("openssl") {
-			t.Skip("no openssl")
-		}
-	}
 	dir := t.TempDir()
 	os.MkdirAll(filepath.Join(dir, "cert"), 0o755)
 	os.MkdirAll(filepath.Join(dir, "sub"), 0o755)
-	// 1 天证书 -> 临期触发重签
-	if !cmdOK("openssl", "req", "-x509", "-newkey", "rsa:2048",
-		"-keyout", filepath.Join(dir, "cert/key.pem"),
-		"-out", filepath.Join(dir, "cert/cert_200.pem"),
-		"-days", "1", "-nodes", "-subj", "/CN=gateway.icloud.com",
-		"-addext", "subjectAltName=DNS:gateway.icloud.com") {
-		t.Skip("openssl cert gen failed")
+	// 1 天证书 -> 临期触发重签（Go 原生生成）
+	keyObj, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
 	}
+	os.WriteFile(filepath.Join(dir, "cert/key.pem"),
+		pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY",
+			Bytes: x509.MarshalPKCS1PrivateKey(keyObj)}), 0o600)
+	certPEM, err := selfSignedPEM("gateway.icloud.com", keyObj, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(dir, "cert/cert_200.pem"), certPEM, 0o644)
 	oldPEM, _ := os.ReadFile(filepath.Join(dir, "cert/cert_200.pem"))
 	os.WriteFile(filepath.Join(dir, "sub/subscription.txt"),
 		[]byte("naive+https://u:p@1.2.3.4:2083?tls_certificate="+jqURI(string(oldPEM))+"#n\n"), 0o600)
@@ -1334,5 +1338,34 @@ func TestRenderSingBoxJSONManual(t *testing.T) {
 	none := `{"server":"other.example"}`
 	if got := string(d.renderSingBoxJSON([]byte(none), "cdn.example.com")); got != none {
 		t.Errorf("no-match render=%s want unchanged", got)
+	}
+}
+
+// 手工守护 flag 解析：两形/bool 裸写与 =值/默认值/未知与坏值报错。
+func TestParseDaemonFlags(t *testing.T) {
+	d := newDaemon()
+	var ver, once, reset bool
+	err := d.parseDaemonFlags([]string{
+		"--config-dir", "/etc/sing-box", "--dispatch-port=18080",
+		"--subscribe=false", "--watch", "--stats=true",
+		"--server-ip=203.0.113.9", "--once",
+	}, &ver, &once, &reset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.configDir != "/etc/sing-box" || d.dispatchPort != 18080 ||
+		d.subscribe || !d.watch || !d.stats || !once ||
+		d.serverIP != "203.0.113.9" || !d.wsProxy || d.metricsPort != metricsPortWS {
+		t.Errorf("parsed wrong: %+v once=%v", d, once)
+	}
+	for _, bad := range [][]string{
+		{"--nope"}, {"--dispatch-port", "abc"}, {"--watch=maybe"},
+		{"--config-dir"},
+	} {
+		d2 := newDaemon()
+		var v, o, r bool
+		if err := d2.parseDaemonFlags(bad, &v, &o, &r); err == nil {
+			t.Errorf("%v should error", bad)
+		}
 	}
 }
