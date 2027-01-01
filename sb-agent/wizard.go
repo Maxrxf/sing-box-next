@@ -1,11 +1,9 @@
 package main
 
 import (
-	"bytes"
+	"bufio"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"regexp"
 	"strconv"
 	"strings"
@@ -401,50 +399,6 @@ func (a *app) portMapWizard() int {
 
 // 交互输入：读行、带校验与错误计数上限的提问、常用校验器。
 
-// lineReader 交互输入缓冲读行（原 bufio.Reader.ReadSlice 语义子集）：
-// 返回切片下次调用即失效，调用方须先消费（readLine 写 Builder）。
-// 只服务 stdin 一行一问，免直引 bufio 包。
-var errLineBufferFull = errors.New("line buffer full")
-
-type lineReader struct {
-	r          io.Reader
-	buf        [4096]byte
-	start, end int
-	err        error
-}
-
-func newLineReader(r io.Reader) *lineReader { return &lineReader{r: r} }
-
-func (l *lineReader) ReadSlice(delim byte) ([]byte, error) {
-	for {
-		if i := bytes.IndexByte(l.buf[l.start:l.end], delim); i >= 0 {
-			chunk := l.buf[l.start : l.start+i+1]
-			l.start += i + 1
-			return chunk, nil
-		}
-		if l.end-l.start == len(l.buf) {
-			chunk := l.buf[l.start:l.end]
-			l.start, l.end = 0, 0
-			return chunk, errLineBufferFull
-		}
-		if l.err != nil {
-			chunk := l.buf[l.start:l.end]
-			l.start, l.end = 0, 0
-			return chunk, l.err
-		}
-		if l.start > 0 {
-			copy(l.buf[:], l.buf[l.start:l.end])
-			l.end -= l.start
-			l.start = 0
-		}
-		n, err := l.r.Read(l.buf[l.end:])
-		l.end += n
-		if err != nil {
-			l.err = err
-		}
-	}
-}
-
 func (a *app) readLine(prompt string) (string, bool) {
 	if prompt != "" {
 		fmt.Fprint(a.errOut, prompt)
@@ -460,7 +414,7 @@ func (a *app) readLine(prompt string) (string, bool) {
 				sb.Write(chunk)
 			}
 		}
-		if err == errLineBufferFull {
+		if err == bufio.ErrBufferFull {
 			continue
 		}
 		line := strings.TrimRight(sb.String(), "\r\n")
