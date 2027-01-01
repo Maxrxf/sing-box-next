@@ -4,6 +4,7 @@ package main
 // 在进程内直接生成（不再组 params.json 调子进程）。
 
 import (
+	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
@@ -23,8 +24,22 @@ func (a *app) prepareRealityKeys() {
 	}
 	if a.realityPriv != "" {
 		a.genPriv = a.realityPriv
-		a.warnf("使用上次保存的 REALITY_PRIVATE，PublicKey 需自行确认")
-		a.genPub = strOr(a.realityPub, "FROM_PRIVATE_KEY")
+		a.genPub = a.realityPub
+		if a.genPub == "" {
+			raw, err := base64.RawURLEncoding.DecodeString(a.realityPriv)
+			if err != nil {
+				raw, err = base64.StdEncoding.DecodeString(a.realityPriv)
+			}
+			if err == nil {
+				if priv, e := ecdh.X25519().NewPrivateKey(raw); e == nil {
+					a.genPub = base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes())
+				}
+			}
+		}
+		if a.genPub == "" {
+			a.errf("保存的 Reality 私钥无法推导公钥，请检查配置或重装生成新密钥")
+			os.Exit(1)
+		}
 		return
 	}
 	out := cmdOut(a.binPath, "generate", "reality-keypair")
@@ -37,17 +52,11 @@ func (a *app) prepareRealityKeys() {
 			a.genPub = fields[1]
 		}
 	}
-	if a.genPriv == "" {
-		if !cmdOK(a.binPath, "version") {
-			a.verifySingboxBin()
-			a.errf("无法生成 Reality 密钥：sing-box 二进制跑不起来")
-			a.fixf("重跑 install 修复 sing-box 二进制，再重跑 generate-config；agent 本身可 sb update-agent 更新")
-			os.Exit(1)
-		}
-		raw := make([]byte, 32)
-		rand.Read(raw)
-		a.genPriv = base64.StdEncoding.EncodeToString(raw)
-		a.genPub = "NEED_GENERATE"
+	if a.genPriv == "" || a.genPub == "" {
+		a.verifySingboxBin()
+		a.errf("无法生成 Reality 密钥对（sing-box generate reality-keypair 无有效输出）")
+		a.fixf("重跑 install 修复 sing-box 二进制，再重跑 generate-config；agent 本身可 sb update-agent 更新")
+		os.Exit(1)
 	}
 }
 
@@ -68,7 +77,12 @@ func (a *app) prepareClientTemplate() bool {
 	a.ensureDirs()
 	if a.clientTemplate != "" {
 		var data []byte
-		if strings.HasPrefix(a.clientTemplate, "http://") || strings.HasPrefix(a.clientTemplate, "https://") {
+		if strings.HasPrefix(a.clientTemplate, "http://") {
+			a.errf("自定义客户端模板拒绝 http:// 明文拉取：%s", a.clientTemplate)
+			a.fixf("改用 https:// 地址或本地文件路径，或 sb -d 第 9 项恢复默认模板")
+			return false
+		}
+		if strings.HasPrefix(a.clientTemplate, "https://") {
 			data = a.httpDownloadRetry(a.clientTemplate)
 			if data == nil {
 				a.errf("自定义客户端模板拉取失败：%s", a.clientTemplate)
@@ -180,7 +194,7 @@ func (a *app) validateServerConfig() {
 		a.errf("新服务端配置校验失败（%s），sing-box check 输出：", a.configFile())
 		if len(out) > 0 {
 			fmt.Fprint(a.errOut, string(out))
-			if f, e := os.OpenFile(a.logFile, os.O_APPEND|os.O_WRONLY, 0o644); e == nil {
+			if f, e := os.OpenFile(a.logFile, os.O_APPEND|os.O_WRONLY, 0o600); e == nil {
 				f.Write(out)
 				f.Close()
 			}
