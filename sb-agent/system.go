@@ -7,6 +7,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -50,7 +51,7 @@ func (a *app) checkRoot() {
 	}
 	os.MkdirAll(filepath.Dir(a.logFile), 0o755)
 	a.ensureDirs()
-	if f, err := os.OpenFile(a.logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
+	if f, err := os.OpenFile(a.logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
 		f.Close()
 	}
 }
@@ -357,7 +358,66 @@ func (a *app) installedVersion() string {
 }
 
 // ---------- 下载 ----------
+// sha256File 文件 SHA256 hex；失败返回空。
+func sha256File(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// githubAssetDigest 取 GitHub release 资产的官方 digest（sha256:...），
+// tag 为 "vX.Y.Z" 或 "latest"。取不到返回空（调用方明确警告后降级校验）。
+var assetDigestCache = map[string]string{}
+
+func githubAssetDigest(repo, tag, asset string) string {
+	key := repo + "@" + tag + "/" + asset
+	if v, ok := assetDigestCache[key]; ok {
+		return v
+	}
+	api := "https://api.github.com/repos/" + repo + "/releases/tags/" + tag
+	if tag == "latest" {
+		api = "https://api.github.com/repos/" + repo + "/releases/latest"
+	}
+	digest := ""
+	client := &http.Client{Timeout: 15 * time.Second}
+	if resp, err := client.Get(api); err == nil {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		if resp.StatusCode == 200 {
+			var rel struct {
+				Assets []struct {
+					Name   string `json:"name"`
+					Digest string `json:"digest"`
+				} `json:"assets"`
+			}
+			if json.Unmarshal(body, &rel) == nil {
+				for _, as := range rel.Assets {
+					if as.Name == asset {
+						digest = strings.TrimPrefix(as.Digest, "sha256:")
+					}
+				}
+			}
+		}
+	}
+	assetDigestCache[key] = digest
+	return digest
+}
+
 func (a *app) downloadBinary(url, dest string, verify func(string) bool) bool {
+	return a.downloadBinarySHA(url, dest, verify, "")
+}
+
+// downloadBinarySHA：expectedSHA 非空时先验哈希再 chmod/执行校验，
+// 镜像只作传输不作信任源；为空（上游校验和取不到）明确警告后降级为
+// 格式/--version 校验。
+func (a *app) downloadBinarySHA(url, dest string, verify func(string) bool, expectedSHA string) bool {
 	if url == "" || dest == "" {
 		return false
 	}
@@ -366,6 +426,9 @@ func (a *app) downloadBinary(url, dest string, verify func(string) bool) bool {
 			st, err := os.Stat(p)
 			return err == nil && st.Size() > 0
 		}
+	}
+	if expectedSHA == "" {
+		a.warnf("未取得上游 SHA256 校验和（%s），本次仅做格式/可执行校验，镜像内容未经哈希验证", url)
 	}
 	urls := mirrorURLs(url)
 	os.MkdirAll(filepath.Dir(dest), 0o755)
@@ -376,6 +439,10 @@ func (a *app) downloadBinary(url, dest string, verify func(string) bool) bool {
 		}
 		os.Remove(tmp)
 		if !a.httpDownload(u, tmp) {
+			continue
+		}
+		if expectedSHA != "" && !strings.EqualFold(sha256File(tmp), expectedSHA) {
+			a.warnf("SHA256 校验不通过，已丢弃该来源：%s", u)
 			continue
 		}
 		os.Chmod(tmp, 0o755)
@@ -408,9 +475,14 @@ func (a *app) httpDownload(url, dest string) bool {
 			resp.Body.Close()
 			return false
 		}
-		_, err = io.Copy(f, resp.Body)
+		var n int64
+		n, err = io.Copy(f, io.LimitReader(resp.Body, (64<<20)+1))
 		resp.Body.Close()
 		f.Close()
+		if err == nil && n > 64<<20 {
+			os.Remove(dest)
+			return false // 超 64MB 上限，异常源防填盘
+		}
 		if err == nil {
 			return true
 		}
@@ -442,7 +514,7 @@ func (a *app) installSingboxTar(version, workDir string) bool {
 	}
 	base := fmt.Sprintf("sing-box-%s-linux-%s%s", version, a.arch, suffix)
 	tarPath := filepath.Join(workDir, base+".tar.gz")
-	if !a.downloadBinary(fmt.Sprintf("https://github.com/SagerNet/sing-box/releases/download/v%s/%s.tar.gz", version, base), tarPath, verifyTarGz) {
+	if !a.downloadBinarySHA(fmt.Sprintf("https://github.com/SagerNet/sing-box/releases/download/v%s/%s.tar.gz", version, base), tarPath, verifyTarGz, githubAssetDigest("SagerNet/sing-box", "v"+version, base+".tar.gz")) {
 		return false
 	}
 	f, err := os.Open(tarPath)
@@ -514,7 +586,7 @@ func (a *app) installSingbox(version string) bool {
 		}
 		deb := fmt.Sprintf("sing-box_%s_linux_%s.deb", version, debArch)
 		debPath := filepath.Join(tmp, deb)
-		if !a.downloadBinary(fmt.Sprintf("https://github.com/SagerNet/sing-box/releases/download/v%s/%s", version, deb), debPath, nil) {
+		if !a.downloadBinarySHA(fmt.Sprintf("https://github.com/SagerNet/sing-box/releases/download/v%s/%s", version, deb), debPath, nil, githubAssetDigest("SagerNet/sing-box", "v"+version, deb)) {
 			rc = false
 		} else if runCmd("dpkg", "-i", debPath) != nil && runCmd("apt-get", "install", "-f", "-y", "-qq") != nil {
 			rc = false
@@ -523,7 +595,7 @@ func (a *app) installSingbox(version string) bool {
 		rpmArch := map[string]string{"amd64": "x86_64", "arm64": "aarch64", "armv7": "armv7hl", "armv6": "armv6hl"}[a.arch]
 		rpm := fmt.Sprintf("sing-box_%s_linux_%s.rpm", version, rpmArch)
 		rpmPath := filepath.Join(tmp, rpm)
-		if !a.downloadBinary(fmt.Sprintf("https://github.com/SagerNet/sing-box/releases/download/v%s/%s", version, rpm), rpmPath, nil) {
+		if !a.downloadBinarySHA(fmt.Sprintf("https://github.com/SagerNet/sing-box/releases/download/v%s/%s", version, rpm), rpmPath, nil, githubAssetDigest("SagerNet/sing-box", "v"+version, rpm)) {
 			rc = false
 		} else if runCmd("rpm", "-Uvh", rpmPath) != nil && runCmd("dnf", "install", "-y", rpmPath) != nil {
 			rc = false
@@ -555,18 +627,38 @@ func (a *app) installSingbox(version string) bool {
 }
 
 // ---------- 证书 ----------
+func certMatchesSNI(c *x509.Certificate, sni string) bool {
+	if c == nil {
+		return false
+	}
+	if c.Subject.CommonName == sni {
+		return true
+	}
+	for _, d := range c.DNSNames {
+		if d == sni {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *app) ensureCert() (string, string) {
 	cert := filepath.Join(a.configDir, "cert/cert.pem")
 	key := filepath.Join(a.configDir, "cert/key.pem")
-	if _, e1 := os.Stat(cert); e1 != nil {
-		if _, e2 := os.Stat(key); e2 != nil {
-			sni := strOr(a.sni, "gateway.icloud.com")
-			exec.Command("openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", key, "-out", cert,
-				"-days", "3650", "-nodes", "-subj", "/CN="+sni).Run()
-			os.Chmod(key, 0o600)
-			os.Chmod(cert, 0o644)
-			fmt.Fprintf(a.errOut, "%s[INFO] 已生成自签证书 %s（客户端需 allow insecure / 跳过验证）%s\n", blue, cert, nc)
+	sni := strOr(a.sni, "gateway.icloud.com")
+	c := parseCertFile(cert)
+	need := c == nil || time.Now().After(c.NotAfter) || !certMatchesSNI(c, sni)
+	if !need {
+		if _, err := tls.LoadX509KeyPair(cert, key); err != nil {
+			need = true // key 缺失或与 cert 不配对
 		}
+	}
+	if need {
+		exec.Command("openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", key, "-out", cert,
+			"-days", "3650", "-nodes", "-subj", "/CN="+sni).Run()
+		os.Chmod(key, 0o600)
+		os.Chmod(cert, 0o644)
+		fmt.Fprintf(a.errOut, "%s[INFO] 已生成自签证书 %s（CN=%s，客户端需 allow insecure / 跳过验证）%s\n", blue, cert, sni, nc)
 	}
 	return cert, key
 }
@@ -578,7 +670,10 @@ func (a *app) ensureCert200() string {
 	if c := parseCertFile(cert200); c == nil {
 		need = true
 	} else {
-		if time.Now().After(c.NotAfter) {
+		if time.Until(c.NotAfter) < 7*24*time.Hour {
+			need = true
+		}
+		if _, err := tls.LoadX509KeyPair(cert200, key); err != nil {
 			need = true
 		}
 		sanOK := false
@@ -595,7 +690,7 @@ func (a *app) ensureCert200() string {
 		exec.Command("openssl", "req", "-x509", "-new", "-key", key, "-out", cert200,
 			"-days", "200", "-nodes", "-subj", "/CN="+sni, "-addext", "subjectAltName=DNS:"+sni).Run()
 		os.Chmod(cert200, 0o644)
-		fmt.Fprintf(a.errOut, "%s[INFO] 已生成 Naive 专用 200 天自签证书 %s（SAN=%s，到期需重跑 generate-config 刷新）%s\n", blue, cert200, sni, nc)
+		fmt.Fprintf(a.errOut, "%s[INFO] 已生成 Naive 专用 200 天自签证书 %s（SAN=%s，临期守护自动重签）%s\n", blue, cert200, sni, nc)
 	}
 	return cert200
 }
@@ -768,8 +863,11 @@ func (a *app) manualPID(name string) string {
 	return strings.TrimSpace(string(b))
 }
 func (a *app) writeOpenRCService(name, label, cmd string) {
+	a.writeOpenRCServiceEnv(name, label, cmd, "")
+}
+func (a *app) writeOpenRCServiceEnv(name, label, cmd, envFile string) {
 	svc := openrcSvcName(name)
-	os.WriteFile(filepath.Join(a.initdDir, svc), []byte(openrcDefinition(name, label, cmd, a.configDir)), 0o755)
+	os.WriteFile(filepath.Join(a.initdDir, svc), []byte(openrcDefinitionEnv(name, label, cmd, a.configDir, envFile)), 0o755)
 	os.Chmod(filepath.Join(a.initdDir, svc), 0o755)
 	cmdOK("rc-update", "add", svc, "default")
 	os.Remove(filepath.Join(a.configDir, "run-"+name+".sh"))
@@ -784,15 +882,21 @@ func (a *app) openrcRemove(name string) {
 	os.Remove(filepath.Join(a.configDir, name+".pid"))
 }
 func (a *app) registerService(key, label, cmd string) {
+	a.registerServiceEnv(key, label, cmd, "")
+}
+
+// registerServiceEnv：envFile 非空时以环境文件注入（Argo Token 走
+// TUNNEL_TOKEN，不进服务定义文本与进程命令行）。
+func (a *app) registerServiceEnv(key, label, cmd, envFile string) {
 	a.requireAgent()
 	if a.isAlpine() {
 		a.ensureOpenRC()
-		a.writeOpenRCService(key, label, cmd)
+		a.writeOpenRCServiceEnv(key, label, cmd, envFile)
 		return
 	}
 	unit := systemdUnitName(key)
 	os.MkdirAll(a.systemdDir, 0o755)
-	os.WriteFile(filepath.Join(a.systemdDir, unit+".service"), []byte(systemdDefinition(key, cmd, a.configDir)), 0o644)
+	os.WriteFile(filepath.Join(a.systemdDir, unit+".service"), []byte(systemdDefinitionEnv(key, cmd, a.configDir, envFile)), 0o644)
 	cmdOK("systemctl", "daemon-reload")
 	cmdOK("systemctl", "enable", unit)
 }
@@ -911,7 +1015,7 @@ func (a *app) resolveAgentMode() {
 		a.infof("下载 sb-agent（%s）...", arch)
 		a.ensureDirs()
 		dest := filepath.Join(a.configDir, "sb-agent")
-		if a.downloadBinary(url, dest, verifyExecVersion) {
+		if a.downloadBinarySHA(url, dest, verifyExecVersion, fetchAgentSHA(a.agentURL, arch)) {
 			a.agentBin = dest
 			a.agentMode = true
 			a.infof("sb-agent 已下载启用（%s）", strings.TrimSpace(cmdOut(a.agentBin, "--version")))
@@ -1026,6 +1130,9 @@ func (a *app) detectArgoType(protocols string) {
 		a.warnf("没选 vless-ws-tls 且订阅 Argo 已关闭，Argo 已跳过")
 		return
 	}
+	if !vArgoToken(a.argoAuth) {
+		os.Remove(filepath.Join(a.configDir, ".argo-token"))
+	}
 	switch {
 	case a.argoAuth != "" && strings.Contains(a.argoAuth, "TunnelSecret"):
 		if a.argoDomain == "" {
@@ -1064,7 +1171,11 @@ func (a *app) detectArgoType(protocols string) {
 			os.Exit(1)
 		}
 		a.argoType, a.argoDomainEff = "token", ""
-		a.argoRuns = fmt.Sprintf("%s tunnel --edge-ip-version auto --protocol http2 run --token %s", a.cloudflaredBin(), a.argoAuth)
+		a.ensureDirs()
+		envPath := filepath.Join(a.configDir, ".argo-token")
+		os.WriteFile(envPath, []byte("TUNNEL_TOKEN='"+strings.ReplaceAll(a.argoAuth, "'", "'\\''")+"'\n"), 0o600)
+		os.Chmod(envPath, 0o600)
+		a.argoRuns = fmt.Sprintf("%s tunnel --edge-ip-version auto --protocol http2 run", a.cloudflaredBin())
 		a.infof("Argo：Token 模式，订阅走固定域名 %s（面板 ingress 请指向 http://127.0.0.1:%d），ws 走独立临时隧道", a.argoDomain, agentPort)
 	case a.argoAuth == "" && a.argoDomain == "":
 		a.argoType, a.argoDomainEff = "temp", ""
@@ -1099,7 +1210,7 @@ func (a *app) installCloudflared() bool {
 	}
 	a.infof("下载 cloudflared（Argo 用）...")
 	a.ensureDirs()
-	if a.downloadBinary("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-"+cfArch, a.cloudflaredBin(), verifyExecVersion) {
+	if a.downloadBinarySHA("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-"+cfArch, a.cloudflaredBin(), verifyExecVersion, githubAssetDigest("cloudflare/cloudflared", "latest", "cloudflared-linux-"+cfArch)) {
 		a.infof("cloudflared 已安装")
 		return true
 	}
@@ -1177,7 +1288,11 @@ func (a *app) refreshTempDomainLive() {
 	}
 }
 func (a *app) startCloudflaredService(name, cmd, label string) {
-	a.registerService(name, label, cmd)
+	envFile := ""
+	if name == "argo" && a.argoType == "token" {
+		envFile = filepath.Join(a.configDir, ".argo-token")
+	}
+	a.registerServiceEnv(name, label, cmd, envFile)
 	if a.restartRegisteredService(name, label, name) && !a.isAlpine() {
 		a.logf("%s 服务已启动（%s.service）", label, name)
 	}
