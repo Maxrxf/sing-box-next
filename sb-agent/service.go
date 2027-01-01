@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -225,7 +224,9 @@ func systemdDefinitionEnv(key, cmd, configDir, envFile string) string {
 	case "sing-box":
 		desc = "sing-box service\nDocumentation=https://sing-box.sagernet.org/"
 		after = "network.target nss-lookup.target"
-		extra = "User=root\nExecReload=/bin/kill -HUP $MAINPID\nRestartSec=3\nLimitNOFILE=1000000\nNoNewPrivileges=true\nProtectSystem=strict\nProtectHome=true\nPrivateTmp=true"
+		// ProtectSystem=strict 下须给 ReadWritePaths，否则 WARP
+		// cache_file（conf/cache.db）写不进、规则集缓存失效
+		extra = "User=root\nExecReload=/bin/kill -HUP $MAINPID\nRestartSec=3\nLimitNOFILE=1000000\nNoNewPrivileges=true\nProtectSystem=strict\nProtectHome=true\nPrivateTmp=true\nReadWritePaths=" + systemdArg(configDir)
 	case "agent":
 		desc = "sing-box agent daemon (subscribe/dispatch/watcher/stats, localhost only)"
 		after = "network.target sing-box.service"
@@ -254,8 +255,6 @@ func (a *app) hasOpenRC() bool {
 	return syscall.Access(a.initdDir, 0x2) == nil // W_OK
 }
 
-var openrcListRe = regexp.MustCompile(`(?m)^openrc`)
-
 func (a *app) ensureOpenRC() {
 	if !a.isAlpine() {
 		return
@@ -266,7 +265,7 @@ func (a *app) ensureOpenRC() {
 			a.warnf("apk add openrc 失败：%v", err)
 		}
 	}
-	if a.hasOpenRC() && !openrcListRe.MatchString(cmdOut("rc-service", "--list")) {
+	if a.hasOpenRC() && !hasLinePrefix(cmdOut("rc-service", "--list"), "openrc") {
 		a.infof("OpenRC 未启动，强行拉起...")
 		cmdOK("rc-update", "add", "openrc", "boot")
 		cmdOK("rc-service", "openrc", "start")
@@ -283,16 +282,19 @@ func (a *app) manualPID(name string) string {
 	b, _ := os.ReadFile(filepath.Join(a.runDir, openrcSvcName(name)+".pid"))
 	return strings.TrimSpace(string(b))
 }
-func (a *app) writeOpenRCServiceEnv(name, label, cmd, envFile string) {
+func (a *app) writeOpenRCServiceEnv(name, label, cmd, envFile string) bool {
 	svc := openrcSvcName(name)
 	path := filepath.Join(a.initdDir, svc)
 	if err := writeFileAtomicSys(path, []byte(openrcDefinitionEnv(name, label, cmd, a.configDir, envFile)), 0o755); err != nil {
 		a.fatalf(fmt.Sprintf("确认 %s 可写且 OpenRC 已安装（apk add openrc），修好后重跑 generate-config", a.initdDir), "OpenRC 服务定义落盘失败 %s：%v", path, err)
 	}
+	ok := true
 	if !cmdOK("rc-update", "add", svc, "default") {
 		a.warnf("rc-update add %s default 失败，开机自启可能未注册（手动：rc-update add %s default）", svc, svc)
+		ok = false
 	}
 	os.Remove(a.runScriptFile(name))
+	return ok
 }
 
 // waitServiceDead 停服务后验进程已死（最多约 5 秒），仍活着上报 false。
@@ -306,61 +308,71 @@ func (a *app) waitServiceDead(name string) bool {
 	return !a.manualRunning(name)
 }
 
-func (a *app) openrcRemove(name string) {
+func (a *app) openrcRemove(name string) bool {
 	svc := openrcSvcName(name)
+	_, statErr := os.Stat(filepath.Join(a.initdDir, svc))
+	existed := statErr == nil
+	ok := true
 	pid := a.manualPID(name)
 	cmdOK("rc-service", svc, "stop")
 	if !a.waitServiceDead(name) {
-		// pidfile 进程仍活：核对 cmdline 属本服务才 SIGKILL，防 pid 复用误杀
-		if pid != "" {
-			if cmdline, err := os.ReadFile("/proc/" + pid + "/cmdline"); err == nil &&
-				(strings.Contains(string(cmdline), a.configDir) || strings.Contains(string(cmdline), svc)) {
-				if n, err := strconv.Atoi(pid); err == nil {
-					syscall.Kill(n, syscall.SIGKILL)
-				}
+		// pidfile 进程仍活：核对属本服务才 SIGKILL，防 pid 复用误杀
+		// （临时隧道 cloudflared cmdline 不含 configDir，靠 exe 判定）
+		if a.pidfileRunning(name) {
+			if n, err := strconv.Atoi(pid); err == nil {
+				syscall.Kill(n, syscall.SIGKILL)
 			}
 		}
 		if !a.waitServiceDead(name) {
 			a.warnf("%s 停止后进程仍存活（pid %s），服务定义仍将移除，请手动确认进程已死再删 %s", svc, pid, a.configDir)
+			ok = false
 		}
 	}
-	if !cmdOK("rc-update", "del", svc, "default") {
+	// 没注册过的服务 rc-update del 本就失败，不算子项失败
+	if !cmdOK("rc-update", "del", svc, "default") && existed {
 		a.warnf("rc-update del %s default 失败，开机自启项可能残留", svc)
+		ok = false
 	}
 	for _, f := range []string{filepath.Join(a.initdDir, svc), filepath.Join(a.runDir, svc+".pid"),
 		a.runScriptFile(name), a.manualPidFile(name)} {
 		if err := os.Remove(f); err != nil && !os.IsNotExist(err) {
 			a.warnf("移除服务文件失败 %s：%v", f, err)
+			ok = false
 		}
 	}
+	return ok
 }
-func (a *app) registerService(key, label, cmd string) {
-	a.registerServiceEnv(key, label, cmd, "")
+func (a *app) registerService(key, label, cmd string) bool {
+	return a.registerServiceEnv(key, label, cmd, "")
 }
 
 // registerServiceEnv：envFile 非空时以环境文件注入（Argo Token 走
 // TUNNEL_TOKEN，不进服务定义文本与进程命令行）。定义落盘失败中止，
 // enable/reload 失败上报。
-func (a *app) registerServiceEnv(key, label, cmd, envFile string) {
+func (a *app) registerServiceEnv(key, label, cmd, envFile string) bool {
 	a.requireAgent()
 	if a.isAlpine() {
 		a.ensureOpenRC()
-		a.writeOpenRCServiceEnv(key, label, cmd, envFile)
-		return
+		return a.writeOpenRCServiceEnv(key, label, cmd, envFile)
 	}
 	unit := systemdUnitName(key)
 	path := filepath.Join(a.systemdDir, unit+".service")
 	if err := writeFileAtomicSys(path, []byte(systemdDefinitionEnv(key, cmd, a.configDir, envFile)), 0o644); err != nil {
 		a.fatalf(fmt.Sprintf("确认 %s 可写，修好后重跑 generate-config", a.systemdDir), "systemd 服务定义落盘失败 %s：%v", path, err)
 	}
+	ok := true
 	if !cmdOK("systemctl", "daemon-reload") {
 		a.warnf("systemctl daemon-reload 失败，%s 新定义可能未被 systemd 读到", unit)
+		ok = false
 	}
 	if !cmdOK("systemctl", "enable", unit) {
 		a.warnf("systemctl enable %s 失败，开机自启可能未注册（手动：systemctl enable %s）", unit, unit)
+		ok = false
 	}
+	return ok
 }
-func (a *app) removeServiceUnit(unit string) {
+func (a *app) removeServiceUnit(unit string) bool {
+	ok := true
 	cmdOK("systemctl", "stop", unit)
 	// 验进程已死再删 unit 文件；仍活着先 SIGKILL 再等
 	for i := 0; i < 50 && lookPath("systemctl") && cmdOK("systemctl", "is-active", "--quiet", unit); i++ {
@@ -371,16 +383,20 @@ func (a *app) removeServiceUnit(unit string) {
 	}
 	if lookPath("systemctl") && cmdOK("systemctl", "is-active", "--quiet", unit) {
 		a.warnf("%s 停止后仍在运行，unit 文件仍将移除，请手动 systemctl kill %s 确认进程已死", unit, unit)
+		ok = false
 	}
 	if lookPath("systemctl") {
 		cmdOK("systemctl", "disable", unit)
 	}
 	if err := os.Remove(filepath.Join(a.systemdDir, unit+".service")); err != nil && !os.IsNotExist(err) {
 		a.warnf("移除 systemd unit 失败 %s：%v", filepath.Join(a.systemdDir, unit+".service"), err)
+		ok = false
 	}
 	if lookPath("systemctl") && !cmdOK("systemctl", "daemon-reload") {
 		a.warnf("systemctl daemon-reload 失败（移除 %s 后）", unit)
+		ok = false
 	}
+	return ok
 }
 func (a *app) manualRunning(name string) bool {
 	svc := openrcSvcName(name)
@@ -411,19 +427,24 @@ func (a *app) manualStart(name, label string) bool {
 	a.warnf("%s 启动失败，看日志：tail -n 20 %s/log/%s.log", label, a.configDir, name)
 	return false
 }
-func (a *app) manualStop(name, label string) {
+func (a *app) manualStop(name, label string) bool {
 	svc := openrcSvcName(name)
 	pid := a.manualPID(name)
 	if _, err := os.Stat(filepath.Join(a.initdDir, svc)); err == nil && a.manualRunning(name) {
+		ok := true
 		if !cmdOK("rc-service", svc, "stop") {
 			a.warnf("%s 停止命令失败（rc-service %s stop）", label, svc)
+			ok = false
 		}
 		if a.waitServiceDead(name) {
 			a.printf("%s 已停止（pid %s）\n", label, pid)
 		} else {
 			a.warnf("%s 停止后进程仍存活（pid %s），请手动 kill 后再操作", label, pid)
+			ok = false
 		}
+		return ok
 	}
+	return true
 }
 func (a *app) manualRestart(name, label string) bool {
 	a.manualStop(name, label)
@@ -446,11 +467,6 @@ func (a *app) serviceActive(name string) bool {
 // Argo 隧道：类型判定、cloudflared 安装、临时域名获取、服务编排与统计展示。
 
 // ---------- Argo ----------
-var (
-	tunnelIDRe      = regexp.MustCompile(`"TunnelID"\s*:\s*"([^"]*)"`)
-	tunnelIDShapeRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*$`)
-)
-
 func (a *app) detectArgoType(protocols string) {
 	a.argoEnabled, a.argoTunnel, a.subscribeEnabled = false, false, false
 	a.argoType, a.argoRuns, a.argoDomainEff = "", "", ""
@@ -482,14 +498,14 @@ func (a *app) detectArgoType(protocols string) {
 			tunnelID, _ = authObj["TunnelID"].(string)
 		}
 		if tunnelID == "" {
-			if m := tunnelIDRe.FindStringSubmatch(a.argoAuth); m != nil {
-				tunnelID = m[1]
+			if v, ok := scanJSONField(a.argoAuth, "TunnelID", nil); ok {
+				tunnelID = v
 			}
 		}
 		if tunnelID == "" {
 			a.fatalf("", "Argo Json 里找不到 TunnelID，请检查 --argo-auth 的内容")
 		}
-		if !tunnelIDShapeRe.MatchString(tunnelID) {
+		if !headCharsetOK(tunnelID, "-", -1) {
 			a.fatalf("从 Cloudflare 面板重新复制隧道 Json 凭证后重跑", "Argo Json 里 TunnelID 形态非法：%q（拒绝拼进 tunnel.yml）", tunnelID)
 		}
 		a.ensureDirs()
@@ -521,7 +537,7 @@ func (a *app) detectArgoType(protocols string) {
 	case a.argoAuth == "" && a.argoDomain == "":
 		a.argoType, a.argoDomainEff = "temp", ""
 		a.argoRuns = a.tempTunnelCmd()
-		a.infof("Argo：临时隧道模式，域名将从启动日志里抓（trycloudflare.com，每次重启都会变）")
+		a.infof("Argo：临时隧道模式（域名重启会变，守护自动刷新）")
 	case a.argoDomain != "" && a.argoAuth == "":
 		a.fatalf("", "给了 --argo-domain 却没给 --argo-auth：固定隧道需要 Json 或 Token 认证；想用临时隧道就别给域名，用 --argo-temp")
 	default:
@@ -540,7 +556,6 @@ func (a *app) installCloudflared() bool {
 	}
 	if st, err := os.Stat(a.cloudflaredBin()); err == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0 && implicitCandidateTrusted(st) {
 		if strings.Contains(cmdOut(a.cloudflaredBin(), "--version"), "cloudflared") {
-			a.infof("cloudflared 已安装")
 			return true
 		}
 		a.warnf("现有 cloudflared %s 无法执行、标识不符或非 root 属主/可写，重新下载（哈希校验）", a.cloudflaredBin())
@@ -553,25 +568,33 @@ func (a *app) installCloudflared() bool {
 	a.infof("下载 cloudflared（Argo 用）...")
 	a.ensureDirs()
 	if a.downloadBinarySHA("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-"+cfArch, a.cloudflaredBin(), verifyExecVersion, githubAssetDigest("cloudflare/cloudflared", "latest", "cloudflared-linux-"+cfArch)) {
-		a.infof("cloudflared 已安装")
 		return true
 	}
 	a.warnf("cloudflared 下载/校验失败，Argo 服务跳过（订阅/ws 隧道暂不可用）")
 	a.fixf("检查网络后重跑 generate-config，或 sb -a 重启 Argo")
 	return false
 }
-func (a *app) setupStatsService() {
+
+// setupServices Argo+统计/agent 服务聚合（安装/改参/generate/
+// update 共用落底）。
+func (a *app) setupServices() bool {
+	ok := a.setupArgo()
+	return a.setupStatsService() && ok
+}
+
+func (a *app) setupStatsService() bool {
 	// 调用点恒为 setupArgo 后：隧道开时 setupArgo 已 setupAgentService（含
-	// ensureStatsSecret），此处不重复注册/重启 agent
+	// ensureStatsSecret），此处不重复注册/重启 agent（其成败已在
+	// setupArgo 聚合）
 	if a.argoTunnel {
-		return
+		return true
 	}
 	a.resolveAgentMode()
 	if a.stats.or(false) {
 		a.requireAgent()
 		a.ensureStatsSecret()
 	}
-	a.setupAgentService()
+	return a.setupAgentService()
 }
 func (a *app) queryTempDomain() string {
 	if d := fetchTempDomainFrom(metricsPortWS); d != "" {
@@ -582,15 +605,41 @@ func (a *app) queryTempDomain() string {
 	}
 	for _, unit := range []string{"argo", "argo-ws"} {
 		out := cmdOut("journalctl", "-u", unit, "--no-pager", "-n", "500")
-		matches := journalTempDomainRe.FindAllStringSubmatch(out, -1)
-		if len(matches) > 0 {
-			return matches[len(matches)-1][1]
+		if ds := journalTempDomains(out); len(ds) > 0 {
+			return ds[len(ds)-1]
 		}
 	}
 	return ""
 }
 
-var journalTempDomainRe = regexp.MustCompile(`https://([a-zA-Z0-9.-]+\.trycloudflare\.com)`)
+// journalTempDomains https://([a-zA-Z0-9.-]+\.trycloudflare\.com)
+// 全部捕获：捕获为 https:// 后字符集串内以 .trycloudflare.com 结尾
+// 的最长前缀（贪婪回溯），后缀前至少一字符；匹配间不重叠。
+func journalTempDomains(out string) []string {
+	const suffix = ".trycloudflare.com"
+	var res []string
+	for from := 0; ; {
+		i := strings.Index(out[from:], "https://")
+		if i < 0 {
+			return res
+		}
+		i += from
+		start := i + len("https://")
+		end := start
+		for end < len(out) && (isAlnumB(out[end]) || out[end] == '.' || out[end] == '-') {
+			end++
+		}
+		if end-start > len(suffix) {
+			if k := strings.LastIndex(out[start+1:end], suffix); k >= 0 {
+				capEnd := start + 1 + k + len(suffix)
+				res = append(res, out[start:capEnd])
+				from = capEnd
+				continue
+			}
+		}
+		from = i + 1
+	}
+}
 
 // applyTempDomain 刷新订阅/ws 链接里的临时域名；写失败上报并
 // 返回 false，不更新 argoDomainEff、不报假成功（守护 watcher
@@ -607,7 +656,10 @@ func (a *app) applyTempDomain(domain string) bool {
 	a.argoDomainEff = domain
 	return true
 }
-func (a *app) fetchTempDomain() {
+
+// fetchTempDomain 等临时域名并回填链接；超时未拿到/回填失败返回
+// false（守护会重试，但本次安装/改参不算完全成功）。
+func (a *app) fetchTempDomain() bool {
 	domain := ""
 	for i := 0; i < 30; i++ {
 		domain = a.queryTempDomain()
@@ -618,105 +670,98 @@ func (a *app) fetchTempDomain() {
 	}
 	if domain == "" {
 		a.warnf("还没取到 ws 临时隧道域名（Argo 可能还在连 Cloudflare），sb-agent 守护会继续盯，拿到后自动回填")
-		a.fixf("稍后 sb -n 查看；持续无域名则 sb -a 重启 Argo，并看日志（systemd: journalctl -u argo -u argo-ws；Alpine: tail %s/log/argo.log %s/log/argo-ws.log）", a.configDir, a.configDir)
-		return
+		a.fixf("稍后 sb -n 查看；持续无域名则 sb -a 重启 Argo 并看隧道日志")
+		return false
 	}
 	if a.applyTempDomain(domain) {
 		a.logf("Argo ws 临时隧道域名：%s（重启后会变）", domain)
+		return true
 	}
+	return false
 }
 func (a *app) refreshTempDomainLive() {
 	if d := a.queryTempDomain(); d != "" {
 		a.applyTempDomain(d)
 	}
 }
-func (a *app) startCloudflaredService(name, cmd, label string) {
+func (a *app) startCloudflaredService(name, cmd, label string) bool {
 	envFile := ""
 	if name == "argo" && a.argoType == "token" {
 		envFile = a.argoTokenFile()
 	}
-	a.registerServiceEnv(name, label, cmd, envFile)
-	if a.restartRegisteredService(name, label, name) && !a.isAlpine() {
+	ok := a.registerServiceEnv(name, label, cmd, envFile)
+	restarted := a.restartRegisteredService(name, label, name)
+	if restarted && !a.isAlpine() {
 		a.logf("%s 服务已启动（%s.service）", label, name)
 	}
+	return ok && restarted
 }
-func (a *app) stopCloudflaredService(name, label string) {
-	a.removeService(name, label, name)
+func (a *app) stopCloudflaredService(name, label string) bool {
+	return a.removeService(name, label, name)
 }
-func (a *app) setupArgo() {
+func (a *app) setupArgo() bool {
 	a.resolveAgentMode()
 	if !a.argoTunnel {
-		a.stopCloudflaredService("argo", "Argo")
-		a.stopCloudflaredService("argo-ws", "ws 临时隧道")
-		return
+		ok := a.stopCloudflaredService("argo", "Argo")
+		return a.stopCloudflaredService("argo-ws", "ws 临时隧道") && ok
 	}
 	a.requireAgent()
 	// 不再单独 setupSubscribeService：setupAgentService 已覆盖
 	// resolveAgentMode/requireAgent/ensureSubscribeToken 三件套
 	// （agentNeeded 在订阅开启时恒真；订阅关时旧调用本就早退，
 	// temp/token+ws 时 agentNeeded 亦真、token 照常 ensure）。
-	a.setupAgentService()
+	ok := a.setupAgentService()
 	if !a.installCloudflared() {
-		a.warnf("cloudflared 不可用，Argo 隧道未启动（订阅/ws 不可达）")
-		a.fixf("检查网络后重跑 generate-config，或 sb -d 第 5 项重新配置 Argo")
-		return
+		return false // 失败原因与修复指引 installCloudflared 已报，不重复
+	}
+	startFetch := func(name, cmd, label string) bool {
+		return a.startCloudflaredService(name, cmd, label) && a.fetchTempDomain()
 	}
 	switch a.argoType {
 	case "temp":
-		a.stopCloudflaredService("argo-ws", "ws 临时隧道")
-		a.startCloudflaredService("argo", a.argoRuns, "Argo")
-		a.fetchTempDomain()
+		ok = a.stopCloudflaredService("argo-ws", "ws 临时隧道") && ok
+		ok = startFetch("argo", a.argoRuns, "Argo") && ok
 	case "json":
-		a.stopCloudflaredService("argo-ws", "ws 临时隧道")
-		a.startCloudflaredService("argo", a.argoRuns, "Argo")
+		ok = a.stopCloudflaredService("argo-ws", "ws 临时隧道") && ok
+		ok = a.startCloudflaredService("argo", a.argoRuns, "Argo") && ok
 	case "token":
 		if a.subscribeEnabled {
-			a.startCloudflaredService("argo", a.argoRuns, "Argo 固定隧道（订阅）")
+			ok = a.startCloudflaredService("argo", a.argoRuns, "Argo 固定隧道（订阅）") && ok
 		} else {
-			a.stopCloudflaredService("argo", "Argo 固定隧道（订阅）")
+			ok = a.stopCloudflaredService("argo", "Argo 固定隧道（订阅）") && ok
 		}
 		if a.argoEnabled {
-			wsCmd := a.tempTunnelCmd()
-			a.startCloudflaredService("argo-ws", wsCmd, "ws 临时隧道")
-			a.fetchTempDomain()
+			ok = startFetch("argo-ws", a.tempTunnelCmd(), "ws 临时隧道") && ok
 		} else {
-			a.stopCloudflaredService("argo-ws", "ws 临时隧道")
+			ok = a.stopCloudflaredService("argo-ws", "ws 临时隧道") && ok
 		}
 	}
+	return ok
 }
-func (a *app) setupSystemd() {
+func (a *app) setupSystemd() bool {
 	// 服务定义已存在也刷新（覆盖 deb 包自带/旧版定义，确保参数与当前一致）
-	a.registerService("sing-box", "sing-box", a.singboxCmd())
-	if a.isAlpine() {
-		a.infof("Alpine + OpenRC：已生成 /etc/init.d/sing-box 并开机自启，安装后自动启动，sb -s 可启停")
-	}
+	return a.registerService("sing-box", "sing-box", a.singboxCmd())
 }
 
 // singboxCmd sing-box 服务 argv（路径引用防空格注入额外参数）
 func (a *app) singboxCmd() string {
 	return fmt.Sprintf("%s run -c %s", svcQuoteArg(a.binPath), svcQuoteArg(a.configFile()))
 }
-func (a *app) startService() {
+
+// tryStartSingBox 单次启动尝试：成功打运行日志返回 (true,0)，
+// 失败返回 (false, 退出码) 不退出（调用方决定回滚/诊断/退出）。
+func (a *app) tryStartSingBox() (bool, int) {
 	if a.isAlpine() {
 		a.registerService("sing-box", "sing-box", a.singboxCmd())
 		if a.manualRestart("sing-box", "sing-box") {
-			a.logf("sing-box 运行中 ✅（pid %s，日志 %s/log/sing-box.log，sb -s 可启停）", a.manualPID("sing-box"), a.configDir)
-			return
+			a.logf("sing-box 运行中 ✅（pid %s）", a.manualPID("sing-box"))
+			return true, 0
 		}
-		a.errf("sing-box 启动失败（常见：端口被占用/配置错误）")
-		a.fixf("看日志 tail -n 50 %s/log/sing-box.log；端口占用则 sb -d 第 1 项换端口，配置问题重跑 generate-config", a.configDir)
-		if data, err := os.ReadFile(a.singBoxLogFile()); err == nil {
-			lines := strings.Split(string(data), "\n")
-			if len(lines) > 50 {
-				lines = lines[len(lines)-50:]
-			}
-			a.println(strings.Join(lines, "\n"))
-		}
-		exitNow(1)
+		return false, 1
 	}
 	if err := runCmd("systemctl", "restart", "sing-box"); err != nil {
-		// 与 bash set -e 一致：restart 失败直接退出码 5（sandbox 无 systemd 时 exit 非 0）
-		exitNow(5)
+		// 与 bash set -e 一致：restart 失败退出码 5（sandbox 无 systemd 时 exit 非 0）
+		return false, 5
 	}
 	time.Sleep(2 * time.Second)
 	if cmdOK("systemctl", "is-active", "--quiet", "sing-box") {
@@ -727,12 +772,64 @@ func (a *app) startService() {
 			lines = lines[:20]
 		}
 		a.println(strings.Join(lines, "\n"))
-	} else {
-		a.errf("sing-box 启动失败（常见：端口被占用/配置错误）")
-		a.fixf("看日志 journalctl -u sing-box -n 50 --no-pager；端口占用则 sb -d 第 1 项换端口，配置问题重跑 generate-config")
-		a.println(cmdOut("journalctl", "-u", "sing-box", "-n", "50", "--no-pager"))
-		exitNow(1)
+		return true, 0
 	}
+	return false, 1
+}
+
+func (a *app) printStartFailure(code int) {
+	if code == 5 {
+		return // systemctl restart 本身失败，无 journal 可看（与旧行为一致）
+	}
+	a.errf("sing-box 启动失败（常见：端口被占用/配置错误）")
+	if a.isAlpine() {
+		a.fixf("看日志 tail -n 50 %s/log/sing-box.log；端口占用则 sb -d 第 1 项换端口，配置问题重跑 generate-config", a.configDir)
+		if data, err := os.ReadFile(a.singBoxLogFile()); err == nil {
+			lines := strings.Split(string(data), "\n")
+			if len(lines) > 50 {
+				lines = lines[len(lines)-50:]
+			}
+			a.println(strings.Join(lines, "\n"))
+		}
+		return
+	}
+	a.fixf("看日志 journalctl -u sing-box -n 50 --no-pager；端口占用则 sb -d 第 1 项换端口，配置问题重跑 generate-config")
+	a.println(cmdOut("journalctl", "-u", "sing-box", "-n", "50", "--no-pager"))
+}
+
+// rollbackGeneratedConfig 本次 generate 的新配置启动失败（check
+// 过了仍可能启动 FATAL）时把 .bak 旧配置原子恢复。只认本次
+// generate 备份（genBackup）：更新二进制/保留旧配置启动失败不
+// 拿更旧的备份覆盖当前配置。无备份/内容相同/恢复失败返回 false。
+func (a *app) rollbackGeneratedConfig() bool {
+	if a.genBackup == "" {
+		return false
+	}
+	data, err := os.ReadFile(a.genBackup)
+	if err != nil || len(data) == 0 {
+		return false
+	}
+	if cur, err := os.ReadFile(a.configFile()); err == nil && string(cur) == string(data) {
+		return false
+	}
+	return writeFileAtomicSys(a.configFile(), data, 0o600) == nil
+}
+
+func (a *app) startService() {
+	ok, code := a.tryStartSingBox()
+	if ok {
+		return
+	}
+	a.printStartFailure(code)
+	if a.rollbackGeneratedConfig() {
+		a.warnf("新配置启动失败，已回滚到上一配置（%s）并重试启动；本次生成未生效", a.genBackup)
+		if ok, _ := a.tryStartSingBox(); ok {
+			a.errf("sing-box 已用回滚配置运行；修好参数后重跑 generate-config 再切换新配置")
+			exitNow(1)
+		}
+		a.errf("回滚配置也启动失败，按上面日志排查后重跑 generate-config")
+	}
+	exitNow(code)
 }
 
 // ---------- 流量统计展示 ----------
@@ -804,7 +901,7 @@ func (a *app) showStats(action string) int {
 			a.println("流量统计已重置，从现在起重新累计。")
 			return 0
 		}
-		a.println("重置失败（sb-agent 不可用或需要 root 写 " + a.configDir + "/.stats-state.json，请确认 agent 已安装并用 sudo sb -t reset）。")
+		a.println("重置失败（需 sing-box 运行中读当前总量，未清零；或 sb-agent 不可用/需要 root 写 " + a.configDir + "/.stats-state.json，确认后 sudo sb -t reset）。")
 		return 1
 	}
 	if _, err := os.Stat(agentPath); err == nil {
