@@ -4,7 +4,9 @@
 #   脚本版 <- sb-agent/cli.go  scriptVersion
 #   agent版 <- sb-agent/main.go version ("sb-agent vX.Y.Z")
 # 同步目标：仓库根 VERSION、引导脚本头版本号、SHA256SUMS。
-# 构建：CGO_ENABLED=0 静态编译，-tags nethttpomithttp2，amd64+arm64。
+# 构建：CGO_ENABLED=0 静态编译，-tags nethttpomithttp2，-gcflags=-l
+# （禁内联，与现有 -ldflags '-s -w' 并存），amd64+arm64。vet/test
+# 用同一 tags+gcflags 对齐发布配置。
 # 用法：bash release.sh [--dry-run]
 #   --dry-run 只打印将执行的版本同步与构建命令，不写文件不构建。
 set -euo pipefail
@@ -37,11 +39,12 @@ if [[ -z "$GO" ]]; then
     fi
 fi
 
-# ---- 构建前检查：vet/test ----
+# ---- 构建前检查：vet/test（与发布构建同 tags/gcflags）----
 if [[ "$DRY_RUN" == 0 ]]; then
-    (cd "$SRC" && "$GO" vet . && "$GO" test .)
+    (cd "$SRC" && CGO_ENABLED=0 "$GO" vet -tags nethttpomithttp2 -gcflags=-l . \
+        && CGO_ENABLED=0 "$GO" test -tags nethttpomithttp2 -gcflags=-l .)
 else
-    echo "[dry-run] (cd sb-agent && go vet . && go test .)"
+    echo "[dry-run] (cd sb-agent && CGO_ENABLED=0 go vet -tags nethttpomithttp2 -gcflags=-l . && CGO_ENABLED=0 go test -tags nethttpomithttp2 -gcflags=-l .)"
 fi
 
 # ---- 双架构静态构建 ----
@@ -51,10 +54,10 @@ for arch in amd64 arm64; do
     out="$ROOT/sb-agent-linux-$arch"
     echo "[INFO] 构建 linux/$arch -> $out"
     if [[ "$DRY_RUN" == 1 ]]; then
-        echo "[dry-run] CGO_ENABLED=0 GOOS=linux GOARCH=$arch $GO build -trimpath -tags nethttpomithttp2 -ldflags '-s -w' -o $out ."
+        echo "[dry-run] CGO_ENABLED=0 GOOS=linux GOARCH=$arch $GO build -trimpath -tags nethttpomithttp2 -gcflags=-l -ldflags '-s -w' -o $out ."
     else
         (cd "$SRC" && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" "$GO" build \
-            -trimpath -tags nethttpomithttp2 -ldflags "-s -w" -o "$out" .)
+            -trimpath -tags nethttpomithttp2 -gcflags=-l -ldflags "-s -w" -o "$out" .)
         chmod 755 "$out"
         cp -f "$out" "$SRC/sb-agent-linux-$arch"
     fi
