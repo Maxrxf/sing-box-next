@@ -28,7 +28,19 @@ func openrcDefinition(key, label, cmd, configDir string) string {
 	return openrcDefinitionEnv(key, label, cmd, configDir, "")
 }
 
+// ensureNoAutoupdate cloudflared 所有模式禁自更新（自更新会绕过
+// SHA256 校验链替换二进制）：命令含 cloudflared tunnel 且未带
+// --no-autoupdate 时注入，防存量/手写命令漏带。
+func ensureNoAutoupdate(cmd string) string {
+	if strings.Contains(cmd, "cloudflared") && strings.Contains(cmd, " tunnel ") &&
+		!strings.Contains(cmd, "--no-autoupdate") {
+		return strings.Replace(cmd, " tunnel ", " tunnel --no-autoupdate ", 1)
+	}
+	return cmd
+}
+
 func openrcDefinitionEnv(key, label, cmd, configDir, envFile string) string {
+	cmd = ensureNoAutoupdate(cmd)
 	svc := openrcSvcName(key)
 	bin, args := cmd, ""
 	if i := strings.Index(cmd, " "); i >= 0 {
@@ -71,6 +83,7 @@ func systemdDefinition(key, cmd, configDir string) string {
 }
 
 func systemdDefinitionEnv(key, cmd, configDir, envFile string) string {
+	cmd = ensureNoAutoupdate(cmd)
 	var desc, after, extra string
 	switch key {
 	case "sing-box":
