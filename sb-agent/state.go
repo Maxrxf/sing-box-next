@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -95,19 +96,14 @@ func (a *app) enforceRealmIDNotUUID() {
 	}
 }
 
-// parseLastArgsLine ^([A-Z_0-9]+)=(.*)$（入参已按行拆，.* 不含换行）
+var lastArgsLineRe = regexp.MustCompile(`^([A-Z_0-9]+)=(.*)$`)
+
 func parseLastArgsLine(line string) (string, string, bool) {
-	key, val, ok := strings.Cut(line, "=")
-	if !ok || key == "" {
+	m := lastArgsLineRe.FindStringSubmatch(line)
+	if m == nil {
 		return "", "", false
 	}
-	for i := 0; i < len(key); i++ {
-		c := key[i]
-		if !isDigitB(c) && c != '_' && !(c >= 'A' && c <= 'Z') {
-			return "", "", false
-		}
-	}
-	return key, val, true
+	return m[1], m[2], true
 }
 
 func (a *app) loadLastArgsFile(path string) {
