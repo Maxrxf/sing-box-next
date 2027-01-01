@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -570,9 +571,10 @@ func (a *app) doUninstall() int {
 					continue
 				}
 				if optVal != "" {
+					re := regexp.MustCompile(`^\s*` + regexp.QuoteMeta(key) + `=` + regexp.QuoteMeta(optVal) + `$`)
 					var kept []string
 					for _, l := range lines {
-						if sysctlLineIs(l, key, optVal) {
+						if re.MatchString(l) {
 							changed = true
 							continue
 						}
