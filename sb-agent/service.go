@@ -544,7 +544,7 @@ func (a *app) detectArgoType(protocols string) {
 		a.fatalf("", "ARGO_AUTH 无法识别：要么是含 TunnelSecret 的 Json，要么是 120-250 字符的 Token；API 建隧道那套本脚本没做")
 	}
 	a.argoEnabled = hasWS
-	a.subscribeEnabled = a.subscribeArgo.or(false)
+	a.subscribeEnabled = a.subscribe.or(true) && a.subscribeArgo.or(false)
 	a.argoTunnel = true
 }
 func (a *app) tempTunnelCmd() string {
@@ -560,19 +560,54 @@ func (a *app) installCloudflared() bool {
 		}
 		a.warnf("现有 cloudflared %s 无法执行、标识不符或非 root 属主/可写，重新下载（哈希校验）", a.cloudflaredBin())
 	}
-	cfArch := map[string]string{"amd64": "amd64", "arm64": "arm64", "armv7": "arm", "armv6": "arm"}[a.arch]
-	if cfArch == "" {
-		a.warnf("未知架构 %s，装不了 cloudflared，Argo 跳过", a.arch)
-		return false
-	}
-	a.infof("下载 cloudflared（Argo 用）...")
-	a.ensureDirs()
-	if a.downloadBinarySHA("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-"+cfArch, a.cloudflaredBin(), verifyExecVersion, githubAssetDigest("cloudflare/cloudflared", "latest", "cloudflared-linux-"+cfArch)) {
+	if a.fetchCloudflared() {
 		return true
 	}
 	a.warnf("cloudflared 下载/校验失败，Argo 服务跳过（订阅/ws 隧道暂不可用）")
 	a.fixf("检查网络后重跑 generate-config，或 sb -a 重启 Argo")
 	return false
+}
+
+func (a *app) cfAsset() (string, string) {
+	cfArch := map[string]string{"amd64": "amd64", "arm64": "arm64", "armv7": "arm", "armv6": "arm"}[a.arch]
+	if cfArch == "" {
+		return "", ""
+	}
+	asset := "cloudflared-linux-" + cfArch
+	return asset, githubAssetDigest("cloudflare/cloudflared", "latest", asset)
+}
+
+func (a *app) fetchCloudflared() bool {
+	asset, digest := a.cfAsset()
+	if asset == "" {
+		a.warnf("未知架构 %s，装不了 cloudflared，Argo 跳过", a.arch)
+		return false
+	}
+	a.infof("下载 cloudflared（Argo 用）...")
+	a.ensureDirs()
+	return a.downloadBinarySHA("https://github.com/cloudflare/cloudflared/releases/latest/download/"+asset, a.cloudflaredBin(), verifyExecVersion, digest)
+}
+
+// updateCloudflared sb -v 时按 digest 等值判定更新：相同跳过
+// 不重启隧道；digest 取不到保留旧版警告。返回 (有变化, 成功)。
+func (a *app) updateCloudflared() (bool, bool) {
+	if !a.argoTunnel {
+		return false, true
+	}
+	_, digest := a.cfAsset()
+	if digest == "" {
+		a.warnf("cloudflared 校验和取不到，保留旧版")
+		return false, false
+	}
+	if sha256File(a.cloudflaredBin()) == digest {
+		a.logf("cloudflared 已是最新")
+		return false, true
+	}
+	if a.fetchCloudflared() {
+		a.logf("cloudflared 已更新")
+		return true, true
+	}
+	return false, false
 }
 
 // setupServices Argo+统计/agent 服务聚合（安装/改参/generate/
@@ -597,48 +632,7 @@ func (a *app) setupStatsService() bool {
 	return a.setupAgentService()
 }
 func (a *app) queryTempDomain() string {
-	if d := fetchTempDomainFrom(metricsPortWS); d != "" {
-		return d
-	}
-	if a.isAlpine() {
-		return ""
-	}
-	for _, unit := range []string{"argo", "argo-ws"} {
-		out := cmdOut("journalctl", "-u", unit, "--no-pager", "-n", "500")
-		if ds := journalTempDomains(out); len(ds) > 0 {
-			return ds[len(ds)-1]
-		}
-	}
-	return ""
-}
-
-// journalTempDomains https://([a-zA-Z0-9.-]+\.trycloudflare\.com)
-// 全部捕获：捕获为 https:// 后字符集串内以 .trycloudflare.com 结尾
-// 的最长前缀（贪婪回溯），后缀前至少一字符；匹配间不重叠。
-func journalTempDomains(out string) []string {
-	const suffix = ".trycloudflare.com"
-	var res []string
-	for from := 0; ; {
-		i := strings.Index(out[from:], "https://")
-		if i < 0 {
-			return res
-		}
-		i += from
-		start := i + len("https://")
-		end := start
-		for end < len(out) && (isAlnumB(out[end]) || out[end] == '.' || out[end] == '-') {
-			end++
-		}
-		if end-start > len(suffix) {
-			if k := strings.LastIndex(out[start+1:end], suffix); k >= 0 {
-				capEnd := start + 1 + k + len(suffix)
-				res = append(res, out[start:capEnd])
-				from = capEnd
-				continue
-			}
-		}
-		from = i + 1
-	}
+	return fetchTempDomainFrom(metricsPortWS)
 }
 
 // applyTempDomain 刷新订阅/ws 链接里的临时域名；写失败上报并
@@ -678,11 +672,6 @@ func (a *app) fetchTempDomain() bool {
 		return true
 	}
 	return false
-}
-func (a *app) refreshTempDomainLive() {
-	if d := a.queryTempDomain(); d != "" {
-		a.applyTempDomain(d)
-	}
 }
 func (a *app) startCloudflaredService(name, cmd, label string) bool {
 	envFile := ""
