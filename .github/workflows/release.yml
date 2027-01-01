@@ -69,20 +69,25 @@ jobs:
         env:
           CGO_ENABLED: "0"
           GOOS: linux
-        # -gcflags=all=-l 全包关内联：实测 amd64 7.24MB→6.73MB
-        # （-508KB），守护热路径基准代价 parse +2%/render +22%/
-        # sample 16→29µs（每 5 秒一次），绝对量可忽略。vet/test
-        # 仍用 -gcflags=-l（只主包）保持测试速度与内联覆盖。
+        # 分包内联平衡点（v7.35 实测，amd64）：std=-l 关标准库
+        # 内联、main 与热包（maps/net/http/crypto/tls/bytes/
+        # strings/sync/encoding/json）恢复内联。体积 6.91MB
+        # （all=-l 6.73MB / 默认 7.38MB），热路径 parse 166µs/
+        # render 1.46µs/sample 8.7µs，接近默认（168/1.47/6.7），
+        # 远好于 all=-l（186/1.65/14.3）。internal/runtime/maps
+        # 是 go1.24 内部包名，未来改名时 pattern 静默不匹配、
+        # 构建仍成功（仅 sample 变慢），升级 Go 时复查。
+        # vet/test 仍用 -gcflags=-l 保持测试速度与内联覆盖。
         run: |
           for arch in amd64 arm64; do
-            GOARCH=$arch go build -trimpath -tags nethttpomithttp2 -gcflags=all=-l -ldflags "-s -w -buildid=" -o "../sb-agent-linux-$arch" .
+            GOARCH=$arch go build -trimpath -tags nethttpomithttp2 -gcflags='std=-l' -gcflags='internal/runtime/maps=' -gcflags='net/http=' -gcflags='crypto/tls=' -gcflags='bytes=' -gcflags='strings=' -gcflags='sync=' -gcflags='encoding/json=' -ldflags "-s -w -buildid=" -o "../sb-agent-linux-$arch" .
             chmod 755 "../sb-agent-linux-$arch"
           done
           file ../sb-agent-linux-amd64 ../sb-agent-linux-arm64
 
       # UPX 可选压缩（默认关）：仓库变量 UPX=1 时启用。
-      # 实测 --best --lzma amd64 6.73MB→1.97MB、arm64
-      # 6.23MB→1.71MB；代价每次 CLI 启动解压约 +280ms、守护 RSS
+      # 实测 --best --lzma amd64 约 6.9MB→2.0MB、arm64
+      # 约 6.4MB→1.7MB；代价每次 CLI 启动解压约 +280ms、守护 RSS
       # 约 +0.8MB，与性能/内存目标相悖，故不默认开启。
       - name: UPX 压缩（可选，vars.UPX=1）
         if: vars.UPX == '1'
