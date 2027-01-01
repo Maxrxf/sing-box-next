@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box 安装脚本 v7.26 —— 七个协议
+# sing-box 安装脚本 v7.27 —— 七个协议
 # 菜单/向导/参数/下载/防火墙/sysctl/服务/卸载全在 sb-agent（Go）；本脚本只
 #   探测架构、找到或下载 agent、exec 传参。sb 快捷指令直接指向 agent 二进制。
 #   一行安装：bash <(curl -fsSL https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sing-box-install-optimized.sh) -l
@@ -20,7 +20,7 @@ case "$CONFIG_DIR" in
     *) echo "[ERROR] CONFIG_DIR=$CONFIG_DIR 须为绝对路径的专用目录（如 /etc/sing-box），拒绝相对路径。" >&2; exit 1 ;;
 esac
 # 空格/引号/$/%/反引号/反斜杠拒绝：路径要拼进服务定义与守护 argv，
-# 带这些字符无法可靠引用（与 agent configDirSafe 一致）。
+# 带这些字符无法可靠引用（与 agent system.go configDirSafe 双份逻辑，改规则两边同步）。
 case "$CONFIG_DIR" in
     *\ *|*"'"*|*'"'*|*'$'*|*%*|*'`'*|*'\'*)
         echo "[ERROR] CONFIG_DIR=$CONFIG_DIR 含空格/引号等特殊字符，拒绝使用；请用 /etc/sing-box 这类专用目录。" >&2; exit 1 ;;
@@ -56,14 +56,24 @@ for ((i = 0; i < ${#args[@]}; i++)); do
     esac
 done
 
-# 下载源 https-only（与 agent 一致，http 拒绝并报错；本地候选命中
-# 时也先把关，避免把 http 地址透传给 agent 后续自动更新）。
+# 下载源 https-only（与 agent update.go validateHTTPSURL 双份逻辑，
+# 改规则两边同步；http 拒绝并报错，本地候选命中时也先把关，避免把
+# http 地址透传给 agent 后续自动更新）。
 if [[ -n "$AGENT_URL" ]]; then
     case "$AGENT_URL" in
         https://*\ *|https://*"'"*|https://*'"'*)
             echo "[ERROR] sb-agent 下载地址含空格/引号，拒绝：$AGENT_URL" >&2; exit 1 ;;
         https://?*/*) ;;
         *) echo "[ERROR] sb-agent 下载地址须为 https://（拒绝明文下载）：$AGENT_URL" >&2; exit 1 ;;
+    esac
+    # userinfo/fragment 拒绝（与 validateHTTPSURL 对齐）：authority
+    # 段（https:// 与第一个 / 之间）含 @ 即带凭证，不回显原 URL
+    authority="${AGENT_URL#https://}"; authority="${authority%%/*}"
+    case "$authority" in
+        *@*) echo "[ERROR] sb-agent 下载地址不得带 userinfo 凭证，拒绝（请去掉 https://user:pass@ 前缀）。" >&2; exit 1 ;;
+    esac
+    case "$AGENT_URL" in
+        *'#'*) echo "[ERROR] sb-agent 下载地址不得带 fragment（#...），拒绝：$AGENT_URL" >&2; exit 1 ;;
     esac
 fi
 mirror="${SB_GH_MIRROR-https://gh-proxy.com/}"
@@ -73,6 +83,17 @@ if [[ -n "$mirror" ]]; then
         https://?*) ;;
         *) echo "[WARN] SB_GH_MIRROR=$mirror 非 https，已忽略镜像只走直连（镜像须 https:// 前缀或 none/off 禁用）。" >&2; mirror="" ;;
     esac
+    # userinfo/fragment 同样拒绝（与 validateHTTPSURL 对齐，镜像
+    # 非法按既有语义警告忽略只走直连，不回显带凭证的原值）
+    if [[ -n "$mirror" ]]; then
+        authority="${mirror#https://}"; authority="${authority%%/*}"
+        case "$authority" in
+            *@*) echo "[WARN] SB_GH_MIRROR 带 userinfo 凭证，已忽略镜像只走直连。" >&2; mirror="" ;;
+        esac
+        case "$mirror" in
+            *'#'*) echo "[WARN] SB_GH_MIRROR 带 fragment（#...），已忽略镜像只走直连。" >&2; mirror="" ;;
+        esac
+    fi
 fi
 
 # 找 agent：--agent-bin > 脚本同目录 > $CONFIG_DIR/sb-agent > PATH
@@ -89,10 +110,16 @@ candidates+=("$CONFIG_DIR/sb-agent"); candidates_explicit+=(0)
 path_agent=$(command -v sb-agent 2>/dev/null || true)
 if [[ -n "$path_agent" ]]; then candidates+=("$path_agent"); candidates_explicit+=(0); fi
 
+# agent_ver_of 与 agent system.go agentVersionOf 双份逻辑（探版），改格式两边同步
 agent_ver_of() {
     "$1" --version 2>/dev/null | sed -n 's/.*sb-agent v\([0-9][0-9.]*\).*/\1/p' | head -1
 }
-# ver_lt A B：A<B 返回 0（点分数字逐段比）
+# stat_field GNU格式 BSD格式 文件 [失败默认值]：GNU/BSD stat 双写收一处
+stat_field() {
+    stat -c "$1" "$3" 2>/dev/null || stat -f "$2" "$3" 2>/dev/null || echo "${4:-}"
+}
+# ver_lt A B：A<B 返回 0（点分数字逐段比；与 agent system.go
+# versionCompare 双份逻辑，改规则两边同步）
 ver_lt() {
     awk -v a="$1" -v b="$2" 'BEGIN {
         na = split(a, x, "."); nb = split(b, y, ".")
@@ -107,8 +134,8 @@ ver_lt() {
 dest_ver=""
 dest_bin="$CONFIG_DIR/sb-agent"
 if [[ -f "$dest_bin" && -x "$dest_bin" ]]; then
-    dperm=$(stat -c %a "$dest_bin" 2>/dev/null || stat -f %Lp "$dest_bin" 2>/dev/null || echo "")
-    downer=$(stat -c %u "$dest_bin" 2>/dev/null || stat -f %u "$dest_bin" 2>/dev/null || echo "")
+    dperm=$(stat_field %a %Lp "$dest_bin")
+    downer=$(stat_field %u %u "$dest_bin")
     if [[ "$downer" == "0" && -n "$dperm" ]] && (( (8#$dperm & 0022) == 0 )); then
         dest_ver=$(agent_ver_of "$dest_bin")
     fi
@@ -123,13 +150,13 @@ for ((ci = 0; ci < ${#candidates[@]}; ci++)); do
     # 属主 uid=0 且组/其他不可写，只拒 world-writable 不够——非 root
     # 放的 755 文件同样会被 root 执行并持久化。--agent-bin 显式指定
     # 除外（用户自担）。--version 输出须含 sb-agent 标识与版本号。
-    perm=$(stat -c %a "$cand" 2>/dev/null || stat -f %Lp "$cand" 2>/dev/null || echo "")
+    perm=$(stat_field %a %Lp "$cand")
     if [[ -n "$perm" ]] && (( (8#$perm & 0002) != 0 )); then
         echo "[WARN] 跳过 world-writable 的 sb-agent 候选 $cand（权限 $perm），请 chmod 755 并确认来源。" >&2
         continue
     fi
     if [[ "$explicit" == "0" ]]; then
-        owner=$(stat -c %u "$cand" 2>/dev/null || stat -f %u "$cand" 2>/dev/null || echo "")
+        owner=$(stat_field %u %u "$cand")
         if [[ "$owner" != "0" ]] || { [[ -n "$perm" ]] && (( (8#$perm & 0022) != 0 )); }; then
             echo "[WARN] 跳过非 root 属主/组可写的 sb-agent 候选 $cand（uid ${owner:-未知}，权限 ${perm:-未知}）：隐式候选须 chown root 且 chmod 755，或 --agent-bin 显式指定。" >&2
             continue
@@ -164,12 +191,19 @@ chmod 700 "$CONFIG_DIR" 2>/dev/null || true
 dest="$CONFIG_DIR/sb-agent"
 tmp=$(mktemp "$CONFIG_DIR/.sb-agent.tmp.XXXXXX") || { echo "[ERROR] 在 $CONFIG_DIR 创建临时文件失败。" >&2; exit 1; }
 trap 'rm -f "$tmp"' EXIT
+# mirror_url URL：GitHub 系地址且镜像可用时输出镜像拼接 URL，
+# 否则无输出（与 agent update.go mirrorURLs 双份逻辑，改规则两边同步）
+mirror_url() {
+    case "$1" in
+        https://github.com/*|https://raw.githubusercontent.com/*)
+            if [[ -n "$mirror" ]]; then printf '%s/%s\n' "${mirror%/}" "$1"; fi ;;
+    esac
+}
 urls=("$url")
-case "$url" in
-    https://github.com/*|https://raw.githubusercontent.com/*)
-        [[ -n "$mirror" ]] && urls+=("${mirror%/}/$url") ;;
-esac
-# 取同目录 SHA256SUMS 验哈希（镜像只作传输）；取不到 fail-closed 拒绝
+m=$(mirror_url "$url"); [[ -n "$m" ]] && urls+=("$m")
+# 取同目录 SHA256SUMS 验哈希（镜像只作传输；条目名=URL 文件名，
+# 与 agent update.go agentSHAEntry/fetchAgentSHA 双份逻辑，改规则
+# 两边同步）；取不到 fail-closed 拒绝
 expected_sha=""
 url_path="${url%%[?#]*}"
 sums_entry="${url_path##*/}"
@@ -179,17 +213,34 @@ if [[ -z "$sums_entry" ]]; then
 fi
 sums_url="${url_path%/*}/SHA256SUMS"
 sums_urls=("$sums_url")
-case "$sums_url" in
-    https://github.com/*|https://raw.githubusercontent.com/*)
-        [[ -n "$mirror" ]] && sums_urls+=("${mirror%/}/$sums_url") ;;
-esac
-for su in "${sums_urls[@]}"; do
-    sums_body=""
-    if command -v curl >/dev/null 2>&1; then
-        sums_body=$(curl -fsSL --proto '=https' --proto-redir '=https' --max-filesize 65536 --connect-timeout 10 --max-time 30 "$su" 2>/dev/null || true)
-    elif command -v wget >/dev/null 2>&1; then
-        sums_body=$(wget -qO- --https-only --timeout=15 --tries=2 "$su" 2>/dev/null || true)
+m=$(mirror_url "$sums_url"); [[ -n "$m" ]] && sums_urls+=("$m")
+# 下载器探测一次（curl 优先）；无下载器时 fetch_stdout 无输出，
+# 走既有 SHA fail-closed 报错（与原逐处探测语义一致）
+downloader=""
+if command -v curl >/dev/null 2>&1; then downloader="curl"
+elif command -v wget >/dev/null 2>&1; then downloader="wget"; fi
+# fetch_stdout URL：小文件拉到 stdout（SHA256SUMS 用，上限 64K）
+fetch_stdout() {
+    if [[ "$downloader" == "curl" ]]; then
+        curl -fsSL --proto '=https' --proto-redir '=https' --max-filesize 65536 --connect-timeout 10 --max-time 30 "$1" 2>/dev/null || true
+    elif [[ "$downloader" == "wget" ]]; then
+        wget -qO- --https-only --timeout=15 --tries=2 "$1" 2>/dev/null || true
     fi
+}
+# fetch_file URL 目标：大文件落盘（agent 二进制用，上限 64M，
+# wget 无 --max-filesize 靠下载后查大小）；无下载器报错退出
+fetch_file() {
+    if [[ "$downloader" == "curl" ]]; then
+        curl -fsSL --proto '=https' --proto-redir '=https' --max-filesize 67108864 --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 -o "$2" "$1"
+    elif [[ "$downloader" == "wget" ]]; then
+        wget -q --https-only --timeout=30 --tries=3 -O "$2" "$1"
+    else
+        echo "[ERROR] 需要 curl 或 wget 下载 sb-agent，请先安装其一。" >&2
+        exit 1
+    fi
+}
+for su in "${sums_urls[@]}"; do
+    sums_body=$(fetch_stdout "$su")
     if [[ -n "$sums_body" ]]; then
         expected_sha=$(printf '%s\n' "$sums_body" | awk -v n="$sums_entry" '$2==n || $2=="*"n {print $1; exit}')
         [[ -n "$expected_sha" ]] && break
@@ -210,16 +261,9 @@ sha256_of() {
 echo "[INFO] 下载 sb-agent（$ARCH）..." >&2
 for u in "${urls[@]}"; do
     : > "$tmp"
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --proto '=https' --proto-redir '=https' --max-filesize 67108864 --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 -o "$tmp" "$u" || continue
-    elif command -v wget >/dev/null 2>&1; then
-        wget -q --https-only --timeout=30 --tries=3 -O "$tmp" "$u" || continue
-    else
-        echo "[ERROR] 需要 curl 或 wget 下载 sb-agent，请先安装其一。" >&2
-        exit 1
-    fi
+    fetch_file "$u" "$tmp" || continue
     # 大小上限 64MB（wget 无 --max-filesize，下载后统一查）
-    size=$(stat -c %s "$tmp" 2>/dev/null || stat -f %z "$tmp" 2>/dev/null || echo 0)
+    size=$(stat_field %s %z "$tmp" 0)
     if [[ "$size" -gt 67108864 ]]; then
         echo "[WARN] sb-agent 下载超过 64MB 上限，已丢弃该来源：$u" >&2
         continue
