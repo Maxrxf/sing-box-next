@@ -60,7 +60,7 @@ import (
 	"time"
 )
 
-const version = "sb-agent v2.0.14"
+const version = "sb-agent v2.0.15"
 
 type config struct {
 	configDir          string
