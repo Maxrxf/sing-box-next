@@ -255,12 +255,8 @@ func (a *app) generateConfig() {
 	}
 	protocolsStr := strOr(a.protocols, defaultProtocols())
 	a.genSNI = strOr(a.sni, "www.microsoft.com")
-	a.genVlessDom = strOr(a.vlessDomain, a.genSNI)
 	a.sni = a.genSNI
 	a.parseCDN()
-	if a.cdnHost != "" && a.vlessDomain == "" && a.argo == "false" {
-		a.warnf("已开 CDN 优选（%s:%s），但没给 VLESS_HOST_DOMAIN 且 Argo 已关：CDN 链接需要一个已在 Cloudflare 开橙色云朵的域名做 SNI/Host，否则连不上；直连链接不受影响", a.cdnHost, a.cdnPort)
-	}
 	a.genServerIP = a.serverIPOver
 	if a.genServerIP == "" {
 		a.genServerIP = strings.TrimSpace(a.httpGet("https://ifconfig.me", 5*time.Second))
@@ -353,18 +349,17 @@ func (a *app) generateConfig() {
 	}
 	a.prepareEffectivePorts()
 	a.normalizePortMap()
-	a.wsEnabled = a.cdnHost != "" || a.argoEnabled
+	a.wsEnabled = a.argoEnabled
 	if a.protosInclude("vless-ws-tls") && !a.wsEnabled {
 		if len(a.protosArr) == 1 {
-			a.errf("只选了 vless-ws-tls 但没开 CDN/Argo：WS 直连已移除，请加 --cdn/--argo，或改选 xtls-reality/anytls-reality")
+			a.errf("只选了 vless-ws-tls 但没开 Argo：ws 只走 Argo 隧道，请开 --argo，或改选 xtls-reality/anytls-reality")
 			os.Exit(1)
 		}
-		a.warnf("vless-ws-tls 未开 CDN/Argo，已跳过（直连请用 xtls-reality/anytls-reality）")
+		a.warnf("vless-ws-tls 未开 Argo，已跳过（ws 只走 Argo 隧道；直连请用 xtls-reality/anytls-reality）")
 	}
-	// Argo ws 连接地址默认走 CDN 优选（未设置取候选第一个，--cdn 可换，--cdn off 关）；
-	// 已配自有 CDN 域名（--vless-domain）时保持原行为，不覆盖
+	// Argo ws 连接地址默认走 CDN 优选（未设置取候选第一个，--cdn 可换，--cdn off 关）
 	cdnPreferred := ""
-	if a.argoEnabled && a.vlessDomain == "" && a.cdn != "off" {
+	if a.argoEnabled && a.cdn != "off" {
 		cdnPreferred = a.cdnHost
 		if cdnPreferred == "" {
 			cdnPreferred = cdnDomains[0]
@@ -381,7 +376,7 @@ func (a *app) generateConfig() {
 		Hy2RealmURL: a.hy2RealmURL, Hy2RealmToken: a.hy2RealmToken,
 		Hy2RealmID: a.hy2RealmID, Hy2RealmSTUN: a.hy2RealmSTUN,
 		ArgoEnabled: a.argoEnabled, ArgoType: a.argoType, ArgoDomainEff: a.argoDomainEff,
-		CDNHost: a.cdnHost, CDNPreferred: cdnPreferred, VlessDomain: a.genVlessDom,
+		CDNPreferred: cdnPreferred,
 		TemplateFile: filepath.Join(a.genTmp, "client-template.json"),
 		StatsEnabled: a.stats == "true", StatsSecret: a.statsSecret, StatsPort: statsPort,
 	}
