@@ -1,6 +1,6 @@
 package main
 
-// 生成编排：等价原 bash generate_config 全流程，核心产物由 gen 逻辑（gen.go/gen2.go）
+// 生成编排：等价原 bash generate_config 全流程，核心产物由 gen 逻辑（gen.go）
 // 在进程内直接生成（不再组 params.json 调子进程）。
 
 import (
