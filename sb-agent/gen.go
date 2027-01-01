@@ -46,10 +46,8 @@ type genParams struct {
 	ArgoEnabled     bool
 	ArgoType        string
 	ArgoDomainEff   string
-	CDNHost         string
 	CDNPort         int
 	CDNPreferred    string // Argo ws 连接地址优选（SNI/Host 仍隧道域名）；空=地址即隧道域名
-	VlessDomain     string
 	// 阶段 4：模板注入 / info 全文 / 服务端 config 组装
 	TemplateFile string
 	StatsEnabled bool
@@ -306,78 +304,46 @@ func (g *genOut) tuic(i int, pr genProto) error {
 
 func (g *genOut) ws(i int, pr genProto) error {
 	p := g.p
+	// ws 只留 Argo：入站听回环 18081，cloudflared 回源；连接地址默认 CDN 优选
+	// （SNI/Host=隧道域名），--cdn off 时地址即隧道域名
 	wsPath := "/" + p.UUID + "-vless"
 	transport := map[string]any{"type": "ws", "path": wsPath, "max_early_data": 2560,
 		"early_data_header_name": "Sec-WebSocket-Protocol"}
 	mux := map[string]any{"enabled": true, "padding": true}
-	if p.ArgoEnabled {
-		g.addInbound(map[string]any{
-			"type": "vless", "tag": "vless-ws-tls", "listen": "127.0.0.1", "listen_port": argoOriginPort,
-			"users": []any{map[string]any{"uuid": p.UUID}}, "transport": transport, "multiplex": mux,
-		})
-		domain := p.ArgoDomainEff
-		if domain == "" {
-			domain = "TRY_CLOUDFLARE_WS（临时隧道）"
-		}
-		fmt.Fprintf(&g.info, "协议：VLESS + WS + TLS（Argo 隧道：cloudflared 回源到本机 18081，类型：%s，隧道域名：%s）\n\n", p.ArgoType, domain)
-	} else {
-		g.addInbound(map[string]any{
-			"type": "vless", "tag": "vless-ws-tls", "listen": "::", "listen_port": pr.Port,
-			"tcp_fast_open": true, "users": []any{map[string]any{"uuid": p.UUID}},
-			"transport": transport,
-			"tls": map[string]any{"enabled": true, "server_name": p.VlessDomain,
-				"min_version": "1.3", "max_version": "1.3",
-				"certificate_path": p.Cert, "key_path": p.Key},
-			"multiplex": mux,
-		})
-		fmt.Fprintf(&g.info, "协议：VLESS + WS + TLS（CDN 回源入站，无直连链接）\n地址：%s 端口：%d UUID：%s 域名/SNI：%s WS 路径：%s（自签证书，客户端需 allow insecure）\n\n",
-			p.ServerIP, pr.Port, p.UUID, p.VlessDomain, wsPath)
+	g.addInbound(map[string]any{
+		"type": "vless", "tag": "vless-ws-tls", "listen": "127.0.0.1", "listen_port": argoOriginPort,
+		"users": []any{map[string]any{"uuid": p.UUID}}, "transport": transport, "multiplex": mux,
+	})
+	tunnel := g.argoServer()
+	domain := p.ArgoDomainEff
+	if domain == "" {
+		domain = "TRY_CLOUDFLARE_WS（临时隧道）"
 	}
-	wsOutbound := func(server string, port int, sni, host, suffix string) {
-		g.addOutbound("vless-ws-tls", map[string]any{
-			"type": "vless", "tag": p.NodeName + "-vless-ws-tls-" + suffix, "server": server, "server_port": port,
-			"uuid": p.UUID,
-			"tls": map[string]any{"enabled": true, "server_name": sni,
-				"utls": map[string]any{"enabled": true, "fingerprint": "chrome"}},
-			"transport": map[string]any{"type": "ws", "path": wsPath, "headers": map[string]any{"Host": host},
-				"max_early_data": 2560, "early_data_header_name": "Sec-WebSocket-Protocol"},
-			"multiplex": mux,
-		})
+	fmt.Fprintf(&g.info, "协议：VLESS + WS + TLS（Argo 隧道：cloudflared 回源到本机 18081，类型：%s，隧道域名：%s）\n\n", p.ArgoType, domain)
+	server, port := tunnel, 443
+	if p.CDNPreferred != "" {
+		server, port = p.CDNPreferred, p.CDNPort
 	}
-	wsLink := func(server string, port int, sni, host, suffix string) string {
-		addr := server
-		if strings.Contains(addr, ":") && !strings.HasPrefix(addr, "[") {
-			addr = "[" + addr + "]" // IPv6 优选地址链接里加方括号
-		}
-		return fmt.Sprintf("vless://%s@%s:%d?encryption=none&security=tls&sni=%s&fp=chrome&type=ws&host=%s&path=%%2F%s-vless#%s-vless-ws-tls-%s",
-			p.UUID, addr, port, sni, host, p.UUID, p.NodeNameEnc, suffix)
+	g.addOutbound("vless-ws-tls", map[string]any{
+		"type": "vless", "tag": p.NodeName + "-vless-ws-tls", "server": server, "server_port": port,
+		"uuid": p.UUID,
+		"tls": map[string]any{"enabled": true, "server_name": tunnel,
+			"utls": map[string]any{"enabled": true, "fingerprint": "chrome"}},
+		"transport": map[string]any{"type": "ws", "path": wsPath, "headers": map[string]any{"Host": tunnel},
+			"max_early_data": 2560, "early_data_header_name": "Sec-WebSocket-Protocol"},
+		"multiplex": mux,
+	})
+	addr := server
+	if strings.Contains(addr, ":") && !strings.HasPrefix(addr, "[") {
+		addr = "[" + addr + "]" // IPv6 优选地址链接里加方括号
 	}
-	if p.ArgoEnabled && p.CDNPreferred != "" {
-		// 优选模式：连接地址换 CDN 优选域名，SNI/Host 保持隧道域名（临时域名变化时
-		// watcher 只刷 SNI/Host 处的隧道域名，优选地址不变）
-		tunnel := g.argoServer()
-		wsOutbound(p.CDNPreferred, p.CDNPort, tunnel, tunnel, "argo")
-		g.links = append(g.links, wsLink(p.CDNPreferred, p.CDNPort, tunnel, tunnel, "argo"))
+	g.links = append(g.links, fmt.Sprintf("vless://%s@%s:%d?encryption=none&security=tls&sni=%s&fp=chrome&type=ws&host=%s&path=%%2F%s-vless#%s-vless-ws-tls",
+		p.UUID, addr, port, tunnel, tunnel, p.UUID, p.NodeNameEnc))
+	if p.CDNPreferred != "" {
 		fmt.Fprintf(&g.info, "  Argo 隧道链接：连接地址 %s:%d（CDN 优选，SNI/Host=隧道域名 %s，类型：%s）\n", p.CDNPreferred, p.CDNPort, tunnel, p.ArgoType)
 		fmt.Fprintf(&g.info, "  注：CDN 优选失效时，把 ws 连接地址改回隧道域名 %s 即可（sb -d 第 4 项可换优选地址或关闭优选）\n\n", tunnel)
-		return nil
-	}
-	// 自有域名 CDN / 无优选：出站 Argo 优先二选一；链接 CDN+Argo 都发
-	if p.ArgoEnabled {
-		server := g.argoServer()
-		wsOutbound(server, 443, server, server, "argo")
-	} else if p.CDNHost != "" {
-		wsOutbound(p.CDNHost, p.CDNPort, p.VlessDomain, p.VlessDomain, "cdn")
-	}
-	if p.CDNHost != "" {
-		g.links = append(g.links, wsLink(p.CDNHost, p.CDNPort, p.VlessDomain, p.VlessDomain, "cdn"))
-		fmt.Fprintf(&g.info, "  CDN 优选链接：%s:%d（SNI/Host=%s，需 Cloudflare 橙色云朵 + Origin Rule 回源到端口 %d）\n\n",
-			p.CDNHost, p.CDNPort, p.VlessDomain, pr.Port)
-	}
-	if p.ArgoEnabled {
-		server := g.argoServer()
-		g.links = append(g.links, wsLink(server, 443, server, server, "argo"))
-		fmt.Fprintf(&g.info, "  Argo 隧道链接：%s:443（类型：%s）\n\n", server, p.ArgoType)
+	} else {
+		fmt.Fprintf(&g.info, "  Argo 隧道链接：%s:443（类型：%s）\n\n", tunnel, p.ArgoType)
 	}
 	return nil
 }
