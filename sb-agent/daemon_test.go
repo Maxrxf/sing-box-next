@@ -952,3 +952,23 @@ func TestRotateLogFileTruncate(t *testing.T) {
 	// 不存在文件：跳过不崩
 	rotateLogFile(filepath.Join(dir, "nope.log"))
 }
+
+// v7.34：调度器到期 timer 等待计算（替代 1 秒 ticker）。
+func TestNextTaskWait(t *testing.T) {
+	now := time.Unix(1000, 0)
+	tasks := []daemonTask{
+		{enabled: true, next: now.Add(60 * time.Second)},
+		{enabled: true, next: now.Add(5 * time.Second)},
+		{enabled: false, next: now.Add(time.Second)}, // 禁用不计
+	}
+	if got := nextTaskWait(tasks, now); got != 5*time.Second {
+		t.Fatalf("wait=%v want 5s", got)
+	}
+	tasks[1].next = now.Add(-time.Second) // 已到期立即跑
+	if got := nextTaskWait(tasks, now); got != 0 {
+		t.Fatalf("overdue wait=%v want 0", got)
+	}
+	if got := nextTaskWait(nil, now); got != time.Hour {
+		t.Fatalf("empty wait=%v want 1h", got)
+	}
+}
