@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -58,26 +59,7 @@ type menuStaticInfo struct{ osPretty, kernel, arch, virt string }
 
 var menuStatic *menuStaticInfo
 
-// osReleasePretty (?m)^PRETTY_NAME="([^"]+)" 捕获（[^"] 含换行）；
-// 无匹配返回 ""（捕获非空，故可区分）。
-func osReleasePretty(data []byte) string {
-	s := string(data)
-	const prefix = `PRETTY_NAME="`
-	for from := 0; from <= len(s); {
-		if strings.HasPrefix(s[from:], prefix) {
-			start := from + len(prefix)
-			if k := strings.IndexByte(s[start:], '"'); k > 0 {
-				return s[start : start+k]
-			}
-		}
-		i := strings.IndexByte(s[from:], '\n')
-		if i < 0 {
-			return ""
-		}
-		from += i + 1
-	}
-	return ""
-}
+var osReleasePrettyRe = regexp.MustCompile(`(?m)^PRETTY_NAME="([^"]+)"`)
 
 func menuStaticInfoCached() menuStaticInfo {
 	if menuStatic != nil {
@@ -90,8 +72,8 @@ func menuStaticInfoCached() menuStaticInfo {
 		virt:     strings.TrimSpace(cmdOut("systemd-detect-virt")),
 	}
 	if data, err := os.ReadFile("/etc/os-release"); err == nil {
-		if v := osReleasePretty(data); v != "" {
-			info.osPretty = v
+		if m := osReleasePrettyRe.FindSubmatch(data); m != nil {
+			info.osPretty = string(m[1])
 		}
 	}
 	if info.virt == "" {
