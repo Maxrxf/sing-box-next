@@ -19,13 +19,13 @@ func testApp(t *testing.T) *app {
 
 func TestParseArgsInstall(t *testing.T) {
 	a := testApp(t)
-	cmd, _ := a.parseArgs([]string{"install", "--protocols", "b,c,d", "--ports", "443,,8443",
+	cmd, _ := a.parseArgs([]string{"install", "--protocols", "bcd", "--ports", "443,,8443",
 		"--port-map", "59876,59876,", "--argo", "false", "--dynamic-sub", "true",
 		"--hy2-realm", "https://realm.example.com", "--node-name", "myhost"})
 	if cmd != "install" {
 		t.Fatalf("cmd=%s", cmd)
 	}
-	if a.protocols != "b,c,d" || a.ports != "443,,8443" || a.portMap != "59876,59876," {
+	if a.protocols != "xtls-reality,hysteria2,tuic" || a.ports != "443,,8443" || a.portMap != "59876,59876," {
 		t.Fatalf("protos/ports/map: %s %s %s", a.protocols, a.ports, a.portMap)
 	}
 	if a.argo != "false" || a.dynamicSub != "true" || a.hy2Realm != "true" ||
@@ -128,6 +128,18 @@ func TestPortsAndLetters(t *testing.T) {
 	}
 	if _, ok := lettersToProtocols("bb"); ok {
 		t.Fatal("duplicate letters accepted")
+	}
+	// 协议输入只接受字母：全名/别名/逗号分隔/a 混排一律拒绝
+	for _, bad := range []string{"xtls-reality", "xtls-reality,hysteria2", "hy2", "xtls", "b,c,d", "ab", "ba", "i", "l", "m", "n", "B", ""} {
+		if _, ok := lettersToProtocols(bad); ok {
+			t.Fatalf("non-letter protocols accepted: %q", bad)
+		}
+	}
+	if got, ok := lettersToProtocols("bcdf"); !ok || got != "xtls-reality,hysteria2,tuic,anytls-reality" {
+		t.Fatalf("letters bcdf: %s %v", got, ok)
+	}
+	if got, ok := lettersToProtocols("a"); !ok || got != defaultProtocols() {
+		t.Fatalf("letters a: %s %v", got, ok)
 	}
 	if protocolsToLetters(defaultProtocols()) != "a" {
 		t.Fatal("all letters != a")
