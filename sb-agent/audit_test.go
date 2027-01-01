@@ -22,10 +22,12 @@ func TestParseSHA256SUMS(t *testing.T) {
 }
 
 func TestDownloadBinarySHAMismatchRejected(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("payload"))
 	}))
 	defer srv.Close()
+	testTransportOverride = srv.Client().Transport
+	defer func() { testTransportOverride = nil }()
 	a := &app{out: &strings.Builder{}, errOut: &strings.Builder{}, logFile: os.DevNull}
 	dest := filepath.Join(t.TempDir(), "bin")
 	good := sha256FileBytes([]byte("payload"))
