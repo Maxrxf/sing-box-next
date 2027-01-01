@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,6 +18,11 @@ import (
 
 // 生成编排：generate-config 全流程（凭证/证书准备、事务暂存、check 后原子提交）。
 // 核心产物由 inbound.go 等逻辑在进程内直接生成。
+
+var (
+	obfsPassRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	realmIDRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+)
 
 func (a *app) prepareRealityKeys() {
 	if !a.protosInclude("xtls-reality") && !a.protosInclude("anytls-reality") {
@@ -839,7 +845,7 @@ func (a *app) normalizeGenInputs() bool {
 	}
 	a.validateProtocols(protocolsStr)
 	a.validateGenerateInputs()
-	if a.derivedObfsPass != "" && charsetOK(a.derivedObfsPass, "_-", 1, -1) {
+	if a.derivedObfsPass != "" && obfsPassRe.MatchString(a.derivedObfsPass) {
 		a.genObfsPass = a.derivedObfsPass // 混淆密码从现有 config 读回复用（字符集同生成侧，防链接 query 注入）
 	} else {
 		raw := make([]byte, 18)
@@ -856,7 +862,7 @@ func (a *app) normalizeGenInputs() bool {
 		if a.hy2RealmID == "" {
 			a.hy2RealmID = randHex(16) // 独立随机，不用 UUID
 		}
-		if !headCharsetOK(a.hy2RealmID, "_-", 64) {
+		if !realmIDRe.MatchString(a.hy2RealmID) {
 			a.fatalf("", "HY2_REALM_ID 格式不对（1-64 字符，字母数字开头，可含 - _）：%s", a.hy2RealmID)
 		}
 		a.warnf("Hy2 Realm 已开启：经 %s 会合打洞（realm_id=%s），有公网入口时不建议用", a.hy2RealmURL, a.hy2RealmID)
