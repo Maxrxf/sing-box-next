@@ -1,0 +1,80 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: sb-agent/go.mod
+
+      - name: 核对 tag 与源码版本一致
+        run: |
+          script_ver=$(sed -n 's/^const scriptVersion = "\(v[0-9][0-9.]*\)".*/\1/p' sb-agent/cli.go | head -1)
+          agent_ver=$(sed -n 's/^const version = "sb-agent \(v[0-9][0-9.]*\)".*/\1/p' sb-agent/main.go | head -1)
+          echo "tag=${GITHUB_REF_NAME} script=${script_ver} agent=${agent_ver}"
+          if [ -z "$script_ver" ] || [ -z "$agent_ver" ]; then
+            echo "::error::版本解析失败，检查 sb-agent/cli.go scriptVersion 与 main.go version"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_NAME" != "$script_ver" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} 与源码 scriptVersion ${script_ver} 不一致"
+            exit 1
+          fi
+          echo "SCRIPT_VER=$script_ver" >> "$GITHUB_ENV"
+          echo "AGENT_VER=$agent_ver" >> "$GITHUB_ENV"
+
+      - name: vet / test
+        working-directory: sb-agent
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go vet -tags nethttpomithttp2 -gcflags=-l .
+          go test -tags nethttpomithttp2 -gcflags=-l .
+
+      - name: 双架构静态构建
+        working-directory: sb-agent
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+        run: |
+          for arch in amd64 arm64; do
+            GOARCH=$arch go build -trimpath -tags nethttpomithttp2 -gcflags=-l -ldflags "-s -w" -o "../sb-agent-linux-$arch" .
+            chmod 755 "../sb-agent-linux-$arch"
+          done
+          file ../sb-agent-linux-amd64 ../sb-agent-linux-arm64
+
+      - name: 冒烟 --version
+        run: |
+          got=$(./sb-agent-linux-amd64 --version)
+          echo "$got"
+          case "$got" in
+            *"sb-agent $AGENT_VER"*) ;;
+            *) echo "::error::产物版本不符：期望 sb-agent $AGENT_VER，实际 $got"; exit 1 ;;
+          esac
+
+      - name: 生成 VERSION / SHA256SUMS
+        run: |
+          printf '%s sb-agent %s\n' "$SCRIPT_VER" "$AGENT_VER" > VERSION
+          sha256sum sb-agent-linux-amd64 sb-agent-linux-arm64 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat VERSION SHA256SUMS
+
+      - name: 上传 Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            sb-agent-linux-amd64
+            sb-agent-linux-arm64
+            VERSION
+            SHA256SUMS
