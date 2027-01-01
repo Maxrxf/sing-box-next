@@ -328,3 +328,26 @@ func TestStartServiceRollbackOnStartupFail(t *testing.T) {
 		t.Errorf("config=%q, want GOODCONFIG（已回滚）", data)
 	}
 }
+
+func TestSnapRestore(t *testing.T) {
+	dir := t.TempDir()
+	a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+	os.WriteFile(a, []byte("old"), 0o600)
+	snaps := snapFiles([]string{a, b})
+	os.WriteFile(a, []byte("new"), 0o600)
+	os.WriteFile(b, []byte("new"), 0o600)
+	restoreSnaps(snaps)
+	if data, _ := os.ReadFile(a); string(data) != "old" {
+		t.Errorf("a=%s want old", data)
+	}
+	if _, err := os.Stat(b); !os.IsNotExist(err) {
+		t.Errorf("b should be removed")
+	}
+}
+
+func TestMirrorAPI(t *testing.T) {
+	t.Setenv("SB_GH_MIRROR", "https://mirror.example.com/")
+	if urls := mirrorURLs("https://api.github.com/repos/x/y/releases/latest"); len(urls) != 2 {
+		t.Errorf("api mirror missing: %v", urls)
+	}
+}
