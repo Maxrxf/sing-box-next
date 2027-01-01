@@ -638,11 +638,105 @@ func TestUpdateAgentCoreLockBusy(t *testing.T) {
 	}
 }
 
-// 重启命令拉起失败须上报（daemonAutoUpdate 据此不退出假装重启）
-func TestStartDaemonRestartErrorSurfaced(t *testing.T) {
-	t.Setenv("PATH", "")
-	if err := startDaemonRestart(); err == nil {
-		t.Error("no sh in PATH should error")
+// 自动更新源解析：last-args 自定义源优先于环境/上游默认，
+// 禁用哨兵（”/'-'）与 AUTO_UPDATE=false 跳过，非法自定义源
+// 原样交 https 校验拒绝、不回退上游。
+func TestAutoUpdateSourceLastArgs(t *testing.T) {
+	custom := "https://example.com/a/sb-agent-linux-{arch}"
+	for _, c := range []struct {
+		name, env, lastArgs, wantURL string
+		wantSkip                     bool
+	}{
+		{"env only", custom, "", custom, false},
+		{"last-args beats env", defaultAgentURL, "AGENT_URL='" + custom + "'\n", custom, false},
+		{"disabled empty", custom, "AGENT_URL=''\n", "", true},
+		{"disabled dash", custom, "AGENT_URL='-'\n", "", true},
+		{"auto-update off", custom, "AUTO_UPDATE='false'\nAGENT_URL='" + custom + "'\n", "", true},
+		{"auto-update last wins", custom, "AUTO_UPDATE='false'\nAUTO_UPDATE='true'\n", custom, false},
+		{"env disabled", "-", "", "", true},
+		{"http custom no fallback", defaultAgentURL, "AGENT_URL='http://example.com/x'\n", "http://example.com/x", false},
+		{"legacy normalized", custom, "AGENT_URL='" + legacyDefaultAgentURL + "'\n", defaultAgentURL, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("SB_AGENT_URL", c.env)
+			d := newDaemon()
+			d.configDir = t.TempDir()
+			if c.lastArgs != "" {
+				os.MkdirAll(filepath.Join(d.configDir, "conf"), 0o755)
+				os.WriteFile(d.lastArgsFile(), []byte(c.lastArgs), 0o600)
+			}
+			url, skip := d.autoUpdateSource()
+			if url != c.wantURL || (skip != "") != c.wantSkip {
+				t.Errorf("autoUpdateSource = (%q, %q), want url=%q skip=%v", url, skip, c.wantURL, c.wantSkip)
+			}
+		})
+	}
+}
+
+// 守护自动更新走 last-args 自定义源（环境指上游也不覆盖），
+// 替换后 exec 同路径新二进制（argv/env 保持）；exec 失败不退出、
+// 旧进程继续（函数正常返回）。禁用哨兵则不查不更不 exec。
+func TestDaemonAutoUpdateCustomSourceExec(t *testing.T) {
+	arch := agentArch()
+	if arch == "" {
+		t.Skip("unsupported arch")
+	}
+	fakeBin := []byte("#!/bin/sh\necho 'sb-agent v9.9.9'\n")
+	mux := http.NewServeMux()
+	mux.HandleFunc("/rel/VERSION", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("v99.0 sb-agent v9.9.9\n"))
+	})
+	mux.HandleFunc("/rel/my-agent-"+arch, func(w http.ResponseWriter, r *http.Request) {
+		w.Write(fakeBin)
+	})
+	mux.HandleFunc("/rel/SHA256SUMS", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "%x  my-agent-%s\n", sha256.Sum256(fakeBin), arch)
+	})
+	srv := newTLSTestServer(t, mux)
+	t.Setenv("SB_GH_MIRROR", "none")
+	t.Setenv("SB_AGENT_URL", defaultAgentURL) // 环境指上游，last-args 自定义须胜出
+	t.Setenv("SB_TEST_EXEC_MARKER", "1")
+	var gotArgv0 string
+	var gotArgv, gotEnv []string
+	oldExec := execSelf
+	execSelf = func(argv0 string, argv, envv []string) error {
+		gotArgv0, gotArgv, gotEnv = argv0, argv, envv
+		return fmt.Errorf("exec stub failure")
+	}
+	defer func() { execSelf = oldExec }()
+
+	d := newDaemon()
+	d.configDir = t.TempDir()
+	os.MkdirAll(filepath.Join(d.configDir, "conf"), 0o755)
+	os.WriteFile(d.lastArgsFile(),
+		[]byte("AGENT_URL='"+srv.URL+"/rel/my-agent-{arch}'\n"), 0o600)
+	d.daemonAutoUpdate() // exec 失败须返回而非退出进程
+	if data, err := os.ReadFile(d.agentFile()); err != nil || string(data) != string(fakeBin) {
+		t.Fatalf("custom source binary not installed: %q %v", data, err)
+	}
+	if gotArgv0 != d.agentFile() || strings.Join(gotArgv, "\x00") != strings.Join(os.Args, "\x00") {
+		t.Errorf("exec argv0/argv = %q %v, want %q %v", gotArgv0, gotArgv, d.agentFile(), os.Args)
+	}
+	found := false
+	for _, e := range gotEnv {
+		found = found || e == "SB_TEST_EXEC_MARKER=1"
+	}
+	if !found {
+		t.Error("exec env should preserve process environment")
+	}
+
+	// 禁用哨兵：不下载、不 exec
+	gotArgv0 = ""
+	d2 := newDaemon()
+	d2.configDir = t.TempDir()
+	os.MkdirAll(filepath.Join(d2.configDir, "conf"), 0o755)
+	os.WriteFile(d2.lastArgsFile(), []byte("AGENT_URL='-'\nAUTO_UPDATE='true'\n"), 0o600)
+	d2.daemonAutoUpdate()
+	if gotArgv0 != "" {
+		t.Error("disabled agent-url should not exec")
+	}
+	if _, err := os.Stat(d2.agentFile()); !os.IsNotExist(err) {
+		t.Error("disabled agent-url should not download")
 	}
 }
 
@@ -729,10 +823,52 @@ func TestExtractSingboxTarGuards(t *testing.T) {
 			t.Fatalf("现有二进制被动: %q", data)
 		}
 	}
-	// verifyTarGz：坏文件拒绝
+	// 坏 tar.gz 解包拒绝，现有二进制不动
 	bad := filepath.Join(t.TempDir(), "bad.tar.gz")
 	os.WriteFile(bad, []byte("garbage"), 0o644)
-	if verifyTarGz(bad) {
+	if a.extractSingboxTar(bad, base) {
 		t.Error("坏 tar.gz 应拒绝")
+	}
+	if data, _ := os.ReadFile(a.binPath); string(data) != "OLD" {
+		t.Fatalf("坏 tar 后现有二进制被动: %q", data)
+	}
+}
+
+// 持久化文件清理只删自有行：同端口带源限定的行、他端口行、
+// 策略行、注释原样保留；hopping 只删自有标记行。
+func TestStripPersistedFWOnlyOwnLines(t *testing.T) {
+	rules := overrideFWDirs(t)
+	path := filepath.Join(rules, "rules.v4")
+	writeFile(t, path, "*filter\n:INPUT DROP [0:0]\n"+
+		"-A INPUT -p tcp -m tcp --dport 443 -j ACCEPT\n"+
+		"-A INPUT -p tcp --dport 443 -j ACCEPT\n"+
+		"-A INPUT -s 203.0.113.0/24 -p tcp -m tcp --dport 443 -j ACCEPT\n"+
+		"-A INPUT -p tcp -m tcp --dport 8443 -j ACCEPT\n"+
+		"-A INPUT -i lo -j ACCEPT\nCOMMIT\n*nat\n"+
+		"-A PREROUTING -p udp -m udp --dport 50000:51000 -m comment --comment \"sing-box-hy2-hopping\" -j REDIRECT --to-ports 443\n"+
+		"-A PREROUTING -p udp --dport 53 -j REDIRECT --to-ports 5353\nCOMMIT\n")
+	if !stripPersistedFW("tcp", "443") {
+		t.Fatal("stripPersistedFW should succeed")
+	}
+	data, _ := os.ReadFile(path)
+	for _, gone := range []string{"-A INPUT -p tcp -m tcp --dport 443 -j ACCEPT\n",
+		"-A INPUT -p tcp --dport 443 -j ACCEPT\n"} {
+		if strings.Contains(string(data), gone) {
+			t.Errorf("own rule line not stripped: %q\\n%s", gone, data)
+		}
+	}
+	for _, kept := range []string{":INPUT DROP", "-s 203.0.113.0/24", "--dport 8443",
+		"-i lo -j ACCEPT", "sing-box-hy2-hopping"} {
+		if !strings.Contains(string(data), kept) {
+			t.Errorf("foreign line must be kept: %q\\n%s", kept, data)
+		}
+	}
+	if !stripPersistedFW("", "") {
+		t.Fatal("stripPersistedFW hopping should succeed")
+	}
+	data, _ = os.ReadFile(path)
+	if strings.Contains(string(data), "sing-box-hy2-hopping") ||
+		!strings.Contains(string(data), "--dport 53 -j REDIRECT") {
+		t.Errorf("hopping strip wrong:\\n%s", data)
 	}
 }
