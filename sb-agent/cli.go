@@ -25,7 +25,7 @@ import (
 	"unicode"
 )
 
-const scriptVersion = "v7.17"
+const scriptVersion = "v7.18"
 const fallbackVersion = "1.14.11"
 const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
 const defaultAgentURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sb-agent-linux-{arch}"
@@ -800,35 +800,68 @@ var (
 	lastArgsLineRe = regexp.MustCompile(`^([A-Z_0-9]+)=(.*)$`)
 )
 
+// detectCountry 并行探测国家码：4 个源同时发、按优先级取结果
+// （cloudflare > ip-api > ipinfo > ifconfig）。高优先级源成功即返回，
+// 不等低优先级；最坏耗时约单个源的 3s 超时（旧串行最坏约 12s）。
 func (a *app) detectCountry() {
 	if a.countryDetected {
 		return
 	}
 	a.countryDetected = true
 	a.countryCode = ""
-	out := ""
-	if body := a.httpGet("https://www.cloudflare.com/cdn-cgi/trace", 3*time.Second); body != "" {
-		for _, line := range strings.Split(body, "\n") {
-			if strings.HasPrefix(line, "loc=") {
-				out = strings.TrimSpace(line[4:])
+	parsers := []func(string) string{
+		func(body string) string { // cloudflare trace: loc=XX
+			for _, line := range strings.Split(body, "\n") {
+				if strings.HasPrefix(line, "loc=") {
+					return strings.TrimSpace(line[4:])
+				}
+			}
+			return ""
+		},
+		func(body string) string { // ip-api JSON
+			if m := countryJSONRe.FindStringSubmatch(body); m != nil {
+				return m[1]
+			}
+			return ""
+		},
+		func(body string) string { return strings.TrimSpace(body) }, // ipinfo 纯文本
+		func(body string) string { return strings.TrimSpace(body) }, // ifconfig 纯文本
+	}
+	urls := []string{
+		"https://www.cloudflare.com/cdn-cgi/trace",
+		"https://ip-api.com/json/?fields=countryCode",
+		"https://ipinfo.io/country",
+		"https://ifconfig.co/country-iso",
+	}
+	type result struct {
+		idx int
+		cc  string
+	}
+	ch := make(chan result, len(urls))
+	for i, url := range urls {
+		go func(idx int, url string) {
+			cc := parsers[idx](a.httpGet(url, 3*time.Second))
+			if !countryCodeRe.MatchString(cc) {
+				cc = ""
+			}
+			ch <- result{idx, cc}
+		}(i, url)
+	}
+	got := make([]string, len(urls))
+	done := make([]bool, len(urls))
+	for range urls {
+		r := <-ch
+		got[r.idx], done[r.idx] = r.cc, true
+		// 按优先级判定：前面源都已返回时，第一个有效结果即定案
+		for i := range urls {
+			if !done[i] {
+				break
+			}
+			if got[i] != "" {
+				a.countryCode = got[i]
+				return
 			}
 		}
-	}
-	ccRe := countryCodeRe
-	if !ccRe.MatchString(out) {
-		body := a.httpGet("https://ip-api.com/json/?fields=countryCode", 3*time.Second)
-		if m := countryJSONRe.FindStringSubmatch(body); m != nil {
-			out = m[1]
-		}
-	}
-	if !ccRe.MatchString(out) {
-		out = strings.TrimSpace(a.httpGet("https://ipinfo.io/country", 3*time.Second))
-	}
-	if !ccRe.MatchString(out) {
-		out = strings.TrimSpace(a.httpGet("https://ifconfig.co/country-iso", 3*time.Second))
-	}
-	if ccRe.MatchString(out) {
-		a.countryCode = out
 	}
 }
 func hostnameClean() string {
@@ -936,10 +969,83 @@ func parseShellValue(v string) string {
 	return v
 }
 
+// resetLastArgState load 前把 last-args 字段清回环境/默认值：菜单长驻
+// 进程里上一次操作（删协议/关 Argo/换 token 等）的内存值不能在本次
+// load 缺项时复活，文件里有什么用什么、缺项就是默认。CLI flag 在
+// load 之后应用（parseArgs），不受影响。
+func (a *app) resetLastArgState() {
+	fresh := newApp()
+	a.protocolIntent, a.serverIP, a.hy2Hopping, a.portMap = "", fresh.serverIP, fresh.hy2Hopping, fresh.portMap
+	a.cdn, a.cdnPort, a.cdnHost = fresh.cdn, fresh.cdnPort, ""
+	a.argo, a.argoDomain, a.argoAuth = fresh.argo, fresh.argoDomain, fresh.argoAuth
+	a.nodeName, a.nodeManual, a.nodeForceAuto = fresh.nodeName, false, false
+	a.clientTemplate, a.agentURL = fresh.clientTemplate, fresh.agentURL
+	a.subscribe, a.subscribeArgo = fresh.subscribe, fresh.subscribeArgo
+	a.dynamicSub, a.autoUpdate = fresh.dynamicSub, fresh.autoUpdate
+	a.serverIPOver = fresh.serverIPOver
+	a.protocols, a.savedProtocols = defaultProtocols(), ""
+	a.portMapCanon, a.portMapAligned, a.loadedPortMap = false, "", ""
+	a.cliPortsSet = false
+	a.argoEnabled, a.argoTunnel, a.subscribeEnabled = false, false, false
+	a.argoType, a.argoRuns, a.argoDomainEff = "", "", ""
+	a.templateSource = ""
+}
+
+// clearDerivedState derive 前清掉 config/token 文件反推字段：删掉某协议
+// 后再加回，旧 Reality 私钥/UUID/token/混淆密码等不得从内存复活，
+// 一律以当前 config 为准、缺失即重新生成。protocolIntent/portMap 等
+// last-args 字段不在此清（derive 要用它们对齐），由 resetLastArgState 管。
+func (a *app) clearDerivedState() {
+	fresh := newApp()
+	a.configCorrupt, a.configCorruptErr = false, ""
+	a.derivedShortIDs = map[string]string{}
+	a.derivedObfsPass, a.derivedWsPath = "", ""
+	a.protocols, a.savedProtocols, a.ports = defaultProtocols(), "", ""
+	a.uuidOverride, a.realityPriv, a.realityPub = "", "", ""
+	a.sni = fresh.sni
+	a.hy2Obfs, a.hy2Up, a.hy2Down = fresh.hy2Obfs, fresh.hy2Up, fresh.hy2Down
+	a.hy2Realm, a.hy2RealmURL = fresh.hy2Realm, fresh.hy2RealmURL
+	a.hy2RealmToken, a.hy2RealmID, a.hy2RealmSTUN = fresh.hy2RealmToken, fresh.hy2RealmID, fresh.hy2RealmSTUN
+	a.stats = fresh.stats
+	a.subscribeToken, a.statsSecret = "", ""
+	a.protosArr, a.portsArr, a.mapArr, a.effPorts = nil, nil, nil, nil
+	a.genSNI, a.genServerIP, a.genUUID, a.genObfsPass = "", "", "", ""
+	a.genPriv, a.genPub, a.genCert, a.genKey, a.genCert200 = "", "", "", "", ""
+	a.pinB64, a.pinHex, a.genNodeName, a.genNodeEnc = "", "", "", ""
+	a.wsEnabled, a.genTmp = false, ""
+}
+
+// enforceRealmIDNotUUID realm_id 等于节点 UUID 时强制轮换为独立随机：
+// realm_id 经公共 realm server 会合、可见面比 UUID 大，存量等值
+// （旧版回车用 UUID）等于把节点凭证公开。derive/参数解析/向导落值后调用。
+func (a *app) enforceRealmIDNotUUID() {
+	if a.hy2RealmID != "" && a.uuidOverride != "" && strings.EqualFold(a.hy2RealmID, a.uuidOverride) {
+		a.hy2RealmID = randHex(16)
+		a.warnf("Hy2 realm_id 与节点 UUID 相同，已强制轮换为独立随机值（旧 realm_id 不再使用，下次生成生效）")
+	}
+}
+
+// validLastArgValue last-args 字段级校验：防带空格/注入字符值二阶进服务定义。
+func validLastArgValue(key, v string) bool {
+	if v == "" {
+		return true
+	}
+	switch key {
+	case "NODE_NAME", "ARGO_AUTH": // 节点名可含空格；Argo 凭据 Json 可含空格（消费侧再验）
+		return true
+	case "SUBSCRIBE", "SUBSCRIBE_ARGO", "DYNAMIC_SUB", "AUTO_UPDATE", "ARGO":
+		return v == "true" || v == "false"
+	case "SERVER_IP":
+		return net.ParseIP(strings.Trim(v, "[]")) != nil
+	case "AGENT_URL", "CLIENT_TEMPLATE":
+		return !strings.ContainsAny(v, " \t'\"") && (strings.HasPrefix(v, "https://") || !strings.Contains(v, "://"))
+	default:
+		return !strings.ContainsAny(v, " \t'\"\\$`")
+	}
+}
+
 func (a *app) loadLastArgsFile(path string) {
-	a.portMapCanon = false // PORT_MAP 从文件重读，恢复文件内对齐顺序待 derive 重排
-	a.portMapAligned = ""
-	a.protocolIntent = ""
+	a.resetLastArgState() // 先清菜单残留，文件缺项不复活旧值
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return
@@ -958,6 +1064,10 @@ func (a *app) loadLastArgsFile(path string) {
 		v := parseShellValue(m[2])
 		if hasControl(v) {
 			a.warnf("last-args %s 含控制字符，已忽略该项", m[1])
+			continue
+		}
+		if !validLastArgValue(m[1], v) {
+			a.warnf("last-args %s 值非法，已忽略该项", m[1])
 			continue
 		}
 		vals[m[1]] = v
@@ -999,8 +1109,7 @@ func (a *app) ensureDirs() {
 		os.MkdirAll(filepath.Join(a.configDir, d), 0o700)
 		os.Chmod(filepath.Join(a.configDir, d), 0o700)
 	}
-	// 日志可能含 ws path（UUID）等，目录与已有日志收紧到仅 root
-	os.Chmod(filepath.Join(a.configDir, "log"), 0o700)
+	// 日志可能含 ws path（UUID）等，已有日志收紧到仅 root（目录上方已 700）
 	if logs, _ := filepath.Glob(filepath.Join(a.configDir, "log/*.log")); logs != nil {
 		for _, l := range logs {
 			os.Chmod(l, 0o600)
@@ -1013,9 +1122,7 @@ func (a *app) ensureDirs() {
 // 协议以 config 实装为准；仅当 last-args PROTOCOLS 意图比 config 多一个
 // vless-ws-tls（Argo 关被跳过）时按意图补回 ws，子集安装不复活协议/端口。
 func (a *app) deriveStateFromConfig() {
-	a.configCorrupt, a.configCorruptErr = false, ""
-	a.derivedShortIDs = map[string]string{}
-	a.derivedObfsPass, a.derivedWsPath = "", ""
+	a.clearDerivedState() // 先清旧反推值，删协议再加回不复活旧私钥/token
 	data, err := os.ReadFile(a.configFile())
 	if err != nil {
 		if !os.IsNotExist(err) {
@@ -1042,8 +1149,14 @@ func (a *app) deriveStateFromConfig() {
 	for _, iv := range inbounds {
 		in, _ := iv.(map[string]any)
 		tag, _ := in["tag"].(string)
-		if !isSupported(tag) || seenTag[tag] {
-			a.configCorrupt, a.configCorruptErr = true, "未知或重复的 inbound tag: "+tag
+		if !isSupported(tag) {
+			// 手工加的 inbound 不是损坏：跳过不管理（重新生成会覆盖掉，
+			// 先警告让用户知道）；只有 JSON 坏/无已知 inbound 才判损坏中止
+			a.warnf("config 含未知 inbound tag %q，已跳过（手工 inbound 不受管理，重新生成配置时会被覆盖）", tag)
+			continue
+		}
+		if seenTag[tag] {
+			a.configCorrupt, a.configCorruptErr = true, "重复的 inbound tag: "+tag
 			return
 		}
 		seenTag[tag] = true
@@ -1137,6 +1250,10 @@ func (a *app) deriveStateFromConfig() {
 			}
 		}
 	}
+	if len(tags) == 0 {
+		a.configCorrupt, a.configCorruptErr = true, "inbounds 无已知协议（全为未知 tag）"
+		return
+	}
 	origTags := strings.Join(tags, ",")
 	// 存量 config 入站顺序可能是旧协议序（v7.15 重排序前）或字母输入序：
 	// 按协议名归一化为当前表顺序，端口随协议走。
@@ -1225,6 +1342,7 @@ func (a *app) deriveStateFromConfig() {
 	if b, err := os.ReadFile(filepath.Join(a.configDir, ".stats-secret")); err == nil && len(b) > 0 {
 		a.statsSecret = strings.TrimSpace(string(b))
 	}
+	a.enforceRealmIDNotUUID() // 存量 realm_id==UUID 强制轮换
 }
 
 // validWsPath ws path 格式：/xxx-vless（后缀兼容 main watcher 按 config 读 path）
@@ -1301,9 +1419,8 @@ func (a *app) saveLastArgs() {
 		fmt.Fprintf(&b, "%s=%s\n", r.key, shellQuote(r.val))
 	}
 	dst := filepath.Join(a.configDir, "conf/last-args.conf")
-	tmp := dst + ".tmp"
-	if os.WriteFile(tmp, []byte(b.String()), 0o600) == nil {
-		os.Rename(tmp, dst)
+	if err := writeFileAtomicSys(dst, []byte(b.String()), 0o600); err != nil {
+		a.warnf("保存 last-args 失败: %v", err)
 	}
 	if intent != "" {
 		a.protocolIntent = intent
@@ -1322,6 +1439,8 @@ func (a *app) loadLastArgs() {
 	if _, err := os.Stat(f); err == nil {
 		a.loadLastArgsFile(f)
 		a.infof("已沿用上次参数 %s（--fresh 可忽略）", f)
+	} else {
+		a.resetLastArgState() // 无参数记忆也清菜单残留，恒 derive 以 config 为准
 	}
 	a.deriveStateFromConfig()
 }
@@ -1331,6 +1450,7 @@ func (a *app) loadLastArgs() {
 func (a *app) loadLastArgsIfExists() bool {
 	f := filepath.Join(a.configDir, "conf/last-args.conf")
 	if _, err := os.Stat(f); err != nil {
+		a.resetLastArgState() // 文件没了菜单旧值也不复活，调用方 derive 以 config 为准
 		return false
 	}
 	a.loadLastArgsFile(f)
