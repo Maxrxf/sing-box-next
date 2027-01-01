@@ -102,10 +102,14 @@ func atomicTmpPath(path string) string {
 	return fmt.Sprintf("%s.tmp.%d.%d", path, os.Getpid(), time.Now().UnixNano())
 }
 
-// writeFileAtomicSys 随机 tmp（O_CREATE|O_EXCL|O_NOFOLLOW）+ 显式
-// chmod + fsync + rename + 目录 fsync。rename 替换运行中二进制不触发
-// ETXTBSY（旧 inode 由运行进程继续持有）。
-func writeFileAtomicSys(path string, data []byte, perm os.FileMode) error {
+// atomicWrite 原子落盘骨架：随机 tmp（O_CREATE|O_EXCL|O_NOFOLLOW）
+// + writeFn 写内容 + 显式 chmod + fsync 文件 + close + rename +
+// fsync 目录。任一步失败删 tmp、不动原文件。rename 替换运行中
+// 二进制不触发 ETXTBSY（旧 inode 由运行进程继续持有）。
+// httpDownload/installSingboxTar 不共用：前者 dest 本身即 tmp、
+// 带重试且无 rename/chmod，后者 rename 前须验解压产物可执行，
+// 语义有别，强行共用只会把差异藏进回调。
+func atomicWrite(path string, perm os.FileMode, writeFn func(*os.File) error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -119,7 +123,7 @@ func writeFileAtomicSys(path string, data []byte, perm os.FileMode) error {
 		os.Remove(tmp)
 		return err
 	}
-	if _, err := f.Write(data); err != nil {
+	if err := writeFn(f); err != nil {
 		return fail(err)
 	}
 	if err := f.Chmod(perm); err != nil {
@@ -140,6 +144,13 @@ func writeFileAtomicSys(path string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
+func writeFileAtomicSys(path string, data []byte, perm os.FileMode) error {
+	return atomicWrite(path, perm, func(f *os.File) error {
+		_, err := f.Write(data)
+		return err
+	})
+}
+
 // copyFileAtomicSys 流式拷贝 + 原子 rename，写错误全上报（不吞错）。
 func copyFileAtomicSys(src, dest string, perm os.FileMode) error {
 	in, err := os.Open(src)
@@ -147,38 +158,10 @@ func copyFileAtomicSys(src, dest string, perm os.FileMode) error {
 		return err
 	}
 	defer in.Close()
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+	return atomicWrite(dest, perm, func(out *os.File) error {
+		_, err := io.Copy(out, in)
 		return err
-	}
-	tmp := atomicTmpPath(dest)
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
-	if err != nil {
-		return err
-	}
-	fail := func(err error) error {
-		out.Close()
-		os.Remove(tmp)
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		return fail(err)
-	}
-	if err := out.Chmod(perm); err != nil {
-		return fail(err)
-	}
-	if err := out.Sync(); err != nil {
-		return fail(err)
-	}
-	if err := out.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, dest); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	syncDir(filepath.Dir(dest))
-	return nil
+	})
 }
 
 // configDirSafe CONFIG_DIR 规范化黑名单：必须是绝对路径、Clean 并解析
@@ -280,12 +263,14 @@ func (a *app) detectArch() {
 	a.infof("架构：%s (%s)", a.arch, m)
 }
 
+var alpineIDRe = regexp.MustCompile(`(?m)^ID="?alpine"?$`)
+
 func (a *app) isAlpine() bool {
 	if a.pkg != "" {
 		return a.pkg == "apk"
 	}
 	data, _ := os.ReadFile("/etc/os-release")
-	return regexp.MustCompile(`(?m)^ID="?alpine"?$`).Match(data)
+	return alpineIDRe.Match(data)
 }
 func isMusl() bool {
 	matches, _ := filepath.Glob("/lib/ld-musl-*.so.1")
@@ -322,6 +307,25 @@ var sysctlPairs = []struct{ key, val string }{
 	{"net.core.wmem_max", "16777216"}, {"fs.file-max", "1000000"},
 }
 
+// sysctlKeyRes/sysctlPairRes 与 sysctlPairs 一一对应，包级预编译：
+// recordSysctlState/optimizeSystem 循环内不再逐项 MustCompile。
+var (
+	sysctlKeyRes = func() []*regexp.Regexp {
+		res := make([]*regexp.Regexp, len(sysctlPairs))
+		for i, kv := range sysctlPairs {
+			res[i] = regexp.MustCompile(`^\s*` + regexp.QuoteMeta(kv.key) + `=`)
+		}
+		return res
+	}()
+	sysctlPairRes = func() []*regexp.Regexp {
+		res := make([]*regexp.Regexp, len(sysctlPairs))
+		for i, kv := range sysctlPairs {
+			res[i] = regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(kv.key) + `=` + regexp.QuoteMeta(kv.val) + `$`)
+		}
+		return res
+	}()
+)
+
 func (a *app) installStateFile() string { return filepath.Join(a.configDir, ".install-state") }
 func (a *app) stateRecorded(prefix string) bool {
 	data, err := os.ReadFile(a.installStateFile())
@@ -354,12 +358,11 @@ func (a *app) recordSysctlState() {
 	}
 	data, _ := os.ReadFile(a.sysctlConf)
 	lines := strings.Split(string(data), "\n")
-	for _, kv := range sysctlPairs {
+	for i, kv := range sysctlPairs {
 		key := kv.key
 		val, found := "", false
-		re := regexp.MustCompile(`^\s*` + regexp.QuoteMeta(key) + `=`)
 		for _, line := range lines {
-			if re.MatchString(line) {
+			if sysctlKeyRes[i].MatchString(line) {
 				val = strings.Join(strings.Fields(strings.SplitN(line, "=", 2)[1]), "")
 				found = true
 			}
@@ -405,9 +408,8 @@ func (a *app) optimizeSystem() {
 	content := string(data)
 	if !strings.Contains(content, "net.core.default_qdisc=fq") {
 		var add strings.Builder
-		for _, kv := range sysctlPairs {
-			re := regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(kv.key) + `=` + regexp.QuoteMeta(kv.val) + `$`)
-			if !re.MatchString(content) {
+		for i, kv := range sysctlPairs {
+			if !sysctlPairRes[i].MatchString(content) {
 				fmt.Fprintf(&add, "%s=%s\n", kv.key, kv.val)
 			}
 		}
@@ -922,7 +924,7 @@ func (a *app) certFatal(what string, err error) {
 var sniSafeRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]*$`)
 
 func (a *app) certSNI() string {
-	sni := strOr(a.sni, "gateway.icloud.com")
+	sni := strOr(a.sni, defaultSNI)
 	if !sniSafeRe.MatchString(sni) {
 		a.certFatal("SNI 含非法字符，拒绝拼进 openssl 参数", fmt.Errorf("%q", sni))
 	}
@@ -1228,6 +1230,9 @@ func (a *app) hasOpenRC() bool {
 	}
 	return syscall.Access(a.initdDir, 0x2) == nil // W_OK
 }
+
+var openrcListRe = regexp.MustCompile(`(?m)^openrc`)
+
 func (a *app) ensureOpenRC() {
 	if !a.isAlpine() {
 		return
@@ -1238,7 +1243,7 @@ func (a *app) ensureOpenRC() {
 			a.warnf("apk add openrc 失败：%v", err)
 		}
 	}
-	if a.hasOpenRC() && !regexp.MustCompile(`(?m)^openrc`).MatchString(cmdOut("rc-service", "--list")) {
+	if a.hasOpenRC() && !openrcListRe.MatchString(cmdOut("rc-service", "--list")) {
 		a.infof("OpenRC 未启动，强行拉起...")
 		cmdOK("rc-update", "add", "openrc", "boot")
 		cmdOK("rc-service", "openrc", "start")
@@ -1687,6 +1692,21 @@ func (a *app) ensureSecretFile(name string, cur *string) {
 	}
 	a.ensureDirs()
 	p := filepath.Join(a.configDir, name)
+	// 内容相同且已是普通文件 0600 时跳过写（setupAgentService 等
+	// 多处重复 ensure 不再反复落盘）；token 轮换时 *cur 已变、
+	// 内容必不同，照常原子写。权限不对/symlink/读不到一律走
+	// 原子写修复，不因跳写留下宽松权限或 symlink。
+	if f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW, 0); err == nil {
+		if st, err := f.Stat(); err == nil && st.Mode().IsRegular() &&
+			st.Mode().Perm() == 0o600 && st.Size() == int64(len(*cur)) {
+			if data, err := io.ReadAll(io.LimitReader(f, int64(len(*cur))+1)); err == nil &&
+				string(data) == *cur {
+				f.Close()
+				return
+			}
+		}
+		f.Close()
+	}
 	if err := writeFileAtomicSys(p, []byte(*cur), 0o600); err != nil {
 		a.errf("写入密钥文件失败 %s：%v", p, err)
 		a.fixf("确认 %s 可写后重跑 generate-config", a.configDir)
@@ -1697,6 +1717,11 @@ func (a *app) ensureSubscribeToken() { a.ensureSecretFile(".subscribe-token", &a
 func (a *app) ensureStatsSecret()    { a.ensureSecretFile(".stats-secret", &a.statsSecret) }
 
 // ---------- Argo ----------
+var (
+	tunnelIDRe      = regexp.MustCompile(`"TunnelID"\s*:\s*"([^"]*)"`)
+	tunnelIDShapeRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*$`)
+)
+
 func (a *app) detectArgoType(protocols string) {
 	a.argoEnabled, a.argoTunnel, a.subscribeEnabled = false, false, false
 	a.argoType, a.argoRuns, a.argoDomainEff = "", "", ""
@@ -1731,7 +1756,7 @@ func (a *app) detectArgoType(protocols string) {
 			tunnelID, _ = authObj["TunnelID"].(string)
 		}
 		if tunnelID == "" {
-			if m := regexp.MustCompile(`"TunnelID"\s*:\s*"([^"]*)"`).FindStringSubmatch(a.argoAuth); m != nil {
+			if m := tunnelIDRe.FindStringSubmatch(a.argoAuth); m != nil {
 				tunnelID = m[1]
 			}
 		}
@@ -1739,7 +1764,7 @@ func (a *app) detectArgoType(protocols string) {
 			a.errf("Argo Json 里找不到 TunnelID，请检查 --argo-auth 的内容")
 			os.Exit(1)
 		}
-		if !regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*$`).MatchString(tunnelID) {
+		if !tunnelIDShapeRe.MatchString(tunnelID) {
 			a.errf("Argo Json 里 TunnelID 形态非法：%q（拒绝拼进 tunnel.yml）", tunnelID)
 			a.fixf("从 Cloudflare 面板重新复制隧道 Json 凭证后重跑")
 			os.Exit(1)
@@ -1817,14 +1842,6 @@ func (a *app) installCloudflared() bool {
 	a.warnf("cloudflared 下载/校验失败，Argo 服务跳过（订阅/ws 隧道暂不可用）")
 	a.fixf("检查网络后重跑 generate-config，或 sb -a 重启 Argo")
 	return false
-}
-func (a *app) setupSubscribeService() {
-	a.resolveAgentMode()
-	if !a.subscribeEnabled {
-		return
-	}
-	a.requireAgent()
-	a.ensureSubscribeToken()
 }
 func (a *app) setupStatsService() {
 	// 调用点恒为 setupArgo 后：隧道开时 setupArgo 已 setupAgentService（含
@@ -1917,7 +1934,10 @@ func (a *app) setupArgo() {
 		return
 	}
 	a.requireAgent()
-	a.setupSubscribeService()
+	// 不再单独 setupSubscribeService：setupAgentService 已覆盖
+	// resolveAgentMode/requireAgent/ensureSubscribeToken 三件套
+	// （agentNeeded 在订阅开启时恒真；订阅关时旧调用本就早退，
+	// temp/token+ws 时 agentNeeded 亦真、token 照常 ensure）。
 	a.setupAgentService()
 	if !a.installCloudflared() {
 		a.warnf("cloudflared 不可用，Argo 隧道未启动（订阅/ws 不可达）")
