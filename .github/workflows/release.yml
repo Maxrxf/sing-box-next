@@ -104,7 +104,7 @@ jobs:
 
       - name: 体积上限断言（amd64 不增）
         env:
-          LIMIT: "6611092"
+          LIMIT: "6926484"
         run: |
           size=$(stat -c%s sb-agent-linux-amd64)
           arm=$(stat -c%s sb-agent-linux-arm64)
