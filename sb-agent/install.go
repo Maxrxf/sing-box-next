@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -140,7 +139,7 @@ func runCLI(args []string) (code int) {
 	case "menu":
 		a.mainMenu()
 	case "fast":
-		a.fastInstall(true)
+		return a.fastInstall(true)
 	case "nodes":
 		return a.showNodes()
 	case "stats":
@@ -160,7 +159,7 @@ func runCLI(args []string) (code int) {
 	case "toggle-argo":
 		return a.toggleService("argo", "Argo")
 	case "install":
-		a.doInstall()
+		return a.doInstall()
 	case "update":
 		return a.doUpdate()
 	case "update-agent":
@@ -172,16 +171,14 @@ func runCLI(args []string) (code int) {
 	case "port-map":
 		return a.portMapWizard()
 	case "setup":
-		a.customInstall()
+		return a.customInstall()
 	case "generate-config":
 		a.checkRoot()
 		a.detectOS()
 		a.detectArch()
-		a.clearStaleArgoFiles()
-		a.generateConfig()
-		a.startService()
-		a.setupArgo()
-		a.setupStatsService()
+		if !a.generateAndStart(false) {
+			return a.partialFail("")
+		}
 	default:
 		a.errf("未知指令：%s，用法：无参数=菜单 | -l 极速 | setup 自定义 | install | generate-config | port-map | update | uninstall | status | -t 流量统计", cmd)
 		return 1
@@ -189,9 +186,19 @@ func runCLI(args []string) (code int) {
 	return 0
 }
 
+// partialFail 子项聚合失败统一收尾：明说未完全成功并返回 1
+// （what 为空=改参/generate-config，否则"安装/更新"）。
+func (a *app) partialFail(what string) int {
+	a.errf("%s未完全成功：部分子项失败（见上方警告），服务/隧道/订阅可能未完全生效", what)
+	a.fixf("按上方修复指引处理后重跑 generate-config")
+	return 1
+}
+
 // 安装/更新流程编排：doInstall 全流程与 sing-box 版本更新。
 
-func (a *app) doInstall() {
+// doInstall 全流程聚合各子项返回值：任一失败结尾明说未完全成功
+// 并返回 1，不再子项只警告、结尾报完成退出 0。
+func (a *app) doInstall() int {
 	a.checkRoot()
 	if a.argo == triUnset {
 		a.argo = triTrue
@@ -199,14 +206,13 @@ func (a *app) doInstall() {
 	a.trimTokenFields()
 	a.detectOS()
 	a.detectArch()
-	a.installDeps()
+	ok := a.installDeps()
 	version := a.getLatestStable()
-	a.infof("安装 sing-box 最新稳定版 v%s", version)
 	if !a.installSingbox(version) {
 		a.fatalf("检查网络/磁盘空间后重跑 install", "sing-box v%s 安装失败，已中止（现有配置未改动）", version)
 	}
-	a.setupSystemd()
-	a.optimizeSystem()
+	ok = a.setupSystemd() && ok
+	ok = a.optimizeSystem() && ok
 	needGen := false
 	if _, err := os.Stat(a.configFile()); err != nil {
 		needGen = true
@@ -221,9 +227,9 @@ func (a *app) doInstall() {
 	}
 	// 下载/安装都成功、马上要生成或沿用配置时才清旧 Argo 残留，
 	// 中途失败不误删正在跑的固定隧道凭据文件
-	a.clearStaleArgoFiles()
+	ok = a.clearStaleArgoFiles() && ok
 	if needGen {
-		a.generateConfig()
+		ok = a.generateConfig() && ok
 	} else {
 		a.infof("已保留现有配置 %s（想重建可用 generate-config）", a.configFile())
 		if err := runCmd(a.binPath, "check", "-c", a.configFile()); err != nil {
@@ -234,10 +240,8 @@ func (a *app) doInstall() {
 		a.detectArgoType(strOr(a.protocols, defaultProtocols()))
 	}
 	a.startService()
-	a.setupArgo()
-	a.setupStatsService()
-	a.installSbShortcut()
-	a.logf("完成！客户端信息：%s/sub/subscription-info.txt（之后用 sb 进菜单，sb -n 看节点与订阅链接）", a.configDir)
+	ok = a.setupServices() && ok
+	ok = a.installSbShortcut() && ok
 	if a.argo.or(false) && a.argoAuth == "" {
 		a.println("Argo 临时隧道已默认开启（ws 与订阅靠它对外，域名重启会变、自动刷新）；不想开：重跑 install --argo false，或 sb -a 停、sb -d 关。")
 	} else if !a.argo.or(false) {
@@ -246,7 +250,14 @@ func (a *app) doInstall() {
 	if a.isAlpine() {
 		fmt.Fprint(a.out, a.alpineNote())
 	}
-	a.showNodes()
+	if a.showNodes() != 0 {
+		ok = false
+	}
+	if !ok {
+		return a.partialFail("安装")
+	}
+	a.logf("完成！客户端信息：%s/sub/subscription-info.txt（之后用 sb 进菜单，sb -n 看节点与订阅链接）", a.configDir)
+	return 0
 }
 
 func (a *app) doUpdate() int {
@@ -260,10 +271,8 @@ func (a *app) doUpdate() int {
 	}
 	installed := a.installedVersion()
 	updated := false
-	if installed != "" && installed == latest {
-		a.logf("sing-box 已是最新版 v%s，无需更新", installed)
-	} else if installed != "" && versionCompare(installed, latest) >= 0 {
-		a.logf("当前 sing-box v%s 不低于最新版 v%s，无需更新", installed, latest)
+	if installed != "" && versionCompare(installed, latest) >= 0 {
+		a.logf("当前 sing-box v%s 无需更新（最新 v%s）", installed, latest)
 	} else {
 		var bak string
 		if data, err := os.ReadFile(a.binPath); err != nil {
@@ -331,25 +340,34 @@ func (a *app) doUpdate() int {
 		}
 	}
 	if !updated {
-		a.installSbShortcut()
+		if !a.installSbShortcut() {
+			return 1
+		}
 		return 0 // 无新版不重启服务，临时隧道域名不白变
 	}
-	cmdOK("systemctl", "daemon-reload")
+	ok := true
+	if lookPath("systemctl") && !a.isAlpine() && !cmdOK("systemctl", "daemon-reload") {
+		a.warnf("systemctl daemon-reload 失败，新定义可能未被 systemd 读到")
+		ok = false
+	}
 	a.startService()
 	if _, err := os.Stat(a.lastArgsFile()); err == nil {
 		a.loadLastArgs()
 		a.ensureSubscribeToken()
 		a.resolveAgentMode()
 		a.detectArgoType(strOr(a.protocols, defaultProtocols()))
-		a.setupArgo()
-		a.setupStatsService()
+		ok = a.setupServices() && ok
 		if a.stats.or(false) {
 			if data, err := os.ReadFile(a.configFile()); err != nil || !strings.Contains(string(data), `"clash_api"`) {
 				a.warnf("当前配置还没有流量统计段，重跑一次 generate-config 即可开启（凭证不变）")
+				ok = false
 			}
 		}
 	}
-	a.installSbShortcut()
+	ok = a.installSbShortcut() && ok
+	if !ok {
+		return a.partialFail("更新")
+	}
 	return 0
 }
 
@@ -526,10 +544,9 @@ func (a *app) doUninstall() int {
 					continue
 				}
 				if optVal != "" {
-					re := regexp.MustCompile(`^\s*` + regexp.QuoteMeta(key) + `=` + regexp.QuoteMeta(optVal) + `$`)
 					var kept []string
 					for _, l := range lines {
-						if re.MatchString(l) {
+						if sysctlLineIs(l, key, optVal) {
 							changed = true
 							continue
 						}
