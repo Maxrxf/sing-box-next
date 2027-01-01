@@ -25,15 +25,9 @@ import (
 	"unicode"
 )
 
-const scriptVersion = "v7.16"
+const scriptVersion = "v7.17"
 const fallbackVersion = "1.14.11"
 const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
-
-// defaultTemplateSHA256 默认模板内容 pin（hex）。为空表示尚未 pin 到确切
-// commit/哈希：此时不 fail-closed 断掉现有功能，改靠模板字段白名单
-// （sanitizeTemplateData）+ 客户端 sing-box check 不过不分发兜底。
-// 一旦填入真实哈希，下载/缓存模板哈希不符即拒绝使用（回退内嵌模板）。
-const defaultTemplateSHA256 = ""
 const defaultAgentURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sb-agent-linux-{arch}"
 
 var protoNames = []string{"xtls-reality", "hysteria2", "anytls-reality", "tuic", "naive", "snell", "vless-ws-tls"}
