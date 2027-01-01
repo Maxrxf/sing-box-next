@@ -287,11 +287,11 @@ func TestRollbackGeneratedConfig(t *testing.T) {
 	bak := a.configFile() + ".bak.20270101000000"
 	writeFile(t, bak, "OLDCONFIG")
 	// 非本次 generate 备份不回滚
-	if a.rollbackGeneratedConfig() {
+	if a.rollbackGenerated() {
 		t.Error("genBackup 为空不应回滚")
 	}
 	a.genBackup = bak
-	if !a.rollbackGeneratedConfig() {
+	if !a.rollbackGenerated() {
 		t.Fatal("回滚失败")
 	}
 	if data, _ := os.ReadFile(a.configFile()); string(data) != "OLDCONFIG" {
@@ -301,8 +301,58 @@ func TestRollbackGeneratedConfig(t *testing.T) {
 		t.Errorf("config perm=%o, want 600", info.Mode().Perm())
 	}
 	// 内容已相同不再回滚
-	if a.rollbackGeneratedConfig() {
+	a.genBackup = bak
+	if a.rollbackGenerated() {
 		t.Error("内容相同不应重复回滚")
+	}
+}
+
+// 启动 FATAL 全量回滚：config 与证书/token/last-args 一并恢复
+// 生成前状态，新建文件删除，未改动文件不进快照。
+func TestRollbackGeneratedFull(t *testing.T) {
+	a := testApp(t)
+	a.ensureDirs()
+	old := map[string]string{
+		a.configFile(): "OLDCONFIG", a.certFile(): "OLDCERT",
+		a.subscribeTokenFile(): "oldtoken", a.lastArgsFile(): "ARGO='false'\n",
+		a.warpFile(): "same",
+	}
+	for p, c := range old {
+		writeFile(t, p, c)
+	}
+	paths := []string{a.configFile(), a.certFile(), a.subscribeTokenFile(),
+		a.lastArgsFile(), a.warpFile(), a.subTxtFile()}
+	snaps, err := snapFiles(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 模拟本次 generate：轮换证书/token、改 last-args、新建订阅、删 token
+	writeFile(t, a.configFile(), "NEWCONFIG")
+	writeFile(t, a.certFile(), "NEWCERT")
+	os.Remove(a.subscribeTokenFile())
+	writeFile(t, a.lastArgsFile(), "ARGO='true'\n")
+	writeFile(t, a.subTxtFile(), "newlinks")
+	bak := a.configFile() + ".bak.20270101000000"
+	writeFile(t, bak, "OLDCONFIG")
+	a.genBackup, a.genSnaps = bak, changedSnaps(snaps)
+	for _, s := range a.genSnaps {
+		if s.path == a.warpFile() {
+			t.Error("未改动文件不应保留快照")
+		}
+	}
+	if !a.rollbackGenerated() {
+		t.Fatal("全量回滚失败")
+	}
+	for p, want := range old {
+		if data, _ := os.ReadFile(p); string(data) != want {
+			t.Errorf("%s=%q, want %q（全量回滚）", p, data, want)
+		}
+	}
+	if _, err := os.Stat(a.subTxtFile()); !os.IsNotExist(err) {
+		t.Errorf("新建订阅文件应被回滚删除: %v", err)
+	}
+	if a.rollbackGenerated() {
+		t.Error("回滚后不应重复回滚")
 	}
 }
 
@@ -333,15 +383,82 @@ func TestSnapRestore(t *testing.T) {
 	dir := t.TempDir()
 	a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
 	os.WriteFile(a, []byte("old"), 0o600)
-	snaps := snapFiles([]string{a, b})
+	snaps, err := snapFiles([]string{a, b})
+	if err != nil {
+		t.Fatal(err)
+	}
 	os.WriteFile(a, []byte("new"), 0o600)
 	os.WriteFile(b, []byte("new"), 0o600)
-	restoreSnaps(snaps)
+	if !restoreSnaps(snaps) {
+		t.Error("restoreSnaps 应成功")
+	}
 	if data, _ := os.ReadFile(a); string(data) != "old" {
 		t.Errorf("a=%s want old", data)
 	}
 	if _, err := os.Stat(b); !os.IsNotExist(err) {
 		t.Errorf("b should be removed")
+	}
+	// 读错/非普通文件/悬空链接不得当不存在（回滚会删凭据）
+	if _, err := snapFiles([]string{dir}); err == nil {
+		t.Error("目录快照应报错中止")
+	}
+	dangling := filepath.Join(dir, "dangling")
+	if err := os.Symlink(filepath.Join(dir, "missing"), dangling); err == nil {
+		if _, err := snapFiles([]string{dangling}); err == nil {
+			t.Error("悬空链接快照应报错中止")
+		}
+	}
+}
+
+// 旧备份 mtime 在未来不得排第一：排序认文件名时间戳，
+// 修剪才不会误删本次新备份（启动回滚源）。
+func TestSortedBackupsIgnoresFutureMtime(t *testing.T) {
+	a := testApp(t)
+	a.ensureDirs()
+	oldBak := a.configFile() + ".bak.20260101000000"
+	newBak := a.configFile() + ".bak.20270101000000"
+	writeFile(t, oldBak, "old")
+	writeFile(t, newBak, "new")
+	future := time.Now().Add(365 * 24 * time.Hour)
+	os.Chtimes(oldBak, future, future)
+	os.Chtimes(newBak, time.Now().Add(-time.Hour), time.Now().Add(-time.Hour))
+	if baks := a.sortedBackups(); len(baks) != 2 || baks[0] != newBak {
+		t.Errorf("sortedBackups=%v, want 新备份在前 %s", baks, newBak)
+	}
+}
+
+// last-args 非法三态 fail-closed：ARGO=yes 不得按默认开隧道/
+// 订阅，也不得走 ARGO_AUTH 推断；合法 true/false 不变，重复键后写为准。
+func TestLastArgsInvalidTriStateFailClosed(t *testing.T) {
+	t.Setenv("ARGO", "true")
+	a := testApp(t)
+	a.ensureDirs()
+	la := a.lastArgsFile()
+	writeFile(t, la, "ARGO='yes'\nARGO_AUTH='sometoken'\nSUBSCRIBE='yes'\nSUBSCRIBE_ARGO='1'\nWARP='yes'\n")
+	a.loadLastArgsFile(la)
+	if a.argo != triFalse || a.subscribe != triFalse || a.subscribeArgo != triFalse || a.warp != triFalse {
+		t.Errorf("非法三态未按关：argo=%q subscribe=%q subscribeArgo=%q warp=%q",
+			a.argo, a.subscribe, a.subscribeArgo, a.warp)
+	}
+	if a.argo.or(true) || a.subscribe.or(true) {
+		t.Error("非法三态 or(true) 不得开")
+	}
+	if out := a.out.(*strings.Builder).String(); !strings.Contains(out, "按关闭处理") {
+		t.Errorf("非法三态应警告按关闭处理，out=%q", out)
+	}
+	if triState("yes").or(true) || !triUnset.or(true) || !triTrue.or(false) || triFalse.or(true) {
+		t.Error("triState.or 语义异常：非法恒关、未表态取默认、合法不变")
+	}
+	// 合法值不变；重复键后写为准（true 后 yes 关，yes 后 true 开）
+	writeFile(t, la, "ARGO='true'\nARGO='yes'\nSUBSCRIBE='false'\n")
+	a.loadLastArgsFile(la)
+	if a.argo != triFalse || a.subscribe != triFalse {
+		t.Errorf("重复键后写非法应关：argo=%q subscribe=%q", a.argo, a.subscribe)
+	}
+	writeFile(t, la, "ARGO='yes'\nARGO='true'\nSUBSCRIBE='true'\n")
+	a.loadLastArgsFile(la)
+	if a.argo != triTrue || a.subscribe != triTrue {
+		t.Errorf("重复键后写合法应开：argo=%q subscribe=%q", a.argo, a.subscribe)
 	}
 }
 
