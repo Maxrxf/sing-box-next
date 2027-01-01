@@ -16,7 +16,6 @@ import (
 	"fmt"
 	"io"
 	"math/big"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -1250,7 +1249,7 @@ func (a *app) setupAgentService() bool {
 	// 守护 argv 字段级校验（last-args 带空格/控制字符的值不得注入
 	// 额外 flag）：serverIP 只认合法 IP/占位符，开关只认 true/false，
 	// 其余一律回退默认并上报；拼 cmd 时每参数再 svcQuoteArg 引用。
-	if serverIP != "" && serverIP != "SERVER_IP" && net.ParseIP(strings.Trim(serverIP, "[]")) == nil {
+	if _, ok := parseIP(strings.Trim(serverIP, "[]")); serverIP != "" && serverIP != "SERVER_IP" && !ok {
 		a.warnf("服务器 IP 非法（%q），守护 --server-ip 已清空（sb -d 第 7 项改对或恢复自动探测）", serverIP)
 		serverIP = ""
 	}
