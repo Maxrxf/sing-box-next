@@ -58,7 +58,7 @@ import (
 //     计数清零。固定隧道（域名非 trycloudflare.com）不自愈；cloudflared
 //     metrics 无响应（隧道被手动停/进程不在）时不自愈，避免违背 sb -a。
 
-const agentVersion = "sb-agent v2.0.29"
+const agentVersion = "sb-agent v2.0.30"
 
 // daemon 守护进程全部状态：flag 参数（paths 内嵌 configDir 与
 // 全部固定路径）+ 运行时缓存/限流/待办。单进程单实例，main 构造
@@ -295,8 +295,9 @@ daemon:
 // （给新域名留 DNS 传播时间），cert/自动更新首查延迟 1 小时。
 // 串行代价：健康检查重启 cloudflared（罕见）期间其余任务顺延，
 // 到期任务在重启返回后立即补跑；统计是增量聚合，顺延只放大一次采样间隔。
-// 每 60 秒 FreeOSMemory：把订阅渲染/ws 转发突发后空闲的堆页还给 OS
-// （默认 scavenger 用 MADV_FREE，页仍计 RSS 直到内核回收）。
+// 每 60 秒查空闲堆：订阅渲染/ws 转发突发后空闲页超阈值才
+// FreeOSMemory 还给 OS（默认 scavenger 用 MADV_FREE，页仍计 RSS
+// 直到内核回收）；空闲常驻时不强制 GC，省周期 CPU 唤醒。
 type daemonTask struct {
 	enabled bool
 	next    time.Time
@@ -385,7 +386,7 @@ func (d *daemon) scheduler(ctx context.Context) {
 			return time.Now().Add(healthInterval) // 下次到期从本轮完成时刻起算（与旧实现一致）
 		}},
 		{true, now.Add(60 * time.Second), func(now time.Time) time.Time { // 归还空闲堆页
-			debug.FreeOSMemory()
+			releaseIdleHeap()
 			return now.Add(60 * time.Second)
 		}},
 		{true, now.Add(time.Hour), func(now time.Time) time.Time { // naive cert_200 临期检查，之后每日
@@ -410,8 +411,11 @@ func (d *daemon) scheduler(ctx context.Context) {
 			return now.Add(24 * time.Hour)
 		}},
 	}
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+	// 到期 timer 而非 1 秒 ticker：最短任务周期 5 秒（统计），
+	// 无统计/watch 时最近到期 60 秒，空闲唤醒从 60 次/分降到
+	// 与任务周期一致；到期时刻不变，任务不再被 ticker 量化迟跑。
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -424,11 +428,43 @@ func (d *daemon) scheduler(ctx context.Context) {
 				tasks[i].next = runDaemonTask(tasks[i].run, now)
 			}
 		}
+		timer.Reset(nextTaskWait(tasks, time.Now()))
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 		}
+	}
+}
+
+// nextTaskWait 距最近启用任务到期的等待时长；已到期返回 0
+// （立即再跑一轮），无启用任务返回 1 小时兜底（实际恒有
+// 日志轮转启用）。下限不设：任务返回过去时刻时靠其自身周期
+// 推进，不会忙循环（各 run 恒返回未来时刻）。
+func nextTaskWait(tasks []daemonTask, now time.Time) time.Duration {
+	wait := time.Hour
+	for i := range tasks {
+		if !tasks[i].enabled {
+			continue
+		}
+		if d := tasks[i].next.Sub(now); d < wait {
+			wait = d
+		}
+	}
+	if wait < 0 {
+		return 0
+	}
+	return wait
+}
+
+// releaseIdleHeap 空闲未归还堆页超 2MB 才 FreeOSMemory：
+// FreeOSMemory 强制一轮 GC，空闲常驻时每分钟白跑；突发后
+// HeapIdle-HeapReleased 明显抬高时才值得归还压 RSS。
+func releaseIdleHeap() {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	if ms.HeapIdle > ms.HeapReleased+2<<20 {
+		debug.FreeOSMemory()
 	}
 }
 
