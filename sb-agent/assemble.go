@@ -19,13 +19,14 @@ func (g *genOut) assembleServerConfig() error {
 	root := jObj{
 		{"log", jObj{{"level", "warn"}, {"timestamp", true}}},
 		// ntp：Reality 防重放靠时间，无系统 NTP 的小鸡也准；只校 sing-box
-		// 内部时钟不写系统，走 direct 不经 warp
+		// 内部时钟不写系统。不写 detour 即直连拨号不经 warp；写
+		// detour:"direct" 指向空 direct 出站同 http_clients 一样有
+		// 1.14.13 启动 FATAL 风险，一并去掉。
 		{"ntp", jObj{
 			{"enabled", true},
 			{"server", "time.apple.com"},
 			{"server_port", 123},
 			{"interval", "30m0s"},
-			{"detour", "direct"},
 		}},
 		{"inbounds", inbounds},
 	}
