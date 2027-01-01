@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -52,13 +51,33 @@ func (a *app) menuStatusLine(sbVer string) string {
 // ---------- 菜单状态轻量判定（减少每轮 fork）----------
 // 静态系统信息进程内只探一次；sing-box 版本按二进制 mtime/size 缓存
 // （菜单内更新/重装换了二进制会自动失效）；运行状态先看 pidfile、
-// 再扫 /proc（exe 名 + cmdline 含 configDir），都不 fork，
+// 再扫 /proc（exe 名 + exe/cmdline 属 configDir），都不 fork，
 // /proc 不可用时才退回 serviceActive 的 systemctl/rc-service。
 
 type menuStaticInfo struct{ osPretty, kernel, arch, virt string }
 
 var menuStatic *menuStaticInfo
-var osReleasePrettyRe = regexp.MustCompile(`(?m)^PRETTY_NAME="([^"]+)"`)
+
+// osReleasePretty (?m)^PRETTY_NAME="([^"]+)" 捕获（[^"] 含换行）；
+// 无匹配返回 ""（捕获非空，故可区分）。
+func osReleasePretty(data []byte) string {
+	s := string(data)
+	const prefix = `PRETTY_NAME="`
+	for from := 0; from <= len(s); {
+		if strings.HasPrefix(s[from:], prefix) {
+			start := from + len(prefix)
+			if k := strings.IndexByte(s[start:], '"'); k > 0 {
+				return s[start : start+k]
+			}
+		}
+		i := strings.IndexByte(s[from:], '\n')
+		if i < 0 {
+			return ""
+		}
+		from += i + 1
+	}
+	return ""
+}
 
 func menuStaticInfoCached() menuStaticInfo {
 	if menuStatic != nil {
@@ -71,8 +90,8 @@ func menuStaticInfoCached() menuStaticInfo {
 		virt:     strings.TrimSpace(cmdOut("systemd-detect-virt")),
 	}
 	if data, err := os.ReadFile("/etc/os-release"); err == nil {
-		if m := osReleasePrettyRe.FindSubmatch(data); m != nil {
-			info.osPretty = string(m[1])
+		if v := osReleasePretty(data); v != "" {
+			info.osPretty = v
 		}
 	}
 	if info.virt == "" {
@@ -118,8 +137,20 @@ func procCmdline(pid int) string {
 	return strings.ReplaceAll(string(b), "\x00", " ")
 }
 
+// procOurs 进程是否属本 configDir：exe 在 configDir 下
+// （cloudflared/sb-agent；临时隧道 argv 不含 configDir，只认 exe
+// 否则菜单恒显未运行、卸载验死漏孤儿）或 cmdline 指向 configDir
+// （sing-box -c <configDir>/conf/config.json，exe 在系统路径）。
+func (a *app) procOurs(pid int, exe string) bool {
+	if strings.HasPrefix(strings.TrimSuffix(exe, " (deleted)"), a.configDir+"/") {
+		return true
+	}
+	cmd := procCmdline(pid)
+	return strings.Contains(cmd, a.configDir+"/") || strings.Contains(cmd, a.configDir+" ")
+}
+
 // configDirProcesses 扫 /proc 找 exe 为 sing-box/cloudflared/sb-agent 且
-// cmdline 指向本 configDir 的进程（排除自身）。卸载验死与菜单运行判定共用，
+// 属本 configDir 的进程（排除自身）。卸载验死与菜单运行判定共用，
 // 不 fork。/proc 不可读返回 nil（调用方靠服务管理器判定兜底）。
 func (a *app) configDirProcesses() []int {
 	entries, err := os.ReadDir("/proc")
@@ -141,16 +172,15 @@ func (a *app) configDirProcesses() []int {
 		default:
 			continue
 		}
-		cmd := procCmdline(pid)
-		if strings.Contains(cmd, a.configDir+"/") || strings.Contains(cmd, a.configDir+" ") {
+		if a.procOurs(pid, exe) {
 			pids = append(pids, pid)
 		}
 	}
 	return pids
 }
 
-// pidfileRunning OpenRC pidfile 判定：pid 活、exe 属本服务且 cmdline
-// 指向本 configDir 才算运行（防 pid 复用/多实例误判）。
+// pidfileRunning OpenRC pidfile 判定：pid 活、exe 属本服务且进程
+// 属本 configDir 才算运行（防 pid 复用/多实例误判）。
 func (a *app) pidfileRunning(name string) bool {
 	pidStr := a.manualPID(name)
 	pid, err := strconv.Atoi(pidStr)
@@ -162,6 +192,9 @@ func (a *app) pidfileRunning(name string) bool {
 		case "sing-box", "cloudflared", "sb-agent":
 		default:
 			return false // pid 已被无关进程复用，pidfile 过期
+		}
+		if a.procOurs(pid, exe) {
+			return true
 		}
 	}
 	cmd := procCmdline(pid)
