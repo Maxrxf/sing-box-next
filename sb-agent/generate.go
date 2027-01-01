@@ -144,11 +144,11 @@ func (a *app) prepareClientTemplate() bool {
 		a.templateSource = "缓存模板 client-template.json（默认模板拉取失败）"
 		return true
 	}
-	a.warnf("默认客户端模板拉取失败且无可用缓存，改用脚本内嵌等价模板")
+	a.warnf("默认客户端模板拉取失败且无可用缓存，改用脚本内嵌 Maxrxf 模板")
 	if !writeOut([]byte(embeddedTemplate)) {
 		return false
 	}
-	a.templateSource = "内嵌等价模板（默认模板拉取失败且无缓存）"
+	a.templateSource = "内嵌 Maxrxf 模板（默认模板拉取失败且无缓存）"
 	return true
 }
 
