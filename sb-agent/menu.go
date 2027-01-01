@@ -46,7 +46,7 @@ func (a *app) menuStatusLine(sbVer string) string {
 	if sbVer != "" {
 		ver = "sing-box v" + sbVer
 	}
-	return fmt.Sprintf(" 状态: %d 协议 | %s | %s | %s / %s", protoCount, domain, traffic, ver, version)
+	return fmt.Sprintf(" 状态: %d 协议 | %s | %s | %s / %s", protoCount, domain, traffic, ver, agentVersion)
 }
 
 // ---------- 菜单状态轻量判定（减少每轮 fork）----------
