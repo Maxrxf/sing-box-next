@@ -275,8 +275,9 @@ func (a *app) argoGuideSelect() bool {
 // paramItem 改参数菜单一项：编号/分组/标签/当前值/动作单表登记，
 // 打印（printChangeParamsMenu）与分发（changeParams）都由此派生，
 // 新增参数加一行。表序即打印序（分组内编号不连续是历史排版，保留）。
-// action 返回 (regen, code)：regen=true 落底重生成后 return 0，
-// 否则直接 return code（取消=0、统计重置=showStats 结果）。
+// action 返回 (regen, code)：regen=true 记入待应用队列，选 0 后
+// 统一重生成一次；regen=false 为取消（code=0）或即时动作
+// （统计重置，code=showStats 结果）。
 type paramItem struct {
 	num     int
 	group   string
@@ -563,13 +564,16 @@ func (a *app) changeWarpParam() (bool, int) {
 	case "1":
 		a.warp = triTrue
 	case "2":
-		a.warp = triFalse
+		a.warp, a.warpForce = triFalse, false
 	case "3":
 		a.warp, a.warpForce = triTrue, true
 	}
 	return true, 0
 }
 
+// changeParams sb -d：可连改多项，选 0（或 EOF）后只统一
+// 重新生成+重启一次（少重启、临时隧道域名少抖动）；全程回车/
+// 改回原值无变更跳过。统计重置是即时动作，不进待应用队列。
 func (a *app) changeParams() int {
 	if !a.requireInstalled() {
 		return 1
@@ -580,40 +584,73 @@ func (a *app) changeParams() int {
 	}
 	items := a.paramItems()
 	a.printChangeParamsMenu(items)
-	maxNum := 0
-	for _, it := range items {
-		if it.num > maxNum {
-			maxNum = it.num
+	// 快照在首次打印后：打印的 parseCDN 归一化不算用户变更
+	before, beforeTok := a.settings, a.subscribeToken
+	changed, lastCode := false, 0
+	for {
+		maxNum := 0
+		for _, it := range items {
+			if it.num > maxNum {
+				maxNum = it.num
+			}
+		}
+		num, ok := a.askInput("请选择要改的编号（0 完成）: ", "0", func(s string) bool {
+			n, err := strconv.Atoi(s)
+			return err == nil && n >= 0 && n <= maxNum
+		})
+		if !ok || num == "0" {
+			break
+		}
+		found := false
+		for _, it := range items {
+			if strconv.Itoa(it.num) == num {
+				found = true
+				pre, preTok, preSecret := a.settings, a.subscribeToken, a.statsSecret
+				regen, code := it.action()
+				if regen {
+					changed = true
+				} else {
+					// 取消的部分落值回滚；统计重置的 showStats
+					// reload 也不得冲掉已攒的 pending 变更
+					a.settings, a.subscribeToken, a.statsSecret = pre, preTok, preSecret
+					if code != 0 {
+						lastCode = code
+					}
+				}
+				break
+			}
+		}
+		if !found {
+			a.noteInputError("无效编号")
+		}
+		items = a.paramItems()
+		a.printChangeParamsMenu(items)
+		if changed && !a.paramsUnchanged(before, beforeTok) {
+			a.println("（已有未应用变更，选 0 统一重新生成生效）")
 		}
 	}
-	num, ok := a.askInput("请选择要改的编号: ", "0", func(s string) bool {
-		n, err := strconv.Atoi(s)
-		return err == nil && n >= 0 && n <= maxNum
-	})
-	if !ok || num == "0" {
-		return 0
+	// 连改中改回默认值与空=默认等价，归一后判无变更不重生成
+	if before.sni == "" && a.sni == defaultSNI {
+		a.sni = ""
 	}
-	for _, it := range items {
-		if strconv.Itoa(it.num) == num {
-			before, beforeTok := a.settings, a.subscribeToken
-			regen, code := it.action()
-			if !regen {
-				return code
-			}
-			if a.paramsUnchanged(before, beforeTok) {
-				a.println("未变更（与当前值相同），跳过重新生成与重启。")
-				return 0
-			}
-			return a.regenerateAndRestart()
+	if before.hy2Obfs == "" && a.hy2Obfs == "gecko" {
+		a.hy2Obfs = ""
+	}
+	if !changed || a.paramsUnchanged(before, beforeTok) {
+		if changed {
+			a.println("未变更（与当前值相同），跳过重新生成与重启。")
 		}
+		return lastCode
 	}
-	a.noteInputError("无效编号")
-	return 1
+	if code := a.regenerateAndRestart(); code != 0 {
+		return code
+	}
+	return lastCode
 }
 
 // printChangeParamsMenu 按 paramItems 表序打印改参数菜单（当前生效值）。
 func (a *app) printChangeParamsMenu(items []paramItem) {
-	a.println("=== 修改参数（当前生效值，改完重新生成，凭证不变）===")
+	a.println("=== 修改参数（当前生效值，可连改多项，选 0 统一重新生成，凭证不变）===")
 	a.parseCDN() // 序号归一化为域名显示（警告/退出位置与旧版一致：标题后、分组前）
 	group := ""
 	for _, it := range items {
@@ -623,7 +660,7 @@ func (a *app) printChangeParamsMenu(items []paramItem) {
 		}
 		a.printf(" %d. %s当前: %s\n", it.num, it.label, it.current())
 	}
-	a.println(" 0. 返回")
+	a.println(" 0. 完成（统一应用变更）")
 }
 
 // onOffChoice 开/关菜单默认值：与当前值一致，回车不改配置
