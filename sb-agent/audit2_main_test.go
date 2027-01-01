@@ -326,7 +326,9 @@ func TestCertSyncFailureKeepsPending(t *testing.T) {
 		synced         bool
 	}{oldPEM: []byte("OLDPEM"), newPEM: []byte("NEWPEM")}
 
-	if err := finishCertRenew(filepath.Join(cfg.configDir, "cert/cert_200.pem")); err == nil {
+	// pending 路径：renewCert200Checked 持锁先同步 pending，
+	// 同步失败即返回错误、不走到重启，pending 保留待重试。
+	if _, err := renewCert200Checked(); err == nil {
 		t.Fatal("cert sync should report failure")
 	}
 	if certPending == nil || certPending.synced {
@@ -387,7 +389,7 @@ func TestClearStaleArgoFiles(t *testing.T) {
 	}
 	// Json 固定：清旧临时域名，tunnel.json 留给 system 重写
 	a = setup(t)
-	a.argo, a.argoAuth = "true", `{"TunnelSecret":"s"}`
+	a.argo, a.argoAuth = "true", `{"TunnelID":"i","TunnelSecret":"s"}`
 	a.clearStaleArgoFiles()
 	if exists(a, ".argo-domain") || !exists(a, "tunnel.json") {
 		t.Error("json mode should clear .argo-domain only")
