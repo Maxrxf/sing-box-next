@@ -82,7 +82,7 @@ func TestDeriveStateFromConfig(t *testing.T) {
 		t.Fatalf("ports=%q", a.ports)
 	}
 	if a.uuidOverride != "11111111-2222-3333-4444-555555555555" || a.sni != "www.example.com" ||
-		a.realityPriv != "PRIVKEY" || a.realityPub != "PUBKEY" {
+		a.realityPriv != "PRIVKEY" || a.realityPub != "" /* B3: 公钥恒由私钥推导，假私钥推不出为空，不信任 client json */ {
 		t.Fatalf("uuid/sni/keys: %s %s %s %s", a.uuidOverride, a.sni, a.realityPriv, a.realityPub)
 	}
 	if a.hy2Obfs != "salamander" || a.hy2Up != "100" || a.hy2Down != "200" || a.hy2Realm != "false" {
