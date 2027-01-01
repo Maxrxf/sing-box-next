@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -751,6 +752,44 @@ func TestStatsSampleNoChangeSkipSave(t *testing.T) {
 	info, _ = os.Stat(d.statsStateFile())
 	if info.ModTime().Equal(past) {
 		t.Error("changed sample should rewrite state file")
+	}
+}
+
+// v7.33：sampleStats changed 判定替代 Marshal 前后对比，
+// 空闲/新增/消失/tag 变/总量变五态须与字节对比等价。
+func TestSampleStatsChanged(t *testing.T) {
+	mkData := func(s string) *clashConnections {
+		var data clashConnections
+		if err := json.Unmarshal([]byte(s), &data); err != nil {
+			t.Fatal(err)
+		}
+		return &data
+	}
+	st := newStatsState()
+	conn := `{"uploadTotal":100,"downloadTotal":200,"connections":[{"id":"c1","upload":10,"download":20,"metadata":{"type":"vless/tag-a"}}]}`
+	if !sampleStats(st, mkData(conn)) {
+		t.Error("first sample should be changed")
+	}
+	if sampleStats(st, mkData(conn)) {
+		t.Error("idle sample should be unchanged")
+	}
+	tagChange := `{"uploadTotal":100,"downloadTotal":200,"connections":[{"id":"c1","upload":10,"download":20,"metadata":{"type":"vless/tag-b"}}]}`
+	if !sampleStats(st, mkData(tagChange)) {
+		t.Error("tag change should be changed")
+	}
+	if sampleStats(st, mkData(tagChange)) {
+		t.Error("idle after tag change should be unchanged")
+	}
+	gone := `{"uploadTotal":100,"downloadTotal":200,"connections":[]}`
+	if !sampleStats(st, mkData(gone)) {
+		t.Error("conn removal should be changed")
+	}
+	if sampleStats(st, mkData(gone)) {
+		t.Error("idle empty should be unchanged")
+	}
+	restart := `{"uploadTotal":5,"downloadTotal":6,"connections":[]}`
+	if !sampleStats(st, mkData(restart)) || st.OffsetUp != 100 || st.OffsetDown != 200 {
+		t.Errorf("restart totals: offset=%d/%d, want 100/200", st.OffsetUp, st.OffsetDown)
 	}
 }
 
