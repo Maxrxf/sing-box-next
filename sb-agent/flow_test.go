@@ -559,7 +559,7 @@ func TestPrintChangeParamsMenu(t *testing.T) {
 	out := outStr(a)
 	for _, want := range []string{"修改参数", "【协议/端口】", "【隧道/订阅】", "【高级】",
 		"固定隧道 Json tun.example.com", "关（Argo ws 连接地址=隧道域名）",
-		"1. 端口", "15. WARP 出站", "0. 返回"} {
+		"1. 端口", "15. WARP 出站", "0. 完成"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("params menu missing %q:\n%s", want, out)
 		}
@@ -894,9 +894,6 @@ exit 0
 
 func genFixture(t *testing.T, checkOK bool) *app {
 	t.Helper()
-	if !lookPath("openssl") {
-		t.Skip("generate 证书需 openssl")
-	}
 	a := feedApp(t, "")
 	a.protocols = "xtls-reality,hysteria2,anytls-reality,tuic,naive,snell"
 	a.argo = triFalse
@@ -1080,5 +1077,51 @@ func TestRunCLIDispatch(t *testing.T) {
 	feedStdin("b\n1\n50000\n\n")
 	if code := runCLI([]string{"port-map"}); code != 0 {
 		t.Errorf("port-map=%d want 0", code)
+	}
+}
+
+// sb -d 连改多项：菜单循环、待应用提示、改回原值跳过重生成。
+func TestChangeParamsBatch(t *testing.T) {
+	a := installedFixture(t, "2\nnew.example.com\n6\nsalamander\n6\ngecko\n2\ngateway.icloud.com\n0\n")
+	cfgBefore, _ := os.ReadFile(a.configFile())
+	if code := a.changeParams(); code != 0 {
+		t.Fatalf("batch change-back code=%d out:\n%s", code, outStr(a))
+	}
+	out := outStr(a)
+	if n := strings.Count(out, "=== 修改参数"); n != 5 {
+		t.Errorf("menu shown %d times, want 5 (loop)", n)
+	}
+	if !strings.Contains(out, "已有未应用变更") || !strings.Contains(out, "未变更") {
+		t.Errorf("pending/no-change hint missing:\n%s", out)
+	}
+	if cfgAfter, _ := os.ReadFile(a.configFile()); string(cfgBefore) != string(cfgAfter) {
+		t.Error("change-back to original must not regenerate")
+	}
+}
+
+// sb -d 连改两项选 0：只统一重生成一次，两项都落盘。
+func TestChangeParamsBatchApplyOnce(t *testing.T) {
+	requireRoot(t)
+	a := genFixture(t, true)
+	overrideFWDirs(t)
+	fakePATH(t, map[string]string{
+		"systemctl": `[ "$1" = is-active ] && case "$3" in argo*) exit 1;; esac; exit 0`,
+		"iptables":  "exit 0",
+		"ip6tables": "exit 0", "uname": "echo x86_64",
+	})
+	if !a.generateConfig() {
+		t.Fatalf("initial generate failed: %s", a.errOut)
+	}
+	a.in = bufio.NewReader(strings.NewReader("2\nnew.example.com\n6\nsalamander\n0\n"))
+	if code := a.changeParams(); code != 0 {
+		t.Fatalf("batch apply code=%d out:\n%s err:\n%s", code, outStr(a), a.errOut)
+	}
+	if n := strings.Count(outStr(a), "=== 修改参数"); n != 3 {
+		t.Errorf("menu shown %d times, want 3", n)
+	}
+	cfg, _ := os.ReadFile(a.configFile())
+	if !strings.Contains(string(cfg), "new.example.com") ||
+		!strings.Contains(string(cfg), "salamander") {
+		t.Errorf("both changes should persist in config:\n%s", cfg)
 	}
 }
