@@ -22,7 +22,7 @@ import (
 // app 核心：版本/默认地址常量、app 状态结构、日志与输出。
 // bash 只剩引导层（下载 agent 后 exec），sb 快捷指令直接指向 agent 二进制。
 
-const scriptVersion = "v7.39"
+const scriptVersion = "v7.40"
 const fallbackVersion = "1.14.11"
 const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
 
@@ -57,9 +57,8 @@ const (
 
 // triState 三态开关：triUnset=未表态（消费点 or(def) 给默认），
 // triTrue/triFalse 明确表态。底层 string 保 last-args/env/flag
-// 原样往返；非法值（如 env 写 yes）不提前吞掉——or(def) 按未表态
-// 处理，校验点（validateGenerateInputs/boolArg）仍按原文报错，
-// 与旧字符串 ==true / !=false 两式逐点等价。
+// 原样往返；非法值（如 yes）fail-closed：or 恒关（不按默认开），
+// 校验点（validateGenerateInputs）仍按原文报错拒绝。
 type triState string
 
 const (
@@ -68,15 +67,15 @@ const (
 	triFalse triState = "false"
 )
 
-// or 未表态/非法值取 def，明确表态取其值。
+// or 未表态取 def，明确表态取其值，非法值恒关。
 func (t triState) or(def bool) bool {
 	switch t {
 	case triTrue:
 		return true
-	case triFalse:
-		return false
+	case triUnset:
+		return def
 	}
-	return def
+	return false
 }
 
 // str 显示/落盘形态：未表态取 def，其余原样（含非法值，不掩盖）。
@@ -195,6 +194,7 @@ type genCtx struct {
 	wsEnabled        bool
 	genTmp           string
 	genBackup        string      // 本次 generate 落盘前备份的旧 config（启动失败回滚用）
+	genSnaps         []fileSnap  // 本次 generate 改动文件的生成前快照（启动失败全量回滚；下次 load/generate 清）
 	stage            *genStaging // 当前 generate 暂存（菜单内多次 generate 逐次重置）
 }
 
@@ -1103,27 +1103,21 @@ func urlEncodeFragment(s string) string {
 	}
 	return b.String()
 }
-func (a *app) autoNodeName() string {
-	host := hostnameClean()
+func (a *app) flaggedNodeName(name string) string {
 	a.detectCountry()
 	if a.countryCode != "" {
-		return flagEmoji(a.countryCode) + " " + host
+		return flagEmoji(a.countryCode) + " " + name
 	}
-	a.warnf("未能探测公网 IP 所在国家，节点名只用主机名：%s（可 --node-name 手动指定）", host)
-	return host
+	a.warnf("未能探测公网 IP 所在国家，节点名只用主机名部分：%s", name)
+	return name
 }
+func (a *app) autoNodeName() string { return a.flaggedNodeName(hostnameClean()) }
 func (a *app) resolveNodeName() {
 	a.nodeName = stripFlagPrefix(a.nodeName)
 	if a.nodeForceAuto || a.nodeName == "" || a.nodeName == "sing-box" {
 		a.nodeName = hostnameClean()
 		a.nodeForceAuto = false
 	}
-	a.detectCountry()
-	if a.countryCode != "" {
-		a.genNodeName = flagEmoji(a.countryCode) + " " + a.nodeName
-	} else {
-		a.warnf("未能探测公网 IP 所在国家，节点名只用主机名部分：%s", a.nodeName)
-		a.genNodeName = a.nodeName
-	}
+	a.genNodeName = a.flaggedNodeName(a.nodeName)
 	a.genNodeEnc = urlEncodeFragment(a.genNodeName)
 }
