@@ -56,7 +56,7 @@ import (
 //     计数清零。固定隧道（域名非 trycloudflare.com）不自愈；cloudflared
 //     metrics 无响应（隧道被手动停/进程不在）时不自愈，避免违背 sb -a。
 
-const agentVersion = "sb-agent v2.0.34"
+const agentVersion = "sb-agent v2.0.35"
 
 // daemon 守护进程全部状态：flag 参数（paths 内嵌 configDir 与
 // 全部固定路径）+ 运行时缓存/限流/待办。单进程单实例，main 构造
@@ -750,15 +750,27 @@ func (s *tunnelHealthState) step(domain, metricsDomain string) {
 // 重签+同步全程持 state 锁，与 generate 落盘段、watcher 互斥
 // （守护只拿 state 锁、永不拿 CLI 锁，锁序恒 CLI->state 不死锁）；
 // sing-box 重启在锁外做，不堵 generate 落盘。
-func (d *daemon) renewCert200Checked() (bool, error) {
+func (d *daemon) renewCert200Checked() (renewed bool, err error) {
 	certPath := d.cert200File()
 	lock, err := acquireStateLock(d.paths)
 	if err != nil {
 		log.Printf("cert_200 检查失败（拿不到状态锁，下周期重试）：%v", err)
 		return false, err
 	}
-	renewed, sni, err := d.renewCert200Locked(certPath)
-	unlockFlock(lock)
+	// cert 失败不杀守护：ensureCert200 的 exitError 转 error，
+	// 调度器 10 分钟重试，订阅/ws/watcher 不陪葬。
+	defer func() {
+		unlockFlock(lock)
+		if r := recover(); r != nil {
+			if e, ok := r.(exitError); ok {
+				renewed, err = false, fmt.Errorf("cert 重签失败 %d，重试", e.code)
+				return
+			}
+			panic(r)
+		}
+	}()
+	var sni string
+	renewed, sni, err = d.renewCert200Locked(certPath)
 	if err != nil {
 		return renewed, err
 	}
