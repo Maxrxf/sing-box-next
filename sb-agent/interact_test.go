@@ -47,7 +47,7 @@ func TestRefactorIsArgoJSONAuth(t *testing.T) {
 		{`TunnelSecret TunnelID`, false},                                            // 无引号
 	}
 	for _, c := range cases {
-		a := &app{argoAuth: c.auth}
+		a := &app{settings: settings{argoAuth: c.auth}}
 		if got := a.isArgoJSONAuth(); got != c.want {
 			t.Errorf("isArgoJSONAuth(%q) = %v, want %v", c.auth, got, c.want)
 		}
