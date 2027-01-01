@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-const scriptVersion = "v7.4"
+const scriptVersion = "v7.5"
 const fallbackVersion = "1.14.11"
 const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
 const defaultAgentURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sb-agent-linux-{arch}"
