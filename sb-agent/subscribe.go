@@ -25,15 +25,6 @@ import (
 
 // ---------- 订阅服务 ----------
 
-var subscribeRoutes = map[string]struct {
-	file  func(paths) string
-	ctype string
-}{
-	"":         {paths.subB64File, "text/plain; charset=utf-8"},
-	"txt":      {paths.subTxtFile, "text/plain; charset=utf-8"},
-	"sing-box": {paths.clientConfigFile, "application/json; charset=utf-8"},
-}
-
 // newDaemon 构造守护实例：限流/并发槽/ws 反代在此初始化，
 // flag 参数由 main 随后绑定覆盖。ws 反代 Director 现读 d.wsOrigin
 // （flag 解析在构造之后，请求时取值与旧全局一致）。
@@ -157,12 +148,17 @@ func (d *daemon) serveSubscribe(w http.ResponseWriter, r *http.Request) bool {
 	} else if isSingBoxUA(r.UserAgent()) {
 		routeName = "sing-box"
 	}
-	route := subscribeRoutes[routeName]
+	srcFile, ctype := d.subB64File(), "text/plain; charset=utf-8"
+	switch routeName {
+	case "txt":
+		srcFile = d.subTxtFile()
+	case "sing-box":
+		srcFile, ctype = d.clientConfigFile(), "application/json; charset=utf-8"
+	}
 	host := d.dynamicHost(r)
 	// 按 Host 动态渲染：base64 需从明文链接现渲染再编码（文件里的 b64 是原 IP 版）
-	srcFile := route.file(d.paths)
 	if host != "" && routeName == "" {
-		srcFile = subscribeRoutes["txt"].file(d.paths)
+		srcFile = d.subTxtFile()
 	}
 	data, err := os.ReadFile(srcFile)
 	if err != nil {
@@ -180,7 +176,7 @@ func (d *daemon) serveSubscribe(w http.ResponseWriter, r *http.Request) bool {
 			data = d.renderSingBoxJSON(data, host)
 		}
 	}
-	w.Header().Set("Content-Type", route.ctype)
+	w.Header().Set("Content-Type", ctype)
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 	w.WriteHeader(http.StatusOK)
@@ -505,42 +501,55 @@ func notFound(w http.ResponseWriter, r *http.Request) {
 // ---------- ws/订阅分流 ----------
 
 // currentWSPath：从 config.json 找听 18081 的 ws 入站 path（5 秒缓存，
-// 配置重生成后自动跟随新 UUID path）。
+// 配置重生成后自动跟随新 UUID path）。锁只包缓存读写：刷新者先
+// 占位更新 wsPathAt 再解锁读文件/解析，并发请求在刷新期间直接
+// 返回旧缓存，不排队等 mutex+文件 IO（洪泛时每请求先抢锁曾把
+// 限流堵在锁后）；读文件超 5 秒出现第二刷新者时以占位时刻
+// 判新旧，旧刷新结果不覆盖新缓存。
 func (d *daemon) currentWSPath() string {
 	d.wsPathMu.Lock()
-	defer d.wsPathMu.Unlock()
+	cached := d.wsPathCached
 	if time.Since(d.wsPathAt) < 5*time.Second {
-		return d.wsPathCached
+		d.wsPathMu.Unlock()
+		return cached
 	}
-	d.wsPathAt = time.Now()
-	data, err := os.ReadFile(d.configFile())
-	if err != nil {
+	refreshAt := time.Now()
+	d.wsPathAt = refreshAt
+	d.wsPathMu.Unlock()
+	// p 默认保留旧缓存（读错/配置写一半瞬时损坏下周期再读）；
+	// 配置已删（卸载）或可读但已无 ws 入站（协议被删）清缓存。
+	p := cached
+	if data, err := os.ReadFile(d.configFile()); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			d.wsPathCached = "" // 配置已删（卸载）：旧 path 立即失效
+			p = ""
 		}
-		return d.wsPathCached
-	}
-	var conf struct {
-		Inbounds []struct {
-			ListenPort int `json:"listen_port"`
-			Transport  *struct {
-				Type string `json:"type"`
-				Path string `json:"path"`
-			} `json:"transport"`
-		} `json:"inbounds"`
-	}
-	if json.Unmarshal(data, &conf) != nil {
-		return d.wsPathCached // 配置写一半等瞬时损坏：保留旧值，下周期再读
-	}
-	for _, in := range conf.Inbounds {
-		if in.Transport != nil && in.Transport.Type == "ws" && in.ListenPort == argoOriginPort && in.Transport.Path != "" {
-			d.wsPathCached = in.Transport.Path
-			return d.wsPathCached
+	} else {
+		var conf struct {
+			Inbounds []struct {
+				ListenPort int `json:"listen_port"`
+				Transport  *struct {
+					Type string `json:"type"`
+					Path string `json:"path"`
+				} `json:"transport"`
+			} `json:"inbounds"`
+		}
+		if json.Unmarshal(data, &conf) == nil {
+			p = ""
+			for _, in := range conf.Inbounds {
+				if in.Transport != nil && in.Transport.Type == "ws" && in.ListenPort == argoOriginPort && in.Transport.Path != "" {
+					p = in.Transport.Path
+					break
+				}
+			}
 		}
 	}
-	// 配置可读但已无 ws 入站（协议被删）：清缓存，旧 path 不再反代
-	d.wsPathCached = ""
-	return d.wsPathCached
+	d.wsPathMu.Lock()
+	if d.wsPathAt.Equal(refreshAt) { // 期间无更新的刷新者才落缓存
+		d.wsPathCached = p
+	}
+	p = d.wsPathCached
+	d.wsPathMu.Unlock()
+	return p
 }
 
 // ws 转发缓冲池：ReverseProxy 默认每方向现分配 32KB，连接多时反复分配；
@@ -619,8 +628,11 @@ func isWSUpgrade(r *http.Request) bool {
 }
 
 func (d *daemon) dispatchHandler(w http.ResponseWriter, r *http.Request) {
-	if d.wsProxy {
-		if p := d.currentWSPath(); p != "" && r.URL.Path == p && isWSUpgrade(r) {
+	// 升级检查（纯 header）在前：非 ws 请求（订阅/404 洪泛主体）
+	// 不触碰 wsPath 缓存锁，直接进下面限流被 shed；真 ws 升级
+	// 才查 path 且不占限流令牌，语义与原顺序一致。
+	if d.wsProxy && isWSUpgrade(r) {
+		if p := d.currentWSPath(); p != "" && r.URL.Path == p {
 			select {
 			case d.wsSem <- struct{}{}:
 				defer func() { <-d.wsSem }()
@@ -1096,19 +1108,20 @@ var verifyMetricsPortOwner = func(port int) error {
 }
 
 // logPortOwnerReject metrics 属主拒绝日志限频：watcher 每 10 秒
-// 查一次，冒充/服务未起时不刷屏，同一端口 5 分钟最多一行。
+// 查一次（唯一调用方、端口固定），冒充/服务未起时不刷屏，
+// 5 分钟最多一行。
 var (
 	ownerRejectMu   sync.Mutex
-	ownerRejectLast = map[int]time.Time{}
+	ownerRejectLast time.Time
 )
 
-func logPortOwnerReject(port int, err error) {
+func logPortOwnerReject(err error) {
 	ownerRejectMu.Lock()
 	defer ownerRejectMu.Unlock()
-	if time.Since(ownerRejectLast[port]) < 5*time.Minute {
+	if time.Since(ownerRejectLast) < 5*time.Minute {
 		return
 	}
-	ownerRejectLast[port] = time.Now()
+	ownerRejectLast = time.Now()
 	log.Printf("临时域名未采信：%v", err)
 }
 
