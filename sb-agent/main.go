@@ -139,8 +139,8 @@ daemon:
 	// ws 转发与订阅渲染 2 核绰绰有余；用户已用环境变量设得更低时不抬高）。
 	// SetMemoryLimit 为软上限：ws 连接多、缓冲在用时运行时可超限，不会 OOM，
 	// 代价是堆接近上限时 GC 更勤。
-	debug.SetGCPercent(50)
-	debug.SetMemoryLimit(8 << 20)
+	debug.SetGCPercent(30)
+	debug.SetMemoryLimit(6 << 20)
 	if runtime.GOMAXPROCS(0) > 2 {
 		runtime.GOMAXPROCS(2)
 	}
