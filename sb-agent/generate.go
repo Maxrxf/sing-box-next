@@ -48,8 +48,23 @@ func (a *app) prepareRealityKeys() {
 	}
 }
 
+// genFatal 生成期致命错误统一收尾：errf -> fixf（fix 非空时，
+// 已格式化文本）-> RemoveAll(genTmp) -> Exit(1)，顺序与原各站点
+// 一致。只用于原本就是这四步的站点；RemoveAll 在 errf 之前或
+// 无 RemoveAll 的站点保持原样（保清理/输出顺序不变），
+// writeGeneratedOutputs 的 unlock fail 因先解锁同样保留。
+func (a *app) genFatal(fix, format string, args ...any) {
+	a.errf(format, args...)
+	if fix != "" {
+		a.fixf("%s", fix)
+	}
+	os.RemoveAll(a.genTmp)
+	os.Exit(1)
+}
+
 func (a *app) prepareCerts() {
-	if a.protosInclude("hysteria2") || a.protosInclude("tuic") || a.protosInclude("vless-ws-tls") || a.protosInclude("naive") {
+	// 只 hy2/tuic/naive 用自签证书（ws 走 Argo TLS，不需要）
+	if a.protosInclude("hysteria2") || a.protosInclude("tuic") || a.protosInclude("naive") {
 		a.genCert, a.genKey = a.ensureCert()
 		a.pinB64, a.pinHex = certPins(a.genCert)
 	}
@@ -333,16 +348,29 @@ func (a *app) commitStagedLocked(st *genStaging) error {
 	return nil
 }
 
+// printCheckOut 输出 sing-box check 原文到 errOut；alsoLog 时
+// 另追加 logFile（服务端失败记日志，客户端警告不记，与原行为一致）
+func (a *app) printCheckOut(out []byte, alsoLog bool) {
+	if len(out) == 0 {
+		return
+	}
+	fmt.Fprint(a.errOut, string(out))
+	if alsoLog {
+		if f, e := os.OpenFile(a.logFile, os.O_APPEND|os.O_WRONLY, 0o600); e == nil {
+			f.Write(out)
+			f.Close()
+		}
+	}
+}
+
 // checkGeneratedOutputs 落盘前在临时目录校验 server+client（事务化：
 // server check 不过不写 config/subscription/info/last-args，旧文件原样保留）。
 // 返回 client 是否分发；client check 不过只警告，仍分发。
 func (a *app) checkGeneratedOutputs() bool {
 	if !cmdOK(a.binPath, "version") {
 		a.verifySingboxBin()
-		a.errf("新配置无法验证：sing-box 二进制跑不起来，与配置内容无关；现有配置未改动")
-		a.fixf("重跑 install 修复二进制后重跑 generate-config（凭证沿用）；或 sb -v 更新 sing-box")
-		os.RemoveAll(a.genTmp)
-		os.Exit(1)
+		a.genFatal("重跑 install 修复二进制后重跑 generate-config（凭证沿用）；或 sb -v 更新 sing-box",
+			"新配置无法验证：sing-box 二进制跑不起来，与配置内容无关；现有配置未改动")
 	}
 	// check 用暂存路径副本：证书等副作用还在 stage 未提交，
 	// 真实 configDir 下全新安装尚无 cert，直接 check 会误报缺文件。
@@ -356,14 +384,10 @@ func (a *app) checkGeneratedOutputs() bool {
 		}
 	}
 	if out, ok := a.checkConfig(checkFile); !ok {
+		// errf 标题 -> check 输出 -> fixf/清理/退出：输出夹在中间，
+		// 不能套 genFatal（会把标题挪到输出后），保持原顺序手写尾段
 		a.errf("新服务端配置校验失败，sing-box check 输出：")
-		if len(out) > 0 {
-			fmt.Fprint(a.errOut, string(out))
-			if f, e := os.OpenFile(a.logFile, os.O_APPEND|os.O_WRONLY, 0o600); e == nil {
-				f.Write(out)
-				f.Close()
-			}
-		}
+		a.printCheckOut(out, true)
 		a.fixf("按上面 sing-box check 输出改参数（sb -d 对应项，如端口第 1 项/SNI 第 2 项），或恢复默认后重跑 generate-config；现有配置未改动，服务未中断")
 		os.RemoveAll(a.genTmp)
 		os.Exit(1)
@@ -381,9 +405,7 @@ func (a *app) checkGeneratedOutputs() bool {
 	}
 	if out, ok := a.checkConfig(clientTmp); !ok {
 		a.warnf("客户端配置校验未通过，仍分发新 sing-box.json；sing-box check 输出：")
-		if len(out) > 0 {
-			fmt.Fprint(a.errOut, string(out))
-		}
+		a.printCheckOut(out, false)
 		return true
 	}
 	a.logf("客户端配置校验通过（sing-box check）")
@@ -405,10 +427,8 @@ func (a *app) writeGeneratedOutputs() {
 	// 很短）；超时仍拿不到则中止且不写任何文件。
 	lock, err := tryFlockFile(filepath.Join(a.configDir, stateLockName), 30*time.Second)
 	if err != nil {
-		a.errf("拿不到状态锁 %s（守护 watcher/cert 同步/统计正占用或锁文件不可写）：%v，未落盘任何文件", stateLockName, err)
-		a.fixf("稍后重跑 generate-config；持续失败检查 %s 可写且无残留 sb 进程", a.configDir)
-		os.RemoveAll(a.genTmp)
-		os.Exit(1)
+		a.genFatal(fmt.Sprintf("稍后重跑 generate-config；持续失败检查 %s 可写且无残留 sb 进程", a.configDir),
+			"拿不到状态锁 %s（守护 watcher/cert 同步/统计正占用或锁文件不可写）：%v，未落盘任何文件", stateLockName, err)
 	}
 	fail := func(format string, args ...any) {
 		unlockFlock(lock)
@@ -467,7 +487,9 @@ func (a *app) writeGeneratedOutputs() {
 	genStage = nil
 	os.RemoveAll(a.genTmp)
 	// 副作用延后到校验+落盘后：日志轮转、清旧 hopping 重定向、开新协议防火墙
-	a.truncateLogsOnce()
+	for _, name := range logRotateFiles {
+		rotateLogFile(filepath.Join(a.configDir, name))
+	}
 	a.clearHoppingRedirect()
 	for i, proto := range a.protosArr {
 		if proto == "vless-ws-tls" && !a.wsEnabled {
@@ -478,11 +500,6 @@ func (a *app) writeGeneratedOutputs() {
 		}
 	}
 	a.logf("已生成 %d 个协议的配置，详情见 %s/sub/subscription-info.txt", len(a.protosArr), a.configDir)
-}
-func (a *app) truncateLogsOnce() {
-	for _, name := range logRotateFiles {
-		rotateLogFile(filepath.Join(a.configDir, name))
-	}
 }
 
 var realmIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
@@ -606,7 +623,26 @@ func (a *app) validateGenerateInputs() {
 	}
 }
 
+// generateConfig 生成编排三段（只搬代码拆分，顺序/Exit 语义不变）：
+// normalizeGenInputs 输入归一与校验 -> setupGenStage 暂存与
+// 证书/端口准备 -> buildGenParams 组 genParams -> generate ->
+// writeGeneratedOutputs（check+落盘事务）。
 func (a *app) generateConfig() {
+	a.normalizeGenInputs()
+	cdnPreferred := a.setupGenStage()
+	p := a.buildGenParams(cdnPreferred)
+	genErr := generate(p, a.genTmp)
+	if genErr != nil {
+		a.genFatal("检查参数后重跑 generate-config；agent 过旧可 sb update-agent 更新",
+			"配置生成失败：%v", genErr)
+	}
+	a.writeGeneratedOutputs()
+}
+
+// normalizeGenInputs generateConfig 第一段：损坏检查、默认值、
+// 协议/SNI/IP/UUID 归一与字段校验、混淆/realm/token/secret 内存准备
+// （check 通过前不落盘）。
+func (a *app) normalizeGenInputs() {
 	if a.configCorrupt {
 		a.errf("现有配置 %s 损坏（%s），已中止生成，未做任何改动", a.configFile(), a.configCorruptErr)
 		a.fixf("从 %s.bak.* 备份恢复后重跑；确认要全新安装（新凭证）请先卸载或 --fresh", a.configFile())
@@ -619,7 +655,7 @@ func (a *app) generateConfig() {
 		a.argo = "true"
 	}
 	protocolsStr := strOr(a.protocols, defaultProtocols())
-	a.genSNI = strOr(a.sni, "gateway.icloud.com")
+	a.genSNI = strOr(a.sni, defaultSNI)
 	a.sni = a.genSNI
 	a.parseCDN()
 	a.resolveServerIP()
@@ -675,6 +711,12 @@ func (a *app) generateConfig() {
 			a.fixf("释放该端口后重跑 generate-config，或 sb -d 第 11 项关闭流量统计")
 		}
 	}
+}
+
+// setupGenStage generateConfig 第二段：agent 就绪、genTmp/stage
+// 暂存、Argo/模板/密钥/证书在暂存侧准备、节点名/端口/ws 开关，
+// 返回 CDN 优选地址（空=不用优选）。
+func (a *app) setupGenStage() string {
 	a.resolveAgentMode()
 	a.requireAgent()
 	tmp, err := os.MkdirTemp("", "sing-box-gen-*")
@@ -685,15 +727,11 @@ func (a *app) generateConfig() {
 	a.genTmp = tmp
 	stage := filepath.Join(tmp, "stage")
 	if err := os.MkdirAll(stage, 0o700); err != nil {
-		a.errf("创建生成暂存目录失败：%v", err)
-		os.RemoveAll(a.genTmp)
-		os.Exit(1)
+		a.genFatal("", "创建生成暂存目录失败：%v", err)
 	}
 	if err := a.seedStaging(stage); err != nil {
-		a.errf("生成暂存失败：%v（现有配置与凭据未改动）", err)
-		a.fixf("确认 %s 下 cert/conf 可读后重跑 generate-config", a.configDir)
-		os.RemoveAll(a.genTmp)
-		os.Exit(1)
+		a.genFatal(fmt.Sprintf("确认 %s 下 cert/conf 可读后重跑 generate-config", a.configDir),
+			"生成暂存失败：%v（现有配置与凭据未改动）", err)
 	}
 	genStage = &genStaging{app: a, stageDir: stage}
 	// Argo 模式判定在暂存侧做：tunnel.json/tunnel.yml/.argo-token
@@ -728,9 +766,7 @@ func (a *app) generateConfig() {
 	}
 	a.resolveNodeName()
 	if hasControl(a.genNodeName) || len([]rune(a.genNodeName)) > 80 {
-		a.errf("节点名非法：含控制字符或过长")
-		os.RemoveAll(a.genTmp)
-		os.Exit(1)
+		a.genFatal("", "节点名非法：含控制字符或过长")
 	}
 	a.portsArr = nil
 	if a.ports != "" {
@@ -752,10 +788,8 @@ func (a *app) generateConfig() {
 	a.wsEnabled = a.argoEnabled
 	if a.protosInclude("vless-ws-tls") && !a.wsEnabled {
 		if len(a.protosArr) == 1 {
-			a.errf("只选了 vless-ws-tls 但没开 Argo：ws 只走 Argo 隧道")
-			a.fixf("sb -d 第 5 项开启 Argo，或 sb -r 改选 xtls-reality/anytls-reality")
-			os.RemoveAll(a.genTmp)
-			os.Exit(1)
+			a.genFatal("sb -d 第 5 项开启 Argo，或 sb -r 改选 xtls-reality/anytls-reality",
+				"只选了 vless-ws-tls 但没开 Argo：ws 只走 Argo 隧道")
 		}
 		a.warnf("vless-ws-tls 未开 Argo，已跳过（ws 只走 Argo 隧道；直连请用 xtls-reality/anytls-reality）")
 	}
@@ -767,6 +801,12 @@ func (a *app) generateConfig() {
 			cdnPreferred = cdnDomains[0]
 		}
 	}
+	return cdnPreferred
+}
+
+// buildGenParams generateConfig 第三段：组 genParams（WARP 注册、
+// 证书内容、各协议端口/ShortID、info 状态），进程内调 gen 核心。
+func (a *app) buildGenParams(cdnPreferred string) *genParams {
 	// 组 genParams（进程内调 gen 核心）
 	p := &genParams{
 		UUID: a.genUUID, SNI: a.genSNI, ServerIP: a.genServerIP,
@@ -787,10 +827,8 @@ func (a *app) generateConfig() {
 	if a.warp == "true" {
 		w, err := a.ensureWarp()
 		if err != nil {
-			a.errf("WARP 注册失败：%v", err)
-			a.fixf("检查外网后重跑 generate-config；或 --warp false 关闭 WARP 出站")
-			os.RemoveAll(a.genTmp)
-			os.Exit(1)
+			a.genFatal("检查外网后重跑 generate-config；或 --warp false 关闭 WARP 出站",
+				"WARP 注册失败：%v", err)
 		}
 		p.Warp = w
 	}
@@ -837,12 +875,5 @@ func (a *app) generateConfig() {
 		SubscribeArgo: a.subscribeArgo == "true", WarpEnabled: a.warp == "true",
 		AlpineNote: alpineNote,
 	}
-	genErr := generate(p, a.genTmp)
-	if genErr != nil {
-		a.errf("配置生成失败：%v", genErr)
-		a.fixf("检查参数后重跑 generate-config；agent 过旧可 sb update-agent 更新")
-		os.RemoveAll(a.genTmp)
-		os.Exit(1)
-	}
-	a.writeGeneratedOutputs()
+	return p
 }
