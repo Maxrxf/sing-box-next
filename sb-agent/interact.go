@@ -23,7 +23,7 @@ func (a *app) printUsage() {
   bash %s install [参数]  非交互安装，如 --protocols b,c,d --ports 443,443,8443（空位=默认 CF 端口）
   sb                      主菜单（安装后可用）
   sb -n 节点  sb -d 改参数  sb -r 增删协议  sb -s 启停 sing-box
-  sb -a 启停 Argo  sb -t 流量统计（sb -t reset 重置）  sb -v 更新 sing-box  sb update-agent 更新 agent  sb -u 卸载  sb -l 极速安装
+  sb -n 节点（--full 明细）  sb -a 启停 Argo  sb -t 流量统计（sb -t reset 重置）  sb -v 更新 sing-box  sb update-agent 更新 agent  sb -u 卸载  sb -l 极速安装
   bash %s generate-config | port-map | update | update-agent | uninstall | status | --cdn-list
 节点名默认自动生成「IP 国旗 emoji + 主机名」，手动指定加 --node-name <名字>
 完整客户端配置生成到 %s/sub/sing-box.json（外部模板+出站注入），换模板加 --client-template <URL|本地路径>
@@ -119,6 +119,13 @@ func (a *app) parseArgs(args []string) (string, string) {
 		cmd = "uninstall"
 	}
 	statsAction := ""
+	if cmd == "nodes" {
+		for _, x := range rest {
+			if x == "--full" {
+				a.nodesFull = true
+			}
+		}
+	}
 	if cmd == "stats" && len(rest) > 0 && rest[0] == "reset" {
 		statsAction = "reset"
 		rest = rest[1:]
@@ -245,6 +252,8 @@ func (a *app) parseArgs(args []string) (string, string) {
 			i++
 		case arg == "--force-config":
 			a.forceConfig = true
+		case arg == "--full":
+			a.nodesFull = true
 		case arg == "-f" || arg == "--config-file":
 			a.errf("-f 配置文件安装方式已移除，请用主菜单、setup 向导或命令行参数")
 			os.Exit(1)
@@ -358,17 +367,38 @@ func (a *app) showNodes() int {
 		}
 		a.println("")
 	}
-	if data, err := os.ReadFile(infoFile); err == nil {
+	if a.nodesFull {
+		if data, err := os.ReadFile(infoFile); err == nil {
+			fmt.Fprint(a.out, string(data))
+		}
+		if data, err := os.ReadFile(filepath.Join(a.configDir, "sub/subscription.b64")); err == nil {
+			a.println("")
+			a.println("订阅 base64（贴给客户端导入）：")
+			a.println(string(data))
+		}
+		if _, err := os.Stat(filepath.Join(a.configDir, "sub/sing-box.json")); err == nil {
+			a.println("")
+			a.printf("完整客户端配置：%s/sub/sing-box.json（外部模板 + 出站注入，含凭据，勿外传）\n", a.configDir)
+		}
+		return 0
+	}
+	// 默认精简：关键参数一行 + 协议链接；参数明细在 subscription-info，sb -n --full 全量显示
+	if a.protocols != "" {
+		a.printf("协议：%s\n", a.protocols)
+	}
+	a.printf("端口：%s | SNI：%s | 节点名：%s\n", a.portsLabel(), strOr(a.sni, "gateway.icloud.com"), strOr(a.nodeName, "自动（国旗+主机名）"))
+	a.println("")
+	a.println("链接：")
+	if data, err := os.ReadFile(txtFile); err == nil {
 		fmt.Fprint(a.out, string(data))
+		if !strings.HasSuffix(string(data), "\n") {
+			a.println("")
+		}
 	}
-	if data, err := os.ReadFile(filepath.Join(a.configDir, "sub/subscription.b64")); err == nil {
-		a.println("")
-		a.println("订阅 base64（贴给客户端导入）：")
-		a.println(string(data))
-	}
+	a.println("")
+	a.printf("参数明细：%s（sb -n --full 全量显示，含 base64 与伪装说明）\n", infoFile)
 	if _, err := os.Stat(filepath.Join(a.configDir, "sub/sing-box.json")); err == nil {
-		a.println("")
-		a.printf("完整客户端配置：%s/sub/sing-box.json（外部模板 + 出站注入，含凭据，勿外传）\n", a.configDir)
+		a.printf("完整客户端配置：%s/sub/sing-box.json（含凭据，勿外传）\n", a.configDir)
 	}
 	return 0
 }
@@ -403,6 +433,7 @@ func (a *app) argoGuideSelect() bool {
 	a.printf("     需在 Cloudflare 面板把固定域名 ingress 路由指向 http://127.0.0.1:%d（sb-agent 分流口）\n", agentPort)
 	a.println("  3. 临时隧道（兜底：零配置，trycloudflare 随机域名，重启会变，守护自动刷新链接）")
 	a.println("  4. 关闭 Argo（ws 与订阅无隧道）")
+	a.dangerf("选 4 关闭后 vless-ws-tls 节点与订阅链接同时不可达，直连协议不受影响；可 sb -d 第 5 项重新开启")
 	validator := func(s string) bool { return s >= "1" && s <= "4" && len(s) == 1 }
 	if !a.askInput(fmt.Sprintf("请选择 [%s]: ", def), def, validator) {
 		return false
@@ -635,7 +666,8 @@ func (a *app) changeParams() int {
 			a.hy2RealmID = inputVal
 		}
 	case "11":
-		a.println(" 1. 开启流量统计 2. 关闭 3. 重置统计基线（不清配置，只清累计）")
+		a.println(" 1. 开启流量统计 2. 关闭 3. 重置统计基线")
+		a.dangerf("关闭后 clash_api 统计段移除、累计不再增长；重置只清累计不清配置，历史用量不可恢复")
 		if !a.askInput("选择 [1]: ", "1", v123) {
 			return 0
 		}
@@ -668,7 +700,8 @@ func (a *app) changeParams() int {
 			a.autoUpdate = "false"
 		}
 	case "10":
-		a.println(" 1. 开启订阅 Argo 访问 2. 关闭 3. 重置订阅 token（旧链接立即失效）")
+		a.println(" 1. 开启订阅 Argo 访问 2. 关闭 3. 重置订阅 token")
+		a.dangerf("关闭后订阅链接不可达（本地订阅文件保留）；重置 token 后旧订阅链接立即失效，所有客户端需换新链接")
 		if !a.askInput("选择 [1]: ", "1", v123) {
 			return 0
 		}
@@ -790,6 +823,7 @@ func (a *app) toggleService(svc, label string) int {
 				}
 			}
 			a.println("Argo 已停止（sb-agent 保持运行，统计/本地订阅不受影响）")
+			a.dangerf("停止期间 vless-ws-tls 与订阅链接不可达，直连协议不受影响；sb -a 可重新启动")
 		} else {
 			if alpine {
 				if a.serviceConfigured("agent") {
@@ -1336,6 +1370,7 @@ func (a *app) doInstall() {
 	a.infof("安装 sing-box 最新稳定版 v%s", version)
 	if !a.installSingbox(version) {
 		a.errf("sing-box v%s 安装失败，已中止（现有配置未改动）", version)
+		a.fixf("检查网络/磁盘空间后重跑 install")
 		os.Exit(1)
 	}
 	a.setupSystemd()
@@ -1424,12 +1459,14 @@ func (a *app) doUpdate() int {
 				a.logf("已回退到 sing-box 稳定版 v%s", a.installedVersion())
 			} else {
 				restoreBak("回退稳定版也失败，已恢复更新前的二进制 v%s")
-				a.errf("sing-box 更新失败且回退失败，请检查网络后重跑 sb -v")
+				a.errf("sing-box 更新失败且回退失败")
+				a.fixf("检查网络后重跑 sb -v；仍失败可重跑 install 修复二进制")
 				return 1
 			}
 		} else {
 			restoreBak("已恢复更新前的二进制 v%s")
-			a.errf("sing-box 更新到 v%s 失败，请检查网络后重跑 sb -v", latest)
+			a.errf("sing-box 更新到 v%s 失败", latest)
+			a.fixf("检查网络后重跑 sb -v")
 			return 1
 		}
 		if bak != "" {
@@ -1458,7 +1495,8 @@ func (a *app) doUpdate() int {
 func (a *app) doUninstall() {
 	a.checkRoot()
 	a.detectOS()
-	ans, _ := a.readLine("确认卸载 sing-box？将完全清除配置、凭证和参数 [y/N] ")
+	a.dangerf("卸载将停止全部服务并完全清除 %s（配置、凭证、订阅 token、流量统计、证书），恢复 sysctl/防火墙；重装为全新凭证，旧节点与订阅链接全部失效，不可恢复", a.configDir)
+	ans, _ := a.readLine("确认卸载 sing-box？[y/N] ")
 	if ans != "y" && ans != "Y" {
 		a.infof("已取消")
 		os.Exit(0)
