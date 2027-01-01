@@ -63,6 +63,9 @@ func (g *genOut) assembleServerConfig() error {
 	if len(exp) > 0 {
 		root = append(root, jPair{"experimental", exp})
 	}
+	if !lintConfigSemantics(root, false) {
+		return fmt.Errorf("服务端配置语义 lint 失败（重复 tag 或 detour 引用非法）")
+	}
 	return writeFileAtomicSys(filepath.Join(g.dir, "config.json"), marshalOrdered(root), 0o600)
 }
 
@@ -243,7 +246,165 @@ func parseValidTemplate(data []byte) jObj {
 	if !hasOutbound || !hasNode {
 		return nil
 	}
+	if !lintConfigSemantics(obj, true) {
+		return nil
+	}
 	return obj
+}
+
+// lintConfigSemantics sing-box check 查不出的启动 FATAL 语义 lint：
+// 各集合内 tag 重复、detour/download_detour 引用不存在的
+// outbound/endpoint、自引用 detour、detour 指向空 direct 出站
+// （1.14.13 启动 FATAL，check 不报）。template=true 时 detour 可
+// 指向待注入节点（tag=节点名-协议后缀，合并后精确复检）；
+// http_clients/dns 等集合 tag 与 outbound 同名合法（不同命名空间，
+// 内嵌模板 http_clients "Manual" 即与 selector 同名），只查集合内。
+func lintConfigSemantics(obj jObj, template bool) bool {
+	arrOf := func(o jObj, key string) ([]any, bool) {
+		v, ok := o.get(key)
+		if !ok {
+			return nil, true
+		}
+		arr, ok := v.([]any)
+		return arr, ok
+	}
+	targets := map[string]jObj{} // outbound+endpoint 共用命名空间
+	collect := func(arr []any, seen map[string]bool, isTarget bool) bool {
+		for _, e := range arr {
+			if s, ok := e.(string); ok {
+				if template && s == "<OUTBOUND_REPLACE>" {
+					continue
+				}
+				return false
+			}
+			o, ok := e.(jObj)
+			if !ok {
+				return false
+			}
+			tag, _ := o.get("tag")
+			name, _ := tag.(string)
+			if name == "" {
+				continue // 无 tag 条目不参与引用/去重
+			}
+			if seen[name] {
+				return false
+			}
+			seen[name] = true
+			if isTarget {
+				if d, ok := o.get("detour"); ok && d == name {
+					return false // 自引用 detour
+				}
+				targets[name] = o
+			}
+		}
+		return true
+	}
+	targetSeen := map[string]bool{} // outbounds/endpoints 跨集合同名也冲突
+	for _, key := range []string{"outbounds", "endpoints"} {
+		arr, ok := arrOf(obj, key)
+		if !ok || !collect(arr, targetSeen, true) {
+			return false
+		}
+	}
+	for _, key := range []string{"inbounds", "http_clients"} {
+		arr, ok := arrOf(obj, key)
+		if !ok || !collect(arr, map[string]bool{}, false) {
+			return false
+		}
+	}
+	if dns, ok := obj.get("dns"); ok {
+		if dnsObj, ok := dns.(jObj); ok {
+			arr, ok := arrOf(dnsObj, "servers")
+			if !ok || !collect(arr, map[string]bool{}, false) {
+				return false
+			}
+		}
+	}
+	if route, ok := obj.get("route"); ok {
+		if routeObj, ok := route.(jObj); ok {
+			arr, ok := arrOf(routeObj, "rule_set")
+			if !ok {
+				return false
+			}
+			seen := map[string]bool{}
+			for _, e := range arr {
+				o, ok := e.(jObj)
+				if !ok {
+					return false
+				}
+				tag, _ := o.get("tag")
+				var names []string
+				switch t := tag.(type) {
+				case string:
+					names = []string{t}
+				case []any: // tag 数组一次定义多个规则集
+					for _, v := range t {
+						s, ok := v.(string)
+						if !ok {
+							return false
+						}
+						names = append(names, s)
+					}
+				}
+				for _, name := range names {
+					if name == "" || seen[name] {
+						return false
+					}
+					seen[name] = true
+				}
+			}
+		}
+	}
+	var walk func(v any) bool
+	walk = func(v any) bool {
+		switch t := v.(type) {
+		case jObj:
+			for _, p := range t {
+				if p.k == "detour" || p.k == "download_detour" {
+					s, ok := p.v.(string)
+					if !ok || s == "" {
+						return false
+					}
+					tgt, ok := targets[s]
+					if !ok {
+						if template && isNodeTagCandidate(s) {
+							continue
+						}
+						return false
+					}
+					if typ, _ := tgt.get("type"); typ == "direct" && len(tgt) <= 2 {
+						return false // detour 到空 direct：启动 FATAL
+					}
+					continue
+				}
+				if !walk(p.v) {
+					return false
+				}
+			}
+		case []any:
+			for _, e := range t {
+				if !walk(e) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return walk(obj)
+}
+
+// isNodeTagCandidate 模板 detour 指向待注入节点 tag 的形态
+// （节点名-协议名，naive 为 -naive-http2/-naive-quic）。
+func isNodeTagCandidate(s string) bool {
+	if strings.HasSuffix(s, "-naive-http2") || strings.HasSuffix(s, "-naive-quic") {
+		return true
+	}
+	for _, d := range protoDefs {
+		if strings.HasSuffix(s, "-"+d.name) {
+			return true
+		}
+	}
+	return false
 }
 
 // 内嵌兜底模板：Maxrxf/client_template 原文（拉取失败时用；含 http_clients、无 block 出站，1.14 check 通过）。
@@ -392,6 +553,11 @@ func (g *genOut) mergeClientConfig() error {
 	outs, _ := obj.get("outbounds")
 	if arr, ok := outs.([]any); !ok || len(arr) == 0 {
 		return fmt.Errorf("合并后 outbounds 为空")
+	}
+	// 合并后精确复检：模板 tag 与注入节点同名、detour 指向
+	// 不存在的节点 tag 都在此拦下，不分发启动即 FATAL 的配置。
+	if !lintConfigSemantics(obj, false) {
+		return fmt.Errorf("客户端配置语义 lint 失败（重复 tag 或 detour 引用不存在）")
 	}
 	return writeFileAtomicSys(filepath.Join(g.dir, "sing-box.json"), marshalOrdered(obj), 0o600)
 }
