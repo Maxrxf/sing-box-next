@@ -181,8 +181,17 @@ func apiTags(body string) []string {
 	}
 }
 
+func httpGetMirrors(url string) string {
+	body := ""
+	fetchViaMirrors(url, 15*time.Second, 1<<20, func(u string, b []byte) (bool, error) {
+		body = string(b)
+		return body != "", nil
+	})
+	return body
+}
+
 func (a *app) atomVersions(stableOnly bool) []string {
-	body := a.httpGet("https://github.com/SagerNet/sing-box/releases.atom", 10*time.Second)
+	body := httpGetMirrors("https://github.com/SagerNet/sing-box/releases.atom")
 	var out []string
 	for _, v := range atomTags(body) {
 		if validVersionParts(v, 3, !stableOnly) {
@@ -198,14 +207,14 @@ func (a *app) latestVersion(stableOnly bool) string {
 		return v
 	}
 	if stableOnly {
-		body := a.httpGet("https://api.github.com/repos/SagerNet/sing-box/releases/latest", 15*time.Second)
+		body := httpGetMirrors("https://api.github.com/repos/SagerNet/sing-box/releases/latest")
 		if tags := apiTags(body); len(tags) > 0 && validVersionParts(tags[0], 3, false) {
 			return tags[0]
 		}
 		a.warnf("atom 和 API 都抓不到最新稳定版，用 fallback：v%s", fallbackVersion)
 		return fallbackVersion
 	}
-	body := a.httpGet("https://api.github.com/repos/SagerNet/sing-box/releases?per_page=20", 15*time.Second)
+	body := httpGetMirrors("https://api.github.com/repos/SagerNet/sing-box/releases?per_page=20")
 	var out []string
 	for _, v := range apiTags(body) {
 		if validVersionParts(v, 3, true) {
@@ -268,28 +277,25 @@ func githubAssetDigest(repo, tag, asset string) string {
 		api = githubAPIBase + "/repos/" + repo + "/releases/latest"
 	}
 	digest := ""
-	client := secureHTTPClient(15 * time.Second)
-	if resp, err := client.Get(api); err == nil {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		resp.Body.Close()
-		if resp.StatusCode == 200 {
-			var rel struct {
-				Assets []struct {
-					Name   string `json:"name"`
-					Digest string `json:"digest"`
-				} `json:"assets"`
-			}
-			if json.Unmarshal(body, &rel) == nil {
-				for _, as := range rel.Assets {
-					if as.Name == asset {
-						if d := strings.TrimPrefix(as.Digest, "sha256:"); isSHA256Hex(d) {
-							digest = strings.ToLower(d)
-						}
-					}
+	fetchViaMirrors(api, 15*time.Second, 4<<20, func(u string, body []byte) (bool, error) {
+		var rel struct {
+			Assets []struct {
+				Name   string `json:"name"`
+				Digest string `json:"digest"`
+			} `json:"assets"`
+		}
+		if json.Unmarshal(body, &rel) != nil {
+			return false, nil
+		}
+		for _, as := range rel.Assets {
+			if as.Name == asset {
+				if d := strings.TrimPrefix(as.Digest, "sha256:"); isSHA256Hex(d) {
+					digest = strings.ToLower(d)
 				}
 			}
 		}
-	}
+		return digest != "", nil
+	})
 	if digest != "" {
 		assetDigestCacheMu.Lock()
 		assetDigestCache[key] = digest
@@ -692,7 +698,8 @@ func mirrorURLs(rawURL string) []string {
 		return urls
 	}
 	if strings.HasPrefix(rawURL, "https://github.com/") ||
-		strings.HasPrefix(rawURL, "https://raw.githubusercontent.com/") {
+		strings.HasPrefix(rawURL, "https://raw.githubusercontent.com/") ||
+		strings.HasPrefix(rawURL, "https://api.github.com/") {
 		urls = append(urls, strings.TrimSuffix(mirror, "/")+"/"+rawURL)
 	}
 	return urls
