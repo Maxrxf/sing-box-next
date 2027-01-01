@@ -8,17 +8,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 )
 
 // 订阅服务：/<token>/sub 按 UA 分格式、Host 动态渲染、ws/订阅分流与限流。
@@ -53,7 +53,7 @@ func newDaemon() *daemon {
 		},
 		FlushInterval: -1, // 立即 flush，ws 帧不攒批
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			log.Printf("ws proxy: %v", err) // 不记 path（含 UUID）
+			daemonLogf("ws proxy: %v", err) // 不记 path（含 UUID）
 			http.Error(w, "bad gateway", http.StatusBadGateway)
 		},
 	}
@@ -190,7 +190,7 @@ func (d *daemon) serveSubscribe(w http.ResponseWriter, r *http.Request) bool {
 
 // validHostname 等价原正则 ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$
 // （输入已小写）：每段非空、首尾字母数字、中间可含连字符。
-// 手工扫描替代正则+ParseIP（动态订阅每请求调用）。
+// 手工扫描替代正则+IP 解析（动态订阅每请求调用）。
 func validHostname(h string) bool {
 	if h == "" || len(h) > 253 {
 		return false
@@ -235,12 +235,12 @@ func requestHost(r *http.Request) string {
 			break
 		}
 	}
-	// IP 形态才走 ParseIP（其分配 IP 切片）：含 ':' 必为 IPv6
-	// 候选；纯数字点分走 validHostname 也能过（与原逻辑一致，
-	// 原 ParseIP 成功返回 h、失败落到主机名校验，点分数字
-	// 主机名同样合法），结果不变。
+	// IP 形态才走 parseIP：含 ':' 必为 IPv6 候选；纯数字
+	// 点分走 validHostname 也能过（与原逻辑一致，原解析成功
+	// 返回 h、失败落到主机名校验，点分数字主机名同样合法），
+	// 结果不变。
 	if strings.Contains(h, ":") {
-		if net.ParseIP(h) != nil {
+		if _, ok := parseIP(h); ok {
 			return h
 		}
 		return ""
@@ -257,8 +257,8 @@ func isLoopbackHost(host string) bool {
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && (ip.IsLoopback() || ip.IsUnspecified())
+	ip, ok := parseIP(host)
+	return ok && (ip.Unmap().IsLoopback() || ip.Unmap().IsUnspecified())
 }
 
 // dynamicHost：需要按 Host 渲染时返回目标地址，否则空。
@@ -725,9 +725,9 @@ func (d *daemon) loadStatsStateEx() (*statsState, bool, error) {
 			backup += "-" + time.Now().Format("20060102150405")
 		}
 		if rerr := os.Rename(d.statsStateFile(), backup); rerr != nil {
-			log.Printf("流量统计状态损坏（%v）且备份失败（%v），将从零累计", err, rerr)
+			daemonLogf("流量统计状态损坏（%v）且备份失败（%v），将从零累计", err, rerr)
 		} else {
-			log.Printf("流量统计状态损坏（%v），已备份到 %s 并从零累计", err, backup)
+			daemonLogf("流量统计状态损坏（%v），已备份到 %s 并从零累计", err, backup)
 		}
 		return newStatsState(), true, nil
 	}
@@ -854,8 +854,13 @@ func procAddrRelevant(addr []byte) bool {
 			buf[w+i] = byte(v)
 		}
 	}
-	ip := net.IP(buf[:n])
-	return ip.IsLoopback() || ip.IsUnspecified()
+	var ip netip.Addr
+	if n == 4 {
+		ip = netip.AddrFrom4([4]byte(buf[:4]))
+	} else {
+		ip = netip.AddrFrom16(buf)
+	}
+	return ip.Unmap().IsLoopback() || ip.Unmap().IsUnspecified()
 }
 
 // parseListenSockets 解析 /proc/net/tcp{,6} 内容，取指定端口的
@@ -1009,15 +1014,6 @@ func readDirNames(dir string) ([]string, error) {
 // 返回 (是否有监听, 错误)：无监听时 listener=false 且 err 非空
 // （fail-closed 的一部分）；调用方做纯警告预检时可据 listener
 // 区分"服务还没起"与"被冒充"。
-func containsString(list []string, s string) bool {
-	for _, v := range list {
-		if v == s {
-			return true
-		}
-	}
-	return false
-}
-
 func checkPortOwner(port int, wantBase string) (bool, error) {
 	var socks []listenSocket
 	readAny := false
@@ -1042,7 +1038,7 @@ func checkPortOwner(port int, wantBase string) (bool, error) {
 		if sock.uid != 0 {
 			return true, fmt.Errorf("127.0.0.1:%d 监听 socket uid=%d 而非 0，拒绝信任该端口（可能被其他进程抢占）", port, sock.uid)
 		}
-		if !containsString(want, sock.inode) {
+		if !slices.Contains(want, sock.inode) {
 			want = append(want, sock.inode)
 		}
 	}
@@ -1078,7 +1074,7 @@ func checkPortOwner(port int, wantBase string) (bool, error) {
 				continue
 			}
 			inode := strings.TrimSuffix(strings.TrimPrefix(target, "socket:["), "]")
-			if !containsString(want, inode) || containsString(matched, inode) {
+			if !slices.Contains(want, inode) || slices.Contains(matched, inode) {
 				continue
 			}
 			if !euidChecked {
@@ -1122,7 +1118,7 @@ func logPortOwnerReject(err error) {
 		return
 	}
 	ownerRejectLast = time.Now()
-	log.Printf("临时域名未采信：%v", err)
+	daemonLogf("临时域名未采信：%v", err)
 }
 
 func fetchConnections(port int, secret string) (*clashConnections, error) {
@@ -1175,7 +1171,20 @@ func validateConnections(data *clashConnections) error {
 	return nil
 }
 
-// isASCIISpace unicode.IsSpace 的 ASCII 子集（'\t'..'\r' 与 ' '）。
+// isSpaceRune unicode.IsSpace 精确等价（Latin-1 空白 + Unicode
+// 空白表），手工判定免直引 unicode 包。
+func isSpaceRune(r rune) bool {
+	if r <= 0xff {
+		return r == '\t' || r == '\n' || r == '\v' || r == '\f' || r == '\r' || r == ' ' || r == 0x85 || r == 0xa0
+	}
+	switch r {
+	case 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000:
+		return true
+	}
+	return r >= 0x2000 && r <= 0x200a
+}
+
+// isASCIISpace isSpaceRune 的 ASCII 子集（'\t'..'\r' 与 ' '）。
 func isASCIISpace(c byte) bool {
 	return c == ' ' || (c >= '\t' && c <= '\r')
 }
@@ -1188,10 +1197,10 @@ func connTag(typ string) string {
 	}
 	// 等价 strings.Fields(typ)[0]，但不分配（每连接每采样调用）。
 	// ASCII 快路径手工扫描：std=-l 构建下 TrimLeftFunc/IndexFunc
-	// 传 unicode.IsSpace 函数值无法去虚化，实测 sampleStats
+	// 传 isSpaceRune 函数值无法去虚化，实测 sampleStats
 	// 慢近一倍（15µs vs 8µs/50 连接）；clash_api type 恒 ASCII。
 	// 扫描中遇非 ASCII 字节（可能是 NBSP 等 unicode 空白）回退
-	// 原 unicode 逻辑，语义逐字等价。
+	// 原 unicode 空白逻辑，语义逐字等价。
 	i := 0
 	for i < len(typ) && isASCIISpace(typ[i]) {
 		i++
@@ -1201,8 +1210,8 @@ func connTag(typ string) string {
 		j++
 	}
 	if j < len(typ) && typ[j] >= 0x80 {
-		typ = strings.TrimLeftFunc(typ, unicode.IsSpace)
-		if k := strings.IndexFunc(typ, unicode.IsSpace); k >= 0 {
+		typ = strings.TrimLeftFunc(typ, isSpaceRune)
+		if k := strings.IndexFunc(typ, isSpaceRune); k >= 0 {
 			typ = typ[:k]
 		}
 	} else {
