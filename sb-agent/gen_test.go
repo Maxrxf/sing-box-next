@@ -13,11 +13,11 @@ func testParams() genParams {
 		Protocols: []genProto{
 			{Name: "xtls-reality", Port: 443, LinkPort: 59876, ShortID: "aaaa1111", Enabled: true},
 			{Name: "hysteria2", Port: 443, LinkPort: 59876, ShortID: "bbbb2222", Enabled: true},
-			{Name: "tuic", Port: 8443, LinkPort: 59877, ShortID: "cccc3333", Enabled: true},
-			{Name: "vless-ws-tls", Port: 2096, LinkPort: 2096, ShortID: "dddd4444", Enabled: true},
 			{Name: "anytls-reality", Port: 8443, LinkPort: 59877, ShortID: "eeee5555", Enabled: true},
-			{Name: "naive", Port: 2083, LinkPort: 59878, ShortID: "ffff6666", Enabled: true},
-			{Name: "snell", Port: 2053, LinkPort: 59879, ShortID: "1111aaaa", Enabled: true},
+			{Name: "tuic", Port: 8443, LinkPort: 59877, ShortID: "cccc3333", Enabled: true},
+			{Name: "naive", Port: 2053, LinkPort: 59878, ShortID: "ffff6666", Enabled: true},
+			{Name: "snell", Port: 2083, LinkPort: 59879, ShortID: "1111aaaa", Enabled: true},
+			{Name: "vless-ws-tls", Port: 2096, LinkPort: 2096, ShortID: "dddd4444", Enabled: true},
 		},
 		UUID: "11111111-2222-3333-4444-555555555555", SNI: "gateway.icloud.com", ServerIP: "1.2.3.4",
 		NodeName: "🇺🇸testhost", NodeNameEnc: "%F0%9F%87%BA%F0%9F%87%B8testhost",
@@ -95,7 +95,7 @@ func TestGenVariants(t *testing.T) {
 	p := testParams()
 	p.Hy2Obfs = "none"
 	p.PinB64, p.PinHex = "", ""
-	p.Protocols[3].Enabled = false // ws 只走 Argo，关 Argo 即跳过
+	p.Protocols[6].Enabled = false // ws 只走 Argo，关 Argo 即跳过
 	out := runGenParams(t, p)
 	links, _ := os.ReadFile(filepath.Join(out, "links.txt"))
 	for _, want := range []string{"insecure=1", "allow_insecure=1"} {
@@ -117,7 +117,7 @@ func TestGenVariants(t *testing.T) {
 		t.Errorf("realm outbound should not have server: %v", hy2)
 	}
 	// disabled ws skipped
-	p.Protocols[3].Enabled = false
+	p.Protocols[6].Enabled = false
 	out = runGenParams(t, p)
 	cfg := readJSON(t, filepath.Join(out, "config.json"))
 	if inbounds, _ := cfg["inbounds"].([]any); len(inbounds) != 6 {
