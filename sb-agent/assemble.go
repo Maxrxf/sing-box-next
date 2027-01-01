@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -900,7 +900,7 @@ func toOrderedDepth(v any, depth int) any {
 		for k := range t {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		obj := make(jObj, 0, len(t))
 		for _, k := range keys {
 			obj = append(obj, jPair{k, toOrderedDepth(t[k], depth+1)})
