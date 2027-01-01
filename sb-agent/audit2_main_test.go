@@ -22,9 +22,10 @@ import (
 
 func stubOwnerCheck(t *testing.T) {
 	t.Helper()
-	old := verifyStatsPortOwner
+	oldStats, oldMetrics := verifyStatsPortOwner, verifyMetricsPortOwner
 	verifyStatsPortOwner = func(port int) error { return nil }
-	t.Cleanup(func() { verifyStatsPortOwner = old })
+	verifyMetricsPortOwner = func(port int) error { return nil }
+	t.Cleanup(func() { verifyStatsPortOwner, verifyMetricsPortOwner = oldStats, oldMetrics })
 }
 
 func serverPort(t *testing.T, srv *httptest.Server) int {
@@ -65,6 +66,7 @@ func TestValidTempDomainStrict(t *testing.T) {
 }
 
 func TestFetchTempDomainStrict(t *testing.T) {
+	stubOwnerCheck(t) // 属主判定另有专测，这里只测域名形态
 	body := ""
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, body)
@@ -117,14 +119,20 @@ func TestFetchConnectionsLimitAndValidate(t *testing.T) {
 	}
 }
 
-// 端口属主核对：本测试进程冒充监听者，能查到属主时应拒绝；
-// 查不到（/proc 不可见等）放行是设计内的纵深防御降级。
+// 端口属主核对 fail-closed：本测试进程冒充监听者（basename 不是
+// sing-box/cloudflared），统计与 metrics 都必须拒绝；无监听同样拒绝。
 func TestVerifyStatsPortOwnerImpostor(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer srv.Close()
-	if err := verifyStatsPortOwner(serverPort(t, srv)); err != nil &&
-		!strings.Contains(err.Error(), "sing-box") {
-		t.Errorf("owner check error = %v", err)
+	port := serverPort(t, srv)
+	if err := verifyStatsPortOwner(port); err == nil {
+		t.Error("impostor stats owner should be rejected (fail-closed)")
+	}
+	if err := verifyMetricsPortOwner(port); err == nil {
+		t.Error("impostor metrics owner should be rejected (fail-closed)")
+	}
+	if got := fetchTempDomainFrom(port); got != "" {
+		t.Errorf("impostor metrics domain trusted: %q", got)
 	}
 }
 
