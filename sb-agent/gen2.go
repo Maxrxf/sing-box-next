@@ -204,7 +204,7 @@ func (g *genOut) mergeClientConfig() error {
 	if arr, ok := outs.([]any); !ok || len(arr) == 0 {
 		return fmt.Errorf("合并后 outbounds 为空")
 	}
-	return os.WriteFile(filepath.Join(g.dir, "sing-box.json"), marshalOrdered(obj), 0o600)
+	return writeFileAtomicSys(filepath.Join(g.dir, "sing-box.json"), marshalOrdered(obj), 0o600)
 }
 
 // assembleServerConfig：inbound 片段合并为服务端 config.json（等价旧 jq -s 组装）
@@ -223,7 +223,7 @@ func (g *genOut) assembleServerConfig() error {
 			}},
 		}})
 	}
-	return os.WriteFile(filepath.Join(g.dir, "config.json"), marshalOrdered(root), 0o600)
+	return writeFileAtomicSys(filepath.Join(g.dir, "config.json"), marshalOrdered(root), 0o600)
 }
 
 // assembleInfo：subscription-info 全文（协议段 + 伪装一览 + 订阅链接 + 链接列表），
@@ -308,13 +308,13 @@ func (g *genOut) assembleInfo(linksText string) string {
 	return b.String()
 }
 
-// writeGenExtras：links/info/config/b64/client 产物
+// writeGenExtras：links/info/config/b64/client 产物（原子写，统一走 writeFileAtomicSys）
 func (g *genOut) writeGenExtras() error {
 	linksText := strings.Join(g.links, "\n") + "\n"
-	if err := os.WriteFile(filepath.Join(g.dir, "links.txt"), []byte(linksText), 0o600); err != nil {
+	if err := writeFileAtomicSys(filepath.Join(g.dir, "links.txt"), []byte(linksText), 0o600); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(g.dir, "subscription.b64"),
+	if err := writeFileAtomicSys(filepath.Join(g.dir, "subscription.b64"),
 		[]byte(base64.StdEncoding.EncodeToString([]byte(linksText))), 0o600); err != nil {
 		return err
 	}
@@ -325,7 +325,7 @@ func (g *genOut) writeGenExtras() error {
 	if g.p.Info != nil {
 		info = g.assembleInfo(linksText)
 	}
-	if err := os.WriteFile(filepath.Join(g.dir, "info.txt"), []byte(info), 0o600); err != nil {
+	if err := writeFileAtomicSys(filepath.Join(g.dir, "info.txt"), []byte(info), 0o600); err != nil {
 		return err
 	}
 	if g.p.TemplateFile != "" {
