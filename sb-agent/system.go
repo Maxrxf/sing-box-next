@@ -17,7 +17,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -296,7 +295,6 @@ func (a *app) detectOS() {
 			a.pkg = "tar"
 		}
 	}
-	a.infof("系统：%s，套件类型：%s", a.osID, a.pkg)
 }
 
 func (a *app) detectArch() {
@@ -313,17 +311,25 @@ func (a *app) detectArch() {
 	default:
 		a.fatalf("", "不支持的架构：%s", m)
 	}
-	a.infof("架构：%s (%s)", a.arch, m)
 }
 
-var alpineIDRe = regexp.MustCompile(`(?m)^ID="?alpine"?$`)
+// isAlpineOSRelease (?m)^ID="?alpine"?$：任一行恰为四种形态之一
+func isAlpineOSRelease(data []byte) bool {
+	for _, line := range strings.Split(string(data), "\n") {
+		switch line {
+		case "ID=alpine", `ID="alpine"`, `ID="alpine`, `ID=alpine"`:
+			return true
+		}
+	}
+	return false
+}
 
 func (a *app) isAlpine() bool {
 	if a.pkg != "" {
 		return a.pkg == "apk"
 	}
 	data, _ := os.ReadFile("/etc/os-release")
-	return alpineIDRe.Match(data)
+	return isAlpineOSRelease(data)
 }
 func isMusl() bool {
 	matches, _ := filepath.Glob("/lib/ld-musl-*.so.1")
@@ -334,23 +340,32 @@ func isMusl() bool {
 	return strings.Contains(strings.ToLower(string(out)), "musl")
 }
 
-func (a *app) installDeps() {
-	a.infof("安装依赖：curl openssl...")
+// installDeps 装 curl/openssl 等依赖，返回是否就绪：包管理失败但
+// 两者已在 PATH 里算就绪；都没有则上报失败，调用方聚合进退出码，
+// 不再只警告后结尾报完成。
+func (a *app) installDeps() bool {
+	var err error
 	switch a.pkg {
 	case "deb":
 		runCmd("apt-get", "update", "-qq")
-		runCmd("apt-get", "install", "-y", "-qq", "curl", "openssl", "ca-certificates")
+		err = runCmd("apt-get", "install", "-y", "-qq", "curl", "openssl", "ca-certificates")
 	case "rpm":
-		if runCmd("dnf", "install", "-y", "-q", "curl", "openssl", "ca-certificates") != nil {
-			runCmd("yum", "install", "-y", "-q", "curl", "openssl", "ca-certificates")
+		if err = runCmd("dnf", "install", "-y", "-q", "curl", "openssl", "ca-certificates"); err != nil {
+			err = runCmd("yum", "install", "-y", "-q", "curl", "openssl", "ca-certificates")
 		}
 	case "apk":
-		runCmd("apk", "add", "--no-cache", "bash", "curl", "openssl", "ca-certificates", "openrc")
+		err = runCmd("apk", "add", "--no-cache", "bash", "curl", "openssl", "ca-certificates", "openrc")
 	case "arch":
-		runCmd("pacman", "-Sy", "--noconfirm", "curl", "openssl", "ca-certificates")
+		err = runCmd("pacman", "-Sy", "--noconfirm", "curl", "openssl", "ca-certificates")
 	default:
 		a.warnf("未知包管理器，请手动确保 curl / openssl 已安装")
+		err = os.ErrNotExist // 只认 PATH 里真有 curl/openssl
 	}
+	if err == nil || (lookPath("curl") && lookPath("openssl")) {
+		return true
+	}
+	a.warnf("依赖安装失败，curl/openssl 未就绪（证书生成可能失败）")
+	return false
 }
 
 // 安装状态记录：sysctl/防火墙原值记录与系统优化，卸载据此恢复。
@@ -362,24 +377,20 @@ var sysctlPairs = []struct{ key, val string }{
 	{"net.core.wmem_max", "16777216"}, {"fs.file-max", "1000000"},
 }
 
-// sysctlKeyRes/sysctlPairRes 与 sysctlPairs 一一对应，包级预编译：
-// recordSysctlState/optimizeSystem 循环内不再逐项 MustCompile。
-var (
-	sysctlKeyRes = func() []*regexp.Regexp {
-		res := make([]*regexp.Regexp, len(sysctlPairs))
-		for i, kv := range sysctlPairs {
-			res[i] = regexp.MustCompile(`^\s*` + regexp.QuoteMeta(kv.key) + `=`)
+// sysctlLineIs ^\s*key=val$（单行）；sysctlContentHas 为 (?m) 版
+// （\s* 可跨空行，等价于某行去行首空白后恰为 key=val）。
+func sysctlLineIs(line, key, val string) bool {
+	return trimLeftWS(line) == key+"="+val
+}
+
+func sysctlContentHas(content, key, val string) bool {
+	for _, line := range strings.Split(content, "\n") {
+		if sysctlLineIs(line, key, val) {
+			return true
 		}
-		return res
-	}()
-	sysctlPairRes = func() []*regexp.Regexp {
-		res := make([]*regexp.Regexp, len(sysctlPairs))
-		for i, kv := range sysctlPairs {
-			res[i] = regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(kv.key) + `=` + regexp.QuoteMeta(kv.val) + `$`)
-		}
-		return res
-	}()
-)
+	}
+	return false
+}
 
 func (a *app) stateRecorded(prefix string) bool {
 	data, err := os.ReadFile(a.installStateFile())
@@ -393,45 +404,68 @@ func (a *app) stateRecorded(prefix string) bool {
 	}
 	return false
 }
-func (a *app) stateAppend(line string) {
+func (a *app) stateAppend(line string) bool {
 	a.ensureDirs()
 	f, err := os.OpenFile(a.installStateFile(), os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
+	if err == nil {
+		_, err = fmt.Fprintln(f, line)
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+	}
+	if err == nil {
+		err = os.Chmod(a.installStateFile(), 0o600)
+	}
 	if err != nil {
 		a.warnf("安装状态记录写入失败（%s）：%v，卸载时可能无法精确恢复 sysctl/防火墙", a.installStateFile(), err)
-		return
+		return false
 	}
-	if _, err := fmt.Fprintln(f, line); err != nil {
-		a.warnf("安装状态记录写入失败（%s）：%v，卸载时可能无法精确恢复 sysctl/防火墙", a.installStateFile(), err)
-	}
-	if err := f.Close(); err != nil {
-		a.warnf("安装状态记录落盘失败（%s）：%v，卸载时可能无法精确恢复 sysctl/防火墙", a.installStateFile(), err)
-	}
-	if err := os.Chmod(a.installStateFile(), 0o600); err != nil {
-		a.warnf("安装状态记录权限收紧失败（%s）：%v", a.installStateFile(), err)
-	}
+	return true
 }
-func (a *app) recordSysctlState() {
+func (a *app) recordSysctlState() bool {
 	if a.stateRecorded("sysctl|") {
-		return
+		return true
 	}
+	ok := true
 	data, _ := os.ReadFile(a.sysctlConf)
 	lines := strings.Split(string(data), "\n")
-	for i, kv := range sysctlPairs {
+	for _, kv := range sysctlPairs {
 		key := kv.key
 		val, found := "", false
 		for _, line := range lines {
-			if sysctlKeyRes[i].MatchString(line) {
+			if strings.HasPrefix(trimLeftWS(line), key+"=") {
 				val = strings.Join(strings.Fields(strings.SplitN(line, "=", 2)[1]), "")
 				found = true
 			}
 		}
+		existed := 0
 		if found {
-			a.stateAppend(fmt.Sprintf("sysctl|%s|1|%s", key, val))
-		} else {
-			a.stateAppend(fmt.Sprintf("sysctl|%s|0|", key))
+			existed = 1
 		}
+		ok = a.stateAppend(fmt.Sprintf("sysctl|%s|%d|%s", key, existed, val)) && ok
 	}
+	return ok
 }
+
+// ufwRuleExists (?m)^port/proto\s+ALLOW（\s 含换行，ALLOW 可在下一行）
+func ufwRuleExists(out, port, proto string) bool {
+	prefix := port + "/" + proto
+	for from := 0; from <= len(out); {
+		if strings.HasPrefix(out[from:], prefix) {
+			j := skipWS(out, from+len(prefix))
+			if j > from+len(prefix) && strings.HasPrefix(out[j:], "ALLOW") {
+				return true
+			}
+		}
+		i := strings.IndexByte(out[from:], '\n')
+		if i < 0 {
+			return false
+		}
+		from += i + 1
+	}
+	return false
+}
+
 func fwRuleExists(backend, proto, port string) bool {
 	switch backend {
 	case "iptables", "ip6tables":
@@ -440,13 +474,14 @@ func fwRuleExists(backend, proto, port string) bool {
 		if !lookPath("ufw") {
 			return false
 		}
-		return regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(port) + `/` + proto + `\s+ALLOW`).MatchString(cmdOut("ufw", "status"))
+		return ufwRuleExists(cmdOut("ufw", "status"), port, proto)
 	case "firewalld":
 		return lookPath("firewall-cmd") && cmdOK("firewall-cmd", "--permanent", "--query-port="+port+"/"+proto)
 	}
 	return false
 }
-func (a *app) recordFWState(proto, port string) {
+func (a *app) recordFWState(proto, port string) bool {
+	ok := true
 	for _, backend := range []string{"iptables", "ip6tables", "ufw", "firewalld"} {
 		if a.stateRecorded(fmt.Sprintf("fw|%s|%s|%s|", backend, proto, port)) {
 			continue
@@ -455,33 +490,36 @@ func (a *app) recordFWState(proto, port string) {
 		if fwRuleExists(backend, proto, port) {
 			existed = 1
 		}
-		a.stateAppend(fmt.Sprintf("fw|%s|%s|%s|%d", backend, proto, port, existed))
+		ok = a.stateAppend(fmt.Sprintf("fw|%s|%s|%s|%d", backend, proto, port, existed)) && ok
 	}
+	return ok
 }
 
-func (a *app) optimizeSystem() {
-	a.infof("优化系统：BBR + 文件上限...")
-	a.recordSysctlState()
+// optimizeSystem 返回落盘类子项是否全成（sysctl/limits 写失败、
+// 状态记录失败计失败；BBR 内核不支持只警告不计，sing-box 照常跑）。
+func (a *app) optimizeSystem() bool {
+	ok := a.recordSysctlState()
 	data, _ := os.ReadFile(a.sysctlConf)
 	content := string(data)
 	// 逐项判缺失（注释行不算已设置）：曾以 qdisc 子串短路整组，
 	// 只有 qdisc 或注释行时其余 5 项全被跳过。
 	var add strings.Builder
-	for i, kv := range sysctlPairs {
-		if !sysctlPairRes[i].MatchString(content) {
+	for _, kv := range sysctlPairs {
+		if !sysctlContentHas(content, kv.key, kv.val) {
 			fmt.Fprintf(&add, "%s=%s\n", kv.key, kv.val)
 		}
 	}
 	if add.Len() > 0 {
-		if f, err := os.OpenFile(a.sysctlConf, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0o644); err == nil {
-			if _, err := f.WriteString(add.String()); err != nil {
-				a.warnf("写入 %s 失败：%v，BBR 等优化项可能未生效", a.sysctlConf, err)
+		f, err := os.OpenFile(a.sysctlConf, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0o644)
+		if err == nil {
+			_, err = f.WriteString(add.String())
+			if cerr := f.Close(); err == nil {
+				err = cerr
 			}
-			if err := f.Close(); err != nil {
-				a.warnf("关闭 %s 失败：%v，BBR 等优化项可能未落盘", a.sysctlConf, err)
-			}
-		} else {
-			a.warnf("打开 %s 失败：%v，BBR 等优化项未写入", a.sysctlConf, err)
+		}
+		if err != nil {
+			a.warnf("写入 %s 失败：%v，BBR 等优化项可能未生效", a.sysctlConf, err)
+			ok = false
 		}
 	}
 	cmdOK("sysctl", "-p")
@@ -489,13 +527,13 @@ func (a *app) optimizeSystem() {
 		dir := filepath.Join(a.systemdDir, "sing-box.service.d")
 		if err := writeFileAtomicSys(filepath.Join(dir, "limits.conf"), []byte("[Service]\nLimitNOFILE=1000000\nLimitNPROC=100000\n"), 0o644); err != nil {
 			a.warnf("写入 systemd limits drop-in 失败：%v，文件上限可能不生效", err)
+			ok = false
 		}
 	}
-	if strings.Contains(cmdOut("sysctl", "net.ipv4.tcp_congestion_control"), "bbr") {
-		a.logf("BBR 已启用")
-	} else {
+	if !strings.Contains(cmdOut("sysctl", "net.ipv4.tcp_congestion_control"), "bbr") {
 		a.warnf("BBR 未生效（可能 VPS 内核不支持，不影响 sing-box 运行）")
 	}
+	return ok
 }
 
 // 防火墙：协议端口放行、hy2 端口跳跃 REDIRECT。
@@ -525,69 +563,72 @@ func addIptablesRule(backend, proto, dport string) bool {
 	}
 	return cmdOK(backend, "-A", "INPUT", "-p", proto, "--dport", dport, "-j", "ACCEPT")
 }
-func (a *app) openFirewall(port, proto string) {
-	a.recordFWState(proto, port)
+
+// openFirewall 返回该端口是否至少一个后端放行成功（且状态记录
+// 落盘）：全后端失败计子项失败，调用方聚合进退出码。
+func (a *app) openFirewall(port, proto string) bool {
+	ok := a.recordFWState(proto, port)
 	fwOK := false
 	if lookPath("ufw") && strings.Contains(cmdOut("ufw", "status"), "Status: active") {
 		if cmdOK("ufw", "allow", port+"/"+proto) {
-			a.infof("ufw 已放行 %s/%s", port, proto)
 			fwOK = true
 		} else {
 			a.warnf("ufw 放行 %s/%s 失败，改走 iptables/ip6tables 直插", port, proto)
 		}
 	} else if lookPath("firewall-cmd") && strings.Contains(cmdOut("firewall-cmd", "--state"), "running") {
 		if cmdOK("firewall-cmd", "--permanent", "--add-port="+port+"/"+proto) && cmdOK("firewall-cmd", "--reload") {
-			a.infof("firewalld 已放行 %s/%s", port, proto)
 			fwOK = true
 		} else {
 			a.warnf("firewalld 放行 %s/%s 失败（add-port/reload 任一失败），改走 iptables/ip6tables 直插", port, proto)
 		}
-	} else {
-		a.infof("未检测到启用中的防火墙，尝试 iptables/ip6tables 直插")
 	}
 	// iptables 与 ip6tables 同步放行（v6 入站不漏），逐后端查结果
 	v4 := addIptablesRule("iptables", proto, port)
 	v6 := addIptablesRule("ip6tables", proto, port)
-	if lookPath("iptables") && !v4 {
-		a.warnf("iptables 放行 %s/%s 失败，IPv4 入站可能被拦（手动：iptables -I INPUT -p %s --dport %s -j ACCEPT）", port, proto, proto, port)
-	}
-	if lookPath("ip6tables") && !v6 {
-		a.warnf("ip6tables 放行 %s/%s 失败，IPv6 入站可能被拦（手动：ip6tables -I INPUT -p %s --dport %s -j ACCEPT）", port, proto, proto, port)
+	for _, b := range []struct {
+		name string
+		ok   bool
+	}{{"iptables", v4}, {"ip6tables", v6}} {
+		if lookPath(b.name) && !b.ok {
+			a.warnf("%s 放行 %s/%s 失败，入站可能被拦（手动：%s -I INPUT -p %s --dport %s -j ACCEPT）", b.name, port, proto, b.name, proto, port)
+		}
 	}
 	if !fwOK && !v4 && !v6 {
 		a.warnf("端口 %s/%s 未能通过任何防火墙后端放行，节点可能连不通；确认云厂商安全组与本机防火墙后重跑 generate-config", port, proto)
+		return false
 	}
+	return ok
 }
-func (a *app) openProtocolFirewall(proto string, port int) {
+func (a *app) openProtocolFirewall(proto string, port int) bool {
 	if proto == "vless-ws-tls" {
-		return // ws 只走 Argo 回环 18081，不占公网端口、不开防火墙
+		return true // ws 只走 Argo 回环 18081，不占公网端口、不开防火墙
 	}
-	switch transportOf(proto) {
-	case "tcp":
-		a.openFirewall(strconv.Itoa(port), "tcp")
-	case "udp":
-		a.openFirewall(strconv.Itoa(port), "udp")
-	case "both":
-		a.openFirewall(strconv.Itoa(port), "tcp")
-		a.openFirewall(strconv.Itoa(port), "udp")
+	ok := true
+	transports := []string{transportOf(proto)}
+	if transports[0] == "both" {
+		transports = []string{"tcp", "udp"}
+	}
+	for _, tp := range transports {
+		ok = a.openFirewall(strconv.Itoa(port), tp) && ok
 	}
 	if proto == "hysteria2" && a.hy2Hopping != "" {
-		a.openFirewall(a.hy2Hopping, "udp")
-		a.setupHoppingRedirect(a.hy2Hopping, port)
+		ok = a.openFirewall(a.hy2Hopping, "udp") && ok
+		ok = a.setupHoppingRedirect(a.hy2Hopping, port) && ok
 	}
+	return ok
 }
-func (a *app) clearHoppingRedirect() {
+func (a *app) clearHoppingRedirect() bool {
 	state := a.hoppingStateFile()
 	data, err := os.ReadFile(state)
 	if err != nil {
-		return
+		return true
 	}
 	fields := strings.Fields(string(data))
-	if len(fields) != 2 || !hoppingRe.MatchString(fields[0]) || !vPort(fields[1]) {
+	if len(fields) != 2 || !validHopping(fields[0]) || !vPort(fields[1]) {
 		// 内容损坏：不把未校验字段拼进 iptables argv；状态文件
 		// 保留并警告，人工核对后删（规则可能仍在）。
 		a.warnf("端口跳跃状态文件内容异常（%s），未清理 nat 规则，请人工核对 iptables -t nat 后删除该文件", state)
-		return
+		return false
 	}
 	rng, port := fields[0], fields[1]
 	cleared := true
@@ -608,16 +649,15 @@ func (a *app) clearHoppingRedirect() {
 		// 删规则失败保留状态文件，下次生成/卸载还能再清，不丢记录。
 		a.warnf("端口跳跃 nat 规则删除失败，状态文件保留（%s）供下次清理", state)
 	}
+	return cleared
 }
 
-var hoppingRe = regexp.MustCompile(`^[0-9]+:[0-9]+$`)
-
-func (a *app) setupHoppingRedirect(rng string, port int) {
-	if !hoppingRe.MatchString(rng) {
+func (a *app) setupHoppingRedirect(rng string, port int) bool {
+	if !validHopping(rng) {
 		a.warnf("端口跳跃范围格式不对（应为 起:止，如 50000:51000）：%s，跳过重定向", rng)
-		return
+		return false
 	}
-	a.clearHoppingRedirect()
+	clearOK := a.clearHoppingRedirect()
 	ok := false
 	for _, cmd := range []string{"iptables", "ip6tables"} {
 		if !lookPath(cmd) {
@@ -633,11 +673,13 @@ func (a *app) setupHoppingRedirect(rng string, port int) {
 		a.ensureDirs()
 		if err := writeFileAtomicSys(a.hoppingStateFile(), []byte(fmt.Sprintf("%s %d\n", rng, port)), 0o644); err != nil {
 			a.warnf("端口跳跃状态文件写入失败：%v（规则已加，卸载/清理时可能漏删 nat 规则）", err)
+			clearOK = false
 		}
-		a.logf("Hy2 端口跳跃已启用：UDP %s -> %d（nat REDIRECT，重启后需重新生成配置恢复）", rng, port)
+		a.logf("Hy2 端口跳跃已启用：UDP %s -> %d", rng, port)
 	} else {
 		a.warnf("端口跳跃重定向规则添加失败（无 iptables 或权限不足），跳跃端口将无法连通")
 	}
+	return ok && clearOK
 }
 
 // 证书：自签 cert.pem/cert_200.pem 生成、配对校验、pin 指纹。
@@ -664,11 +706,9 @@ func (a *app) certFatal(what string, err error) {
 	a.fatalf(fmt.Sprintf("确认 openssl 已安装且 %s/cert 可写（sb -d 或重跑 install 会装依赖），删掉 %s/cert 下残缺的 cert.pem/key.pem/cert_200.pem 后重跑 generate-config", a.configDir, a.configDir), "%s：%v", what, err)
 }
 
-var sniSafeRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]*$`)
-
 func (a *app) certSNI() string {
 	sni := strOr(a.sni, defaultSNI)
-	if !sniSafeRe.MatchString(sni) {
+	if !headCharsetOK(sni, ".-", -1) {
 		a.certFatal("SNI 含非法字符，拒绝拼进 openssl 参数", fmt.Errorf("%q", sni))
 	}
 	return sni
@@ -878,7 +918,7 @@ func agentVersionOf(path string) string {
 	// 含 sb-agent+版本号的无关输出不认，防降级基准被污染。
 	out := cmdOutTimeout(10*time.Second, path, "--version")
 	if line, _, _ := strings.Cut(out, "\n"); strings.HasPrefix(strings.TrimSpace(line), "sb-agent ") {
-		if v := versionNumRe.FindString(line); v != "" {
+		if v := scanVersionNum(line); v != "" {
 			ver = "v" + v
 		}
 	}
@@ -973,7 +1013,6 @@ func (a *app) resolveAgentMode() {
 		}
 		a.agentBin = dest
 		a.agentMode = true
-		a.infof("sb-agent 已启用（sb-agent %s，订阅/分流/watcher/统计单进程）", agentVersionOf(a.agentBin))
 		return
 	}
 	if a.agentURL != "" {
@@ -1000,7 +1039,6 @@ func (a *app) resolveAgentMode() {
 		if a.downloadBinarySHA(url, dest, verify, fetchAgentSHA(a.agentURL, arch)) {
 			a.agentBin = dest
 			a.agentMode = true
-			a.infof("sb-agent 已下载启用（sb-agent %s）", agentVersionOf(a.agentBin))
 			return
 		}
 		a.warnf("sb-agent 下载/校验失败（%s）", url)
@@ -1025,11 +1063,10 @@ func (a *app) tunnelRestartCmd(name string) string {
 	}
 	return "systemctl,restart," + name
 }
-func (a *app) setupAgentService() {
+func (a *app) setupAgentService() bool {
 	a.resolveAgentMode()
 	if !a.agentNeeded() {
-		a.removeAgentService()
-		return
+		return a.removeAgentService()
 	}
 	a.requireAgent()
 	a.ensureSubscribeToken()
@@ -1076,38 +1113,44 @@ func (a *app) setupAgentService() {
 		svcQuoteArg("--server-ip="+serverIP),
 		svcQuoteArg("--dynamic-sub="+boolArg("DYNAMIC_SUB", a.dynamicSub, "false")),
 		svcQuoteArg("--auto-update="+boolArg("AUTO_UPDATE", a.autoUpdate, "false")))
-	a.registerService("agent", "sb-agent 守护进程", agentCmd)
-	if a.restartRegisteredService("agent", "sb-agent 守护进程", "sing-box-agent") && !a.isAlpine() {
-		a.logf("sb-agent 已启动（sing-box-agent.service，分流 127.0.0.1:%d）", agentPort)
+	ok := a.registerService("agent", "sb-agent 守护进程", agentCmd)
+	restarted := a.restartRegisteredService("agent", "sb-agent 守护进程", "sing-box-agent")
+	if restarted && !a.isAlpine() {
+		a.logf("sb-agent 已启动（sing-box-agent.service）")
 	}
+	return ok && restarted
 }
 
-// restartRegisteredService 重启已注册服务（Alpine OpenRC / systemd）
+// restartRegisteredService 重启已注册服务并验活（Alpine OpenRC
+// manualStart 内已验；systemd restart 退出 0 不算数，须 is-active
+// 为真——进程秒崩进 auto-restart 时 restart 照样报成功）。
 func (a *app) restartRegisteredService(key, label, unit string) bool {
 	if a.isAlpine() {
-		if !a.manualRestart(key, label) {
-			a.warnf("%s 启动失败，看日志：tail -n 20 %s/log/%s.log", label, a.configDir, key)
-			return false
+		return a.manualRestart(key, label)
+	}
+	if cmdOK("systemctl", "restart", unit) || cmdOK("systemctl", "start", unit) {
+		for i := 0; i < 10 && !cmdOK("systemctl", "is-active", "--quiet", unit); i++ {
+			time.Sleep(100 * time.Millisecond)
 		}
-		return true
+		if cmdOK("systemctl", "is-active", "--quiet", unit) {
+			return true
+		}
 	}
-	if !cmdOK("systemctl", "restart", unit) && !cmdOK("systemctl", "start", unit) {
-		a.warnf("%s 启动失败，请用 systemctl status %s 查看", label, unit)
-		return false
-	}
-	return true
+	a.warnf("%s 启动失败，请用 systemctl status %s 查看", label, unit)
+	return false
 }
 
 // removeService 停用并移除服务（OpenRC + systemd 两套都清，兼容残留）
-func (a *app) removeService(key, label, unit string) {
+func (a *app) removeService(key, label, unit string) bool {
+	ok := true
 	if a.isAlpine() {
-		a.manualStop(key, label)
-		a.openrcRemove(key)
+		ok = a.manualStop(key, label)
+		ok = a.openrcRemove(key) && ok
 	}
-	a.removeServiceUnit(unit)
+	return a.removeServiceUnit(unit) && ok
 }
-func (a *app) removeAgentService() {
-	a.removeService("agent", "sb-agent 守护进程", "sing-box-agent")
+func (a *app) removeAgentService() bool {
+	return a.removeService("agent", "sb-agent 守护进程", "sing-box-agent")
 }
 func (a *app) ensureSecretFile(name string, cur *string) {
 	if *cur == "" {
