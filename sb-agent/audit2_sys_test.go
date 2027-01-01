@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/tls"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,12 +12,12 @@ import (
 	"time"
 )
 
-// H2 fail-closed：无哈希/坏哈希拒绝下载，dest 不落盘
+// H2 fail-closed：无哈希/坏哈希拒绝下载，dest 不落盘；http 源
+// 即使哈希正确也拒绝（https-only）；https+正确哈希成功。
 func TestDownloadBinarySHAFailClosedNoHash(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newTLSTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("payload"))
 	}))
-	defer srv.Close()
 	a := &app{out: &strings.Builder{}, errOut: &strings.Builder{}, logFile: os.DevNull}
 	dest := filepath.Join(t.TempDir(), "bin")
 	for _, sha := range []string{"", "xyz", strings.Repeat("g", 64)} {
@@ -27,8 +28,12 @@ func TestDownloadBinarySHAFailClosedNoHash(t *testing.T) {
 			t.Errorf("dest should not exist after fail-closed sha=%q", sha)
 		}
 	}
-	if a.downloadBinary(srv.URL+"/bin", dest, nil) {
-		t.Error("downloadBinary without hash should fail-closed")
+	goodSHA := sha256FileBytes([]byte("payload"))
+	if a.downloadBinarySHA("http://127.0.0.1:9/bin", dest, nil, goodSHA) {
+		t.Error("http download should be rejected even with valid sha")
+	}
+	if !a.downloadBinarySHA(srv.URL+"/bin", dest, nil, goodSHA) {
+		t.Error("https download with valid sha should succeed")
 	}
 }
 
@@ -49,7 +54,8 @@ func TestSecureHTTPClientRejectsDowngrade(t *testing.T) {
 
 // CONFIG_DIR 规范化黑名单
 func TestConfigDirSafe(t *testing.T) {
-	for _, bad := range []string{"", "relative/path", ".", "/", "/etc", "/usr/local", "/tmp", "/sing-box", "/etc/../etc"} {
+	for _, bad := range []string{"", "relative/path", ".", "/", "/etc", "/usr/local", "/tmp", "/sing-box", "/etc/../etc",
+		"/etc/sing box", "/etc/sing'box", `/etc/sing"box`, "/etc/$sing-box", "/etc/%n", "/etc/sing`box", `/etc/sing\box`} {
 		if configDirSafe(bad) {
 			t.Errorf("configDirSafe(%q) = true, want false", bad)
 		}
@@ -135,13 +141,12 @@ func TestUpdateAgentCoreSHA256SUMSFailClosed(t *testing.T) {
 				w.Write([]byte(sha + "  sb-agent-linux-" + arch + "\n"))
 			})
 		}
-		return httptest.NewServer(mux)
+		return newTLSTestServer(t, mux)
 	}
 	t.Setenv("SB_GH_MIRROR", "none")
 
 	dir := t.TempDir()
 	srv := mkSrv(false)
-	defer srv.Close()
 	if updated, msg := updateAgentCore(srv.URL+"/sb-agent-linux-{arch}", dir); updated {
 		t.Errorf("no SHA256SUMS should fail-closed, got updated: %s", msg)
 	}
@@ -150,7 +155,6 @@ func TestUpdateAgentCoreSHA256SUMSFailClosed(t *testing.T) {
 	}
 
 	srv2 := mkSrv(true)
-	defer srv2.Close()
 	updated, msg := updateAgentCore(srv2.URL+"/sb-agent-linux-{arch}", dir)
 	if !updated {
 		t.Fatalf("with SHA256SUMS should update: %s", msg)
@@ -197,5 +201,148 @@ func TestEnsureCertPairing(t *testing.T) {
 	cert, key = a.ensureCert()
 	if _, err := tls.LoadX509KeyPair(cert, key); err != nil {
 		t.Fatalf("after repair pair mismatch: %v", err)
+	}
+}
+
+// svc argv 引用：带空格的值只能成为单个参数，无法注入守护 flag
+func TestSvcArgQuotingNoFlagInjection(t *testing.T) {
+	cmd := "/etc/sing-box/sb-agent --config-dir /etc/sing-box " +
+		svcQuoteArg("--server-ip=1.2.3.4 --auto-update=true") + " --watch=true"
+	argv := splitSvcCmd(cmd)
+	if len(argv) != 5 || argv[3] != "--server-ip=1.2.3.4 --auto-update=true" {
+		t.Fatalf("argv split wrong: %q", argv)
+	}
+	unit := systemdDefinition("agent", cmd, "/etc/sing-box")
+	if !strings.Contains(unit, `ExecStart=/etc/sing-box/sb-agent --config-dir /etc/sing-box "--server-ip=1.2.3.4 --auto-update=true" --watch=true`) {
+		t.Errorf("systemd ExecStart not quoted as single arg:\n%s", unit)
+	}
+	oc := openrcDefinition("agent", "sb-agent 守护进程", cmd, "/etc/sing-box")
+	if !strings.Contains(oc, `command_args="--config-dir /etc/sing-box '--server-ip=1.2.3.4 --auto-update=true' --watch=true"`) {
+		t.Errorf("openrc command_args not quoted as single arg:\n%s", oc)
+	}
+	// systemd %/$ 转义（specifier/变量展开不得生效）
+	unit = systemdDefinition("agent", "/bin/agent "+svcQuoteArg("--x=%n$HOME"), "/etc/sing-box")
+	if !strings.Contains(unit, "--x=%%n$$HOME") {
+		t.Errorf("systemd %%/$ not escaped:\n%s", unit)
+	}
+	// 单引号往返
+	if got := splitSvcCmd(svcQuoteArg("a'b c")); len(got) != 1 || got[0] != "a'b c" {
+		t.Errorf("quote roundtrip: %q", got)
+	}
+}
+
+// 空 digest 不缓存：API 限流（403）后同进程重试能取到
+func TestGithubAssetDigestEmptyNotCached(t *testing.T) {
+	sha := strings.Repeat("a", 64)
+	calls := 0
+	srv := newTLSTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.WriteHeader(http.StatusForbidden) // 模拟 API 限流
+			return
+		}
+		fmt.Fprintf(w, `{"assets":[{"name":"asset.tar.gz","digest":"sha256:%s"}]}`, sha)
+	}))
+	oldBase := githubAPIBase
+	githubAPIBase = srv.URL
+	t.Cleanup(func() {
+		githubAPIBase = oldBase
+		assetDigestCacheMu.Lock()
+		delete(assetDigestCache, "o/r@v1/asset.tar.gz")
+		assetDigestCacheMu.Unlock()
+	})
+	if got := githubAssetDigest("o/r", "v1", "asset.tar.gz"); got != "" {
+		t.Fatalf("rate-limited digest = %q, want empty", got)
+	}
+	if got := githubAssetDigest("o/r", "v1", "asset.tar.gz"); got != sha {
+		t.Fatalf("retry digest = %q, want %q (empty must not be cached)", got, sha)
+	}
+	if calls != 2 {
+		t.Fatalf("api calls = %d, want 2", calls)
+	}
+}
+
+// applyTempDomain 写失败不报假成功、不更新 argoDomainEff
+func TestApplyTempDomainFailureNotFakeSuccess(t *testing.T) {
+	dir := t.TempDir()
+	a := &app{out: &strings.Builder{}, errOut: &strings.Builder{}, logFile: os.DevNull, configDir: dir}
+	// sub/subscription.txt 做成目录 -> 刷新读文件失败
+	if err := os.MkdirAll(filepath.Join(dir, "sub/subscription.txt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if a.applyTempDomain("abc-def.trycloudflare.com") {
+		t.Error("applyTempDomain should fail when sub files unwritable")
+	}
+	if a.argoDomainEff != "" {
+		t.Errorf("argoDomainEff = %q, want unchanged empty", a.argoDomainEff)
+	}
+	os.RemoveAll(filepath.Join(dir, "sub"))
+	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(dir, "sub/subscription.txt"), []byte("x TRY_CLOUDFLARE_SUB y"), 0o600)
+	if !a.applyTempDomain("abc-def.trycloudflare.com") {
+		t.Error("applyTempDomain should succeed with writable sub")
+	}
+	if a.argoDomainEff != "abc-def.trycloudflare.com" {
+		t.Errorf("argoDomainEff = %q", a.argoDomainEff)
+	}
+}
+
+// 隐式候选信任：uid=0 且组/其他不可写才可信
+func TestImplicitCandidateTrusted(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "sb-agent")
+	os.WriteFile(p, []byte("x"), 0o755)
+	st, _ := os.Stat(p)
+	uid, ok := fileOwnerUID(st)
+	if !ok {
+		t.Skip("no Stat_t")
+	}
+	if got, want := implicitCandidateTrusted(st), uid == 0; got != want {
+		t.Errorf("755 uid=%d trusted=%v want %v", uid, got, want)
+	}
+	os.Chmod(p, 0o775)
+	st, _ = os.Stat(p)
+	if implicitCandidateTrusted(st) {
+		t.Error("group-writable candidate must not be trusted")
+	}
+	os.Chmod(p, 0o777)
+	st, _ = os.Stat(p)
+	if implicitCandidateTrusted(st) {
+		t.Error("world-writable candidate must not be trusted")
+	}
+}
+
+// cert200 守护复用判据：ensureCert200 产物可复用，多 SAN 不可
+func TestCert200Reusable(t *testing.T) {
+	if !lookPath("openssl") {
+		t.Skip("no openssl")
+	}
+	dir := t.TempDir()
+	a := &app{out: &strings.Builder{}, errOut: &strings.Builder{}, logFile: os.DevNull, configDir: dir}
+	_, key := a.ensureCert()
+	cert200 := a.ensureCert200()
+	sni := a.certSNI()
+	if !cert200Reusable(cert200, key, sni) {
+		t.Error("ensureCert200 output should be daemon-reusable")
+	}
+	if cert200Reusable(cert200, key, "other.example.com") {
+		t.Error("wrong SNI should not be reusable")
+	}
+	// 多 SAN（守护重签取 SAN[0] 会签错域名）-> 不可复用，ensure 重签修复
+	multi := filepath.Join(dir, "multi.pem")
+	if err := runOpenssl("req", "-x509", "-new", "-key", key, "-out", multi,
+		"-days", "200", "-nodes", "-subj", "/CN="+sni,
+		"-addext", "subjectAltName=DNS:other.example.com,DNS:"+sni); err != nil {
+		t.Skipf("openssl multi SAN: %v", err)
+	}
+	if cert200Reusable(multi, key, sni) {
+		t.Error("multi-SAN cert200 should not be reusable")
+	}
+	data, _ := os.ReadFile(multi)
+	os.WriteFile(cert200, data, 0o644)
+	a.ensureCert200()
+	if !cert200Reusable(cert200, key, sni) {
+		t.Error("ensureCert200 should repair multi-SAN cert")
 	}
 }
