@@ -1,8 +1,10 @@
 # sing-box-next
 
-sing-box 七协议安装脚本 v7.13（GPL-3.0）。
+sing-box 七协议安装脚本 v7.14（GPL-3.0）。
 
 只保留七个协议（共用一个 UUID）：xtls-reality（Vision）、hysteria2（gecko 混淆）、tuic、vless-ws-tls（只 Argo + CDN 优选地址，默认优选 openai.com，SNI/Host 为隧道域名；优选失效把连接地址改回隧道域名，sb -d 第 4 项可换优选或关闭）、anytls-reality、naive、snell。
+
+协议选择只接受字母（全名/别名不解析）：a=全选 b=xtls-reality c=hysteria2 d=tuic e=vless-ws-tls f=anytls-reality g=naive h=snell，如 `--protocols bcdf`。
 
 架构：90 行 bash 引导层 + Go 二进制 sb-agent（amd64/arm64，零第三方依赖，静态编译）。引导层只负责找/下载 agent 并 exec，菜单、向导、生成、下载、防火墙、卸载与常驻守护全在 agent 内。`sb` 为指向 agent 的软链。
 
@@ -37,6 +39,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/si
 bash sing-box-install-optimized.sh        # 主菜单
 bash sing-box-install-optimized.sh -l     # 极速安装全协议
 bash sing-box-install-optimized.sh setup  # 自定义向导
+bash sing-box-install-optimized.sh install --protocols bcdf  # 非交互选协议（只接受字母）
 ```
 
 ## 目录结构
