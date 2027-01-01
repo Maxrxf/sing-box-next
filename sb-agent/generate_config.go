@@ -46,7 +46,7 @@ func (a *app) prepareRealityKeys() {
 }
 
 // genFatal 生成期致命错误统一收尾：errf -> fixf（fix 非空时，
-// 已格式化文本）-> RemoveAll(genTmp) -> Exit(1)，顺序与原各站点
+// 已格式化文本）-> RemoveAll(genTmp) -> exitNow(1)，顺序与原各站点
 // 一致。只用于原本就是这四步的站点；RemoveAll 在 errf 之前或
 // 无 RemoveAll 的站点保持原样（保清理/输出顺序不变），
 // writeGeneratedOutputs 的 unlock fail 因先解锁同样保留。
@@ -56,7 +56,7 @@ func (a *app) genFatal(fix, format string, args ...any) {
 		a.fixf("%s", fix)
 	}
 	os.RemoveAll(a.genTmp)
-	os.Exit(1)
+	exitNow(1)
 }
 
 func (a *app) prepareCerts() {
@@ -233,8 +233,9 @@ type genStaging struct {
 }
 
 // withStageDir 临时把 configDir 切到暂存目录执行 fn（副作用只进
-// 暂存），返回后恢复真实 configDir。fn 内 os.Exit 时进程直接
-// 退出、真实目录未被触碰，暂存随 genTmp 留在 /tmp（0700）。
+// 暂存），返回后恢复真实 configDir。fn 内 exitNow 冒泡时
+// defer 恢复真实目录（真实目录未被触碰），暂存随 genTmp
+// 留在 /tmp（0700）——保留语义不变，recover 处不清理。
 func (a *app) withStageDir(stage string, fn func()) {
 	real := a.configDir
 	a.configDir = stage
@@ -382,7 +383,7 @@ func (a *app) checkGeneratedOutputs() bool {
 		a.printCheckOut(out, true)
 		a.fixf("按上面 sing-box check 输出改参数（sb -d 对应项，如端口第 1 项/SNI 第 2 项），或恢复默认后重跑 generate-config；现有配置未改动，服务未中断")
 		os.RemoveAll(a.genTmp)
-		os.Exit(1)
+		exitNow(1)
 	}
 	a.logf("服务端配置校验通过（sing-box check）")
 	clientTmp := filepath.Join(a.genTmp, "sing-box.json")
@@ -426,7 +427,7 @@ func (a *app) writeGeneratedOutputs() {
 		a.errf(format, args...)
 		a.fixf("已落盘部分可能与旧配置暂时不一致，修好原因后重跑 generate-config 自愈（凭证从文件读回）")
 		os.RemoveAll(a.genTmp)
-		os.Exit(1)
+		exitNow(1)
 	}
 	// 校验全过后才备份旧配置并一次性落盘（config/sub/info/client/last-args）
 	if data, err := os.ReadFile(a.configFile()); err == nil {
@@ -803,7 +804,7 @@ func (a *app) buildGenParams(cdnPreferred string) *genParams {
 		ArgoType: a.argoType, ArgoDomainEff: a.argoDomainEff,
 		CDNPreferred:  cdnPreferred,
 		AnyTLSPadding: a.derivedAnyTLSPad,
-		WsPath:        strOr(a.derivedWsPath, "/"+randHex(16)+"-vless"),
+		WSPath:        strOr(a.derivedWSPath, "/"+randHex(16)+"-vless"),
 		TemplateFile:  filepath.Join(a.genTmp, "client-template.json"),
 		StatsEnabled:  a.stats.or(false), StatsSecret: a.statsSecret, StatsPort: statsPort,
 	}
