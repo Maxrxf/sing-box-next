@@ -1,7 +1,6 @@
 package main
 
 import (
-	"net"
 	"strconv"
 	"strings"
 )
@@ -41,7 +40,7 @@ func validBWVal(v string) bool {
 	n, err := strconv.Atoi(v)
 	return err == nil && n >= 0 && n <= 100000
 }
-func validIPVal(v string) bool { return net.ParseIP(strings.Trim(v, "[]")) != nil }
+func validIPVal(v string) bool { _, ok := parseIP(strings.Trim(v, "[]")); return ok }
 func validURLVal(v string) bool {
 	return !strings.ContainsAny(v, " \t'\"") && (strings.HasPrefix(v, "https://") || !strings.Contains(v, "://"))
 }
