@@ -4,6 +4,8 @@ package main
 // 安装/更新/卸载/状态/port-map 工具/参数解析/入口。文案与 v6.42 bash 一致。
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 func (a *app) printUsage() {
@@ -90,27 +93,6 @@ func (a *app) resetAppAfterUninstall() {
 	fresh.initdDir, fresh.runDir, fresh.prog = a.initdDir, a.runDir, a.prog
 	fresh.in, fresh.out, fresh.errOut = a.in, a.out, a.errOut
 	*a = *fresh
-}
-
-// menuRelock 菜单卸载后重新拿到的 CLI 锁（原锁文件随 configDir 被删，
-// runCLI 持有的 fd 已指向无名 inode，不再挡得住别的 sb）。
-var menuRelock *os.File
-
-func (a *app) relockAfterUninstall() {
-	if _, err := os.Stat(a.configDir); err == nil {
-		return // 卸载取消/未删目录：原锁仍有效
-	}
-	unlockFlock(menuRelock)
-	menuRelock = nil
-	if err := os.MkdirAll(a.configDir, 0o755); err != nil {
-		return
-	}
-	lock, err := tryFlockFile(filepath.Join(a.configDir, cliLockName), 0)
-	if err != nil {
-		a.warnf("卸载后重新获取并发锁失败，菜单继续但并发保护失效：%v", err)
-		return
-	}
-	menuRelock = lock
 }
 
 // confirmStatsReset sb -t reset / sb -d 重置统计前的确认（低危）：
@@ -199,33 +181,11 @@ func (a *app) parseArgs(args []string) (string, string) {
 		a.printUsage()
 		os.Exit(0)
 	}
-	cmd := "menu"
-	rest := args
+	cmd, statsAction := peekCLICommand(args)
+	var rest []string
 	if len(args) > 0 {
-		cmd = args[0]
 		rest = args[1:]
 	}
-	switch cmd {
-	case "-l":
-		cmd = "fast"
-	case "-n":
-		cmd = "nodes"
-	case "-d":
-		cmd = "change"
-	case "-r":
-		cmd = "protocols"
-	case "-s":
-		cmd = "toggle-singbox"
-	case "-a":
-		cmd = "toggle-argo"
-	case "-t":
-		cmd = "stats"
-	case "-v":
-		cmd = "update"
-	case "-u":
-		cmd = "uninstall"
-	}
-	statsAction := ""
 	if cmd == "nodes" {
 		for _, x := range rest {
 			if x == "--full" {
@@ -233,8 +193,7 @@ func (a *app) parseArgs(args []string) (string, string) {
 			}
 		}
 	}
-	if cmd == "stats" && len(rest) > 0 && rest[0] == "reset" {
-		statsAction = "reset"
+	if cmd == "stats" && statsAction == "reset" {
 		rest = rest[1:]
 	}
 	if cmd == "install" || cmd == "generate-config" || cmd == "fast" {
@@ -383,6 +342,7 @@ func (a *app) parseArgs(args []string) (string, string) {
 			a.warnf("未知参数：%s", arg)
 		}
 	}
+	a.enforceRealmIDNotUUID() // --hy2-realm-id 与 --uuid/存量 UUID 等值也轮换
 	return cmd, statsAction
 }
 
@@ -776,10 +736,11 @@ func (a *app) changeParams() int {
 			if !a.askRealmCreds() {
 				return 0
 			}
-			if !a.askInput(fmt.Sprintf("realm_id（回车用 UUID）[%s]: ", a.hy2RealmID), a.hy2RealmID, nil) {
+			if !a.askInput(fmt.Sprintf("realm_id（回车保留现有，空则独立随机生成，不用 UUID）[%s]: ", a.hy2RealmID), a.hy2RealmID, nil) {
 				return 0
 			}
 			a.hy2RealmID = inputVal
+			a.enforceRealmIDNotUUID()
 		}
 	case "11":
 		a.println(" 1. 开启流量统计 2. 关闭 3. 重置统计基线")
@@ -992,9 +953,7 @@ func (a *app) toggleService(svc, label string) int {
 
 func (a *app) fastInstall(preloaded bool) {
 	if !preloaded {
-		if _, err := os.Stat(filepath.Join(a.configDir, "conf/last-args.conf")); err == nil {
-			a.loadLastArgs()
-		}
+		a.loadLastArgs() // 菜单安装恒 load/derive：清菜单残留、以 config 为准（无 last-args 也 derive）
 	}
 	a.println("极速安装：全选 7 协议 + CF443系端口 + Argo（默认临时隧道，WS 靠它连通），其余全用默认值。")
 	a.protocols = defaultProtocols()
@@ -1014,9 +973,7 @@ func (a *app) fastInstall(preloaded bool) {
 }
 
 func (a *app) customInstall() {
-	if _, err := os.Stat(filepath.Join(a.configDir, "conf/last-args.conf")); err == nil {
-		a.loadLastArgs()
-	}
+	a.loadLastArgs() // 恒 load/derive，同 fastInstall
 	step := 0
 	a.println("=== 自定义安装（回车用默认值，输入错误可重试）===")
 	step++
@@ -1392,45 +1349,183 @@ func (a *app) menuStatusLine(sbVer string) string {
 	return fmt.Sprintf(" 状态: %d 协议 | %s | %s | %s / %s", protoCount, domain, traffic, ver, version)
 }
 
+// ---------- 菜单状态轻量判定（减少每轮 fork）----------
+// 静态系统信息进程内只探一次；sing-box 版本按二进制 mtime/size 缓存
+// （菜单内更新/重装换了二进制会自动失效）；运行状态先看 pidfile、
+// 再扫 /proc（exe 名 + cmdline 含 configDir），都不 fork，
+// /proc 不可用时才退回 serviceActive 的 systemctl/rc-service。
+
+type menuStaticInfo struct{ osPretty, kernel, arch, virt string }
+
+var menuStatic *menuStaticInfo
+var osReleasePrettyRe = regexp.MustCompile(`(?m)^PRETTY_NAME="([^"]+)"`)
+
+func menuStaticInfoCached() menuStaticInfo {
+	if menuStatic != nil {
+		return *menuStatic
+	}
+	info := menuStaticInfo{
+		osPretty: strings.TrimSpace(cmdOut("uname", "-s")),
+		kernel:   strings.TrimSpace(cmdOut("uname", "-r")),
+		arch:     strings.TrimSpace(cmdOut("uname", "-m")),
+		virt:     strings.TrimSpace(cmdOut("systemd-detect-virt")),
+	}
+	if data, err := os.ReadFile("/etc/os-release"); err == nil {
+		if m := osReleasePrettyRe.FindSubmatch(data); m != nil {
+			info.osPretty = string(m[1])
+		}
+	}
+	if info.virt == "" {
+		info.virt = "未知"
+	}
+	menuStatic = &info
+	return info
+}
+
+var menuVerCache struct {
+	path string
+	mod  time.Time
+	size int64
+	ver  string
+}
+
+func (a *app) menuInstalledVersion() string {
+	st, err := os.Stat(a.binPath)
+	if err != nil {
+		return ""
+	}
+	if menuVerCache.path == a.binPath && menuVerCache.mod.Equal(st.ModTime()) && menuVerCache.size == st.Size() {
+		return menuVerCache.ver
+	}
+	ver := a.installedVersion()
+	menuVerCache.path, menuVerCache.mod, menuVerCache.size, menuVerCache.ver = a.binPath, st.ModTime(), st.Size(), ver
+	return ver
+}
+
+func pidAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+func procCmdline(pid int) string {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return ""
+	}
+	return strings.ReplaceAll(string(b), "\x00", " ")
+}
+
+// configDirProcesses 扫 /proc 找 exe 为 sing-box/cloudflared/sb-agent 且
+// cmdline 指向本 configDir 的进程（排除自身）。卸载验死与菜单运行判定共用，
+// 不 fork。/proc 不可读返回 nil（调用方靠服务管理器判定兜底）。
+func (a *app) configDirProcesses() []int {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil
+	}
+	var pids []int
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid == os.Getpid() {
+			continue
+		}
+		exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+		if err != nil {
+			continue
+		}
+		switch filepath.Base(exe) {
+		case "sing-box", "cloudflared", "sb-agent":
+		default:
+			continue
+		}
+		cmd := procCmdline(pid)
+		if strings.Contains(cmd, a.configDir+"/") || strings.Contains(cmd, a.configDir+" ") {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+// pidfileRunning OpenRC pidfile 判定：pid 活、exe 属本服务且 cmdline
+// 指向本 configDir 才算运行（防 pid 复用/多实例误判）。
+func (a *app) pidfileRunning(name string) bool {
+	pidStr := a.manualPID(name)
+	pid, err := strconv.Atoi(pidStr)
+	if err != nil || !pidAlive(pid) {
+		return false
+	}
+	if exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); err == nil {
+		switch filepath.Base(exe) {
+		case "sing-box", "cloudflared", "sb-agent":
+		default:
+			return false // pid 已被无关进程复用，pidfile 过期
+		}
+	}
+	cmd := procCmdline(pid)
+	return strings.Contains(cmd, a.configDir) || strings.Contains(cmd, openrcSvcName(name))
+}
+
+// menuServiceRunning 菜单显示用轻量判定（启停操作仍走 serviceActive 权威判定）。
+func (a *app) menuServiceRunning(name string) bool {
+	if a.pidfileRunning(name) || (name == "argo" && a.pidfileRunning("argo-ws")) {
+		return true
+	}
+	if _, err := os.Stat("/proc/self"); err == nil {
+		// /proc 可用：扫不到就是没运行（systemd/OpenRC 进程都在 /proc 里）
+		for _, pid := range a.configDirProcesses() {
+			exe, _ := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+			switch name {
+			case "sing-box":
+				if filepath.Base(exe) == "sing-box" {
+					return true
+				}
+			case "argo", "argo-ws":
+				if filepath.Base(exe) == "cloudflared" {
+					return true
+				}
+			}
+		}
+		if os.Geteuid() == 0 {
+			return false
+		}
+		// 非 root 读不到 root 服务进程的 /proc/exe，扫不到不算数，退回权威判定
+	}
+	return a.serviceActive(name)
+}
+
 func (a *app) mainMenu() {
 	for {
 		if isTTY(os.Stdout) {
 			fmt.Fprint(a.out, "\033[H\033[2J")
 		}
-		osPretty := strings.TrimSpace(cmdOut("uname", "-s"))
-		if data, err := os.ReadFile("/etc/os-release"); err == nil {
-			if m := regexp.MustCompile(`(?m)^PRETTY_NAME="([^"]+)"`).FindSubmatch(data); m != nil {
-				osPretty = string(m[1])
-			}
-		}
-		sbVer := a.installedVersion()
+		static := menuStaticInfoCached()
+		sbVer := a.menuInstalledVersion()
 		sbState := "未安装"
 		if a.isInstalled() {
-			if a.serviceActive("sing-box") {
+			if a.menuServiceRunning("sing-box") {
 				sbState = "运行中"
 			} else {
 				sbState = "已安装，未运行"
 			}
 		}
 		argoState := "未配置"
-		if a.serviceActive("argo") || a.serviceActive("argo-ws") {
+		if a.menuServiceRunning("argo") {
 			argoState = "运行中"
 		} else if _, err := os.Stat(filepath.Join(a.systemdDir, "argo.service")); err == nil || a.serviceConfigured("argo") || a.serviceConfigured("argo-ws") {
 			argoState = "已配置，未运行"
-		}
-		virt := strings.TrimSpace(cmdOut("systemd-detect-virt"))
-		if virt == "" {
-			virt = "未知"
 		}
 		a.println("======================================================================================================================")
 		a.println("")
 		a.printf(" 版本: %s（七协议）\n", scriptVersion)
 		a.println(a.menuStatusLine(sbVer))
 		a.println(" 系统信息:")
-		a.printf("\t 操作系统: %s\n", osPretty)
-		a.printf("\t 内核: %s\n", strings.TrimSpace(cmdOut("uname", "-r")))
-		a.printf("\t 处理器架构: %s\n", strings.TrimSpace(cmdOut("uname", "-m")))
-		a.printf("\t 虚拟化: %s\n", virt)
+		a.printf("\t 操作系统: %s\n", static.osPretty)
+		a.printf("\t 内核: %s\n", static.kernel)
+		a.printf("\t 处理器架构: %s\n", static.arch)
+		a.printf("\t 虚拟化: %s\n", static.virt)
 		verSuffix := ""
 		if sbVer != "" {
 			verSuffix = "（v" + sbVer + "）"
@@ -1486,8 +1581,7 @@ func (a *app) mainMenu() {
 		case "9":
 			a.showStats("")
 		case "10":
-			a.doUninstall()
-			a.relockAfterUninstall()
+			a.doUninstall() // CLI 锁在 /run，不随 configDir 删除，无需重锁
 		case "0":
 			return
 		}
@@ -1646,47 +1740,153 @@ func (a *app) doUpdate() int {
 	return 0
 }
 
-func (a *app) doUninstall() {
+// uninstallSvcs 卸载要停的服务：openrc key 与 systemd unit 同表
+// （含旧版遗留名），两条路径共用同一验死逻辑。
+var uninstallSvcs = []struct{ openrc, unit string }{
+	{"argo-ws-temp-watch", "argo-ws-temp-watch"},
+	{"argo-sub-temp-watch", "argo-sub-temp-watch"},
+	{"argo", "argo"},
+	{"argo-ws", "argo-ws"},
+	{"argo-subscribe", "argo-subscribe"},
+	{"subscribe", "sing-box-subscribe"},
+	{"stats", "sing-box-stats"},
+	{"agent", "sing-box-agent"},
+	{"sing-box", "sing-box"},
+	{"", "argo-temp-watch"}, // 仅 systemd 旧名
+}
+
+// waitConfigProcessesDead 统一验死：/proc 里不再有指向本 configDir 的
+// sing-box/cloudflared/sb-agent 进程（最多等约 5 秒）。systemd 与
+// OpenRC 停完都走这里，防停命令报成功但进程被 supervisor 拉起/孤儿残留
+// 时就删配置、二进制被占或凭证文件被进程重写。
+func (a *app) waitConfigProcessesDead() bool {
+	for i := 0; i < 50; i++ {
+		if len(a.configDirProcesses()) == 0 {
+			return true
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return len(a.configDirProcesses()) == 0
+}
+
+// stopServicesForUninstall 停全部服务并验死；任一 stop 失败且进程仍活
+// 返回 false 中止卸载（不删配置、不宣称清除）。
+func (a *app) stopServicesForUninstall() bool {
+	if a.isAlpine() {
+		for _, svc := range uninstallSvcs {
+			if svc.openrc == "" {
+				continue
+			}
+			a.manualStop(svc.openrc, svc.openrc)
+			if a.manualRunning(svc.openrc) || a.pidfileRunning(svc.openrc) {
+				a.errf("卸载中止：%s 停止失败、进程仍存活（pid %s），配置未删除", openrcSvcName(svc.openrc), a.manualPID(svc.openrc))
+				a.fixf("手动 rc-service %s stop 并确认进程已死后重跑卸载", openrcSvcName(svc.openrc))
+				return false
+			}
+		}
+	} else if lookPath("systemctl") {
+		for _, svc := range uninstallSvcs {
+			unit := svc.unit
+			if unit == "" {
+				continue
+			}
+			_, statErr := os.Stat(filepath.Join(a.systemdDir, unit+".service"))
+			if statErr != nil && !a.serviceActive(unit) {
+				continue // 没装过这个 unit
+			}
+			if !cmdOK("systemctl", "stop", unit) && a.serviceActive(unit) {
+				a.errf("卸载中止：systemctl stop %s 失败且服务仍在运行，配置未删除", unit)
+				a.fixf("手动 systemctl stop %s 并确认进程已死后重跑卸载", unit)
+				return false
+			}
+			for i := 0; i < 50 && a.serviceActive(unit); i++ {
+				if i == 20 {
+					cmdOK("systemctl", "kill", "-s", "SIGKILL", unit)
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			if a.serviceActive(unit) {
+				a.errf("卸载中止：%s 停止后仍在运行，配置未删除", unit)
+				a.fixf("手动 systemctl kill %s 确认进程已死后重跑卸载", unit)
+				return false
+			}
+			cmdOK("systemctl", "disable", unit)
+		}
+	}
+	if !a.waitConfigProcessesDead() {
+		a.errf("卸载中止：仍有指向 %s 的进程存活（pid %v），配置未删除", a.configDir, a.configDirProcesses())
+		a.fixf("手动 kill 上述进程并确认已死后重跑卸载")
+		return false
+	}
+	return true
+}
+
+// doUninstall 返回退出码：0=已卸载或用户取消，1=停服务/删除失败中止
+// （失败时不宣称已清除，配置保留可重试）。
+func (a *app) doUninstall() int {
 	a.checkRoot()
 	a.detectOS()
 	a.dangerf("卸载将停止全部服务并完全清除 %s（配置、凭证、订阅 token、流量统计、证书），恢复 sysctl/防火墙；重装为全新凭证，旧节点与订阅链接全部失效，不可恢复", a.configDir)
 	ans, _ := a.readLine("确认卸载 sing-box？[y/N] ")
 	if ans != "y" && ans != "Y" {
 		a.infof("已取消")
-		return // 菜单里取消回菜单，不整进程退出；CLI sb -u 取消同样返回 0
+		return 0 // 菜单里取消回菜单，不整进程退出；CLI sb -u 取消同样返回 0
 	}
 	a.clearHoppingRedirect()
-	if a.isAlpine() {
-		for _, n := range []string{"argo-ws-temp-watch", "argo-sub-temp-watch", "argo", "argo-ws", "argo-subscribe", "subscribe", "stats", "agent", "sing-box"} {
-			a.manualStop(n, n)
-			a.openrcRemove(n)
-		}
+	if !a.stopServicesForUninstall() {
+		return 1
 	}
-	systemdUnits := []string{"sing-box", "argo", "argo-temp-watch", "argo-ws-temp-watch", "argo-sub-temp-watch", "argo-ws", "argo-subscribe", "sing-box-subscribe", "sing-box-stats", "sing-box-agent"}
-	for _, u := range systemdUnits {
-		cmdOK("systemctl", "stop", u)
-		cmdOK("systemctl", "disable", u)
+	if a.isAlpine() {
+		for _, svc := range uninstallSvcs {
+			if svc.openrc != "" {
+				a.openrcRemove(svc.openrc)
+			}
+		}
 	}
 	switch a.pkg {
 	case "deb":
-		exec.Command("apt-get", "remove", "-y", "sing-box").Run()
+		if err := exec.Command("apt-get", "remove", "-y", "sing-box").Run(); err != nil {
+			a.warnf("apt-get remove sing-box 失败：%v（二进制可能残留，请手动移除）", err)
+		}
 	case "rpm":
 		if exec.Command("dnf", "remove", "-y", "sing-box").Run() != nil {
-			exec.Command("yum", "remove", "-y", "sing-box").Run()
+			if err := exec.Command("yum", "remove", "-y", "sing-box").Run(); err != nil {
+				a.warnf("dnf/yum remove sing-box 失败：%v（二进制可能残留，请手动移除）", err)
+			}
 		}
 	default:
-		os.Remove(a.binPath)
+		if err := os.Remove(a.binPath); err != nil && !os.IsNotExist(err) {
+			a.warnf("移除 sing-box 二进制 %s 失败：%v", a.binPath, err)
+		}
 	}
-	for _, u := range systemdUnits {
-		os.Remove(filepath.Join(a.systemdDir, u+".service"))
+	for _, svc := range uninstallSvcs {
+		if svc.unit == "" {
+			continue
+		}
+		unitFile := filepath.Join(a.systemdDir, svc.unit+".service")
+		if err := os.Remove(unitFile); err != nil && !os.IsNotExist(err) {
+			a.warnf("移除 systemd unit 失败 %s：%v", unitFile, err)
+		}
 	}
-	// 完全清除在下方 rm -rf configDir 一并完成（含旧清单文件）
+	// 完全清除在下方 RemoveAll configDir 一并完成（含旧清单文件）
 	if data, err := os.ReadFile("/etc/local.d/sing-box.start"); err == nil && strings.Contains(string(data), "sing-box-manual-autostart") {
 		os.Remove("/etc/local.d/sing-box.start")
 	}
 	a.removeSbShortcut()
-	cmdOK("systemctl", "daemon-reload")
-	os.RemoveAll(filepath.Join(a.systemdDir, "sing-box.service.d"))
+	if lookPath("systemctl") {
+		cmdOK("systemctl", "daemon-reload")
+	}
+	if err := os.RemoveAll(filepath.Join(a.systemdDir, "sing-box.service.d")); err != nil {
+		a.errf("卸载中止：删除 %s 失败：%v，配置未清除", filepath.Join(a.systemdDir, "sing-box.service.d"), err)
+		a.fixf("手动删除该目录后重跑卸载")
+		return 1
+	}
+	// 删服务定义后进程可能被 supervisor 拉起：删配置前再验一次死
+	if !a.waitConfigProcessesDead() {
+		a.errf("卸载中止：服务定义删除后仍有指向 %s 的进程存活（pid %v），配置未清除", a.configDir, a.configDirProcesses())
+		a.fixf("手动 kill 上述进程并确认已死后重跑卸载")
+		return 1
+	}
 	stateF := a.installStateFile()
 	if data, err := os.ReadFile(stateF); err == nil {
 		sysctlContent, _ := os.ReadFile(a.sysctlConf)
@@ -1744,10 +1944,19 @@ func (a *app) doUninstall() {
 	} else {
 		a.warnf("无安装状态记录（旧版本安装）：为避免误伤，未删除 sysctl 优化项与防火墙放行，请手动核对 /etc/sysctl.conf 与防火墙规则")
 	}
-	os.RemoveAll(a.configDir)
+	if err := os.RemoveAll(a.configDir); err != nil {
+		a.errf("卸载未完成：删除 %s 失败：%v，未宣称清除（残留文件仍在）", a.configDir, err)
+		a.fixf("手动 rm -rf %s 后确认，或修好权限后重跑卸载", a.configDir)
+		return 1
+	}
+	if _, err := os.Stat(a.configDir); err == nil {
+		a.errf("卸载未完成：%s 删除后仍存在，未宣称清除", a.configDir)
+		return 1
+	}
 	a.logf("已卸载并完全清除 %s，sysctl 与防火墙放行已恢复（重装为全新凭证和参数）", a.configDir)
 	// B2：菜单保留但内存状态重置，旧 token/协议/Argo 不带进下一次安装
 	a.resetAppAfterUninstall()
+	return 0
 }
 
 func (a *app) doStatus() {
@@ -1795,53 +2004,103 @@ func cliMutatingCmd(cmd, statsAction string) bool {
 	return false
 }
 
-// acquireCLILock CLI 入口锁文件尝试：变更类命令全程独占
-// configDir/.sb-cli.lock，防两个 sb 同时安装/改参/卸载互相踩。
-// 返回 (锁文件, 是否可继续)；已被占用时报错并返回 false。
-// 锁文件本身打不开（权限等）只警告放行，后续 checkRoot 等会给出
-// 真正的失败原因。守护的 .sb-agent.lock 是另一把短锁，互不阻塞。
+// peekCLICommand 只看 argv 首词定命令（不 load、不改状态）：runCLI 先据此
+// 拿锁，再 parseArgs 在锁内 load/derive，防 parse 前读到旧状态、
+// 拿锁后另一进程已改完配置还按旧状态生成。别名映射与 parseArgs 共用。
+func peekCLICommand(args []string) (string, string) {
+	if len(args) == 0 {
+		return "menu", ""
+	}
+	cmd := args[0]
+	switch cmd {
+	case "-l":
+		cmd = "fast"
+	case "-n":
+		cmd = "nodes"
+	case "-d":
+		cmd = "change"
+	case "-r":
+		cmd = "protocols"
+	case "-s":
+		cmd = "toggle-singbox"
+	case "-a":
+		cmd = "toggle-argo"
+	case "-t":
+		cmd = "stats"
+	case "-v":
+		cmd = "update"
+	case "-u":
+		cmd = "uninstall"
+	}
+	if cmd == "stats" && len(args) > 1 && args[1] == "reset" {
+		return cmd, "reset"
+	}
+	return cmd, ""
+}
+
+// cliLockPathIn CLI 锁文件路径：放 /run（a.runDir，SB_RUN_DIR 可改）而非
+// configDir——卸载 RemoveAll(configDir) 不再删掉正持有的锁文件、
+// 菜单卸载后也不用重锁；文件名带 configDir 哈希区分多实例。
+func (a *app) cliLockPathIn(dir string) string {
+	abs, err := filepath.Abs(a.configDir)
+	if err != nil {
+		abs = a.configDir
+	}
+	sum := sha256.Sum256([]byte(filepath.Clean(abs)))
+	return filepath.Join(dir, "sb-cli-"+hex.EncodeToString(sum[:8])+".lock")
+}
+
+// acquireCLILock CLI 入口锁：变更类命令全程独占 /run/sb-cli-<哈希>.lock，
+// 防两个 sb 同时安装/改参/卸载互相踩。返回 (锁文件, 是否可继续)。
+// /run 不可写（非 root/容器无 /run）时回退 os.TempDir：回退锁与 /run 锁
+// 互不互斥，但能写 /run 的是 root、回退的多为非 root，其变更操作会被
+// checkRoot 挡下，实际并发改配置的窗口不存在。两处都打不开只警告放行，
+// 后续 checkRoot 等会给出真正的失败原因。守护的 .sb-agent.lock 是另一把
+// 短锁（configDir 内），互不阻塞。
 func (a *app) acquireCLILock(cmd, statsAction string) (*os.File, bool) {
 	if !cliMutatingCmd(cmd, statsAction) {
 		return nil, true
 	}
-	if _, err := os.Stat(a.configDir); err != nil {
-		switch cmd {
-		case "menu", "fast", "install", "setup", "generate-config":
-			// 这些路径本来就会建配置目录，提前建好放锁文件
-			if err := os.MkdirAll(a.configDir, 0o755); err != nil {
-				a.warnf("创建 %s 失败，跳过并发锁：%v", a.configDir, err)
-				return nil, true
-			}
-		default:
-			return nil, true // 未安装：交给 requireInstalled 等原有提示
-		}
+	dirs := []string{a.runDir}
+	if tmp := os.TempDir(); tmp != a.runDir {
+		dirs = append(dirs, tmp)
 	}
-	lock, err := tryFlockFile(filepath.Join(a.configDir, cliLockName), 0)
-	if err != nil {
-		if errors.Is(err, os.ErrPermission) {
-			return nil, true // 非 root 看菜单等：静默放行，变更操作自有 checkRoot
+	var lastErr error
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		lock, err := tryFlockFile(a.cliLockPathIn(dir), 0)
+		if err == nil {
+			return lock, true
 		}
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			a.errf("另一个 sb 正在运行（菜单/安装/改参数），为防并发改坏配置已中止")
 			a.fixf("等它结束或退出那个菜单后重跑")
 			return nil, false
 		}
-		a.warnf("并发锁获取失败，继续执行：%v", err)
-		return nil, true
+		lastErr = err // 打不开（/run 不可写等）：试下一个目录回退
 	}
-	return lock, true
+	if errors.Is(lastErr, os.ErrPermission) {
+		return nil, true // 非 root 看菜单等：静默放行，变更操作自有 checkRoot
+	}
+	a.warnf("并发锁获取失败，继续执行：%v", lastErr)
+	return nil, true
 }
 
 // runCLI 入口分发，返回退出码
 func runCLI(args []string) int {
 	a := newApp()
-	cmd, statsAction := a.parseArgs(args)
-	a.trimTokenFields()
+	// 先 peek 命令拿锁、再 parseArgs：load/derive 在锁内刷新状态，
+	// 不再 parse 时读旧状态、拿锁后按过期状态生成
+	cmd, statsAction := peekCLICommand(args)
 	lock, ok := a.acquireCLILock(cmd, statsAction)
 	if !ok {
 		return 1
 	}
 	defer unlockFlock(lock)
+	cmd, statsAction = a.parseArgs(args)
+	a.trimTokenFields()
 	switch cmd {
 	case "menu":
 		a.mainMenu()
@@ -1872,7 +2131,7 @@ func runCLI(args []string) int {
 	case "update-agent":
 		return a.doUpdateAgent()
 	case "uninstall":
-		a.doUninstall()
+		return a.doUninstall()
 	case "status":
 		a.doStatus()
 	case "port-map":
