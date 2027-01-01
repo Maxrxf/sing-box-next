@@ -712,11 +712,11 @@ func (a *app) startService() {
 			}
 			a.println(strings.Join(lines, "\n"))
 		}
-		os.Exit(1)
+		exitNow(1)
 	}
 	if err := runCmd("systemctl", "restart", "sing-box"); err != nil {
-		// 与 bash set -e 一致：restart 失败直接退出（sandbox 无 systemd 时 exit 非 0）
-		os.Exit(5)
+		// 与 bash set -e 一致：restart 失败直接退出码 5（sandbox 无 systemd 时 exit 非 0）
+		exitNow(5)
 	}
 	time.Sleep(2 * time.Second)
 	if cmdOK("systemctl", "is-active", "--quiet", "sing-box") {
@@ -731,7 +731,7 @@ func (a *app) startService() {
 		a.errf("sing-box 启动失败（常见：端口被占用/配置错误）")
 		a.fixf("看日志 journalctl -u sing-box -n 50 --no-pager；端口占用则 sb -d 第 1 项换端口，配置问题重跑 generate-config")
 		a.println(cmdOut("journalctl", "-u", "sing-box", "-n", "50", "--no-pager"))
-		os.Exit(1)
+		exitNow(1)
 	}
 }
 
