@@ -48,12 +48,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
 )
 
-const version = "sb-agent v2.0.1"
+const version = "sb-agent v2.0.2"
 
 type config struct {
 	configDir          string
@@ -132,20 +134,22 @@ daemon:
 		return
 	}
 
+	// 守护内存压榨（v7.4）：守护是低并发常驻进程，堆目标压小、GC 勤一点；
+	// GOMAXPROCS 封顶 2（多核机上每 P 一份 mcache/线程栈，封顶省 RSS，
+	// ws 转发与订阅渲染 2 核绰绰有余；用户已用环境变量设得更低时不抬高）。
+	// SetMemoryLimit 为软上限：ws 连接多、缓冲在用时运行时可超限，不会 OOM，
+	// 代价是堆接近上限时 GC 更勤。
+	debug.SetGCPercent(50)
+	debug.SetMemoryLimit(8 << 20)
+	if runtime.GOMAXPROCS(0) > 2 {
+		runtime.GOMAXPROCS(2)
+	}
+
 	log.Printf("%s starting: config-dir=%s dispatch=127.0.0.1:%d subscribe-port=%d subscribe=%v ws-proxy=%v watch=%v stats=%v tunnel-heal=%v",
 		version, cfg.configDir, cfg.dispatchPort, cfg.subscribePort, cfg.subscribe, cfg.wsProxy, cfg.watch, cfg.stats,
 		cfg.argoRestartCmd != "")
 
-	go logRotateLoop()
-	if cfg.argoRestartCmd != "" {
-		go tunnelHealthLoop()
-	}
-	if cfg.stats {
-		go statsLoop()
-	}
-	if cfg.watch {
-		go watchLoop()
-	}
+	go daemonScheduler()
 
 	// 订阅端口（18082）：只服务订阅路径，兼容旧固定隧道 ingress 直指此端口。
 	// 与 dispatch 端口相同或为 0 时不重复监听。
@@ -154,6 +158,8 @@ daemon:
 			Addr:              fmt.Sprintf("127.0.0.1:%d", cfg.subscribePort),
 			Handler:           http.HandlerFunc(subscribeOnlyHandler),
 			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       60 * time.Second, // 回收空闲 keep-alive 连接的 goroutine/缓冲
+			MaxHeaderBytes:    64 << 10,
 		}
 		go func() {
 			if err := subSrv.ListenAndServe(); err != nil {
@@ -166,9 +172,86 @@ daemon:
 		Addr:              fmt.Sprintf("127.0.0.1:%d", cfg.dispatchPort),
 		Handler:           http.HandlerFunc(dispatchHandler),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second, // 只回收空闲 keep-alive，ws 升级后劫持连接不受影响
+		MaxHeaderBytes:    64 << 10,
 		// 不设 Read/WriteTimeout：ws 长连接不能被掐断。
 	}
 	log.Fatal(srv.ListenAndServe())
+}
+
+// ---------- 守护周期任务（单 ticker 调度，v7.4）----------
+//
+// 原 logRotate/stats/watch/tunnelHealth 四个 goroutine 各自 Sleep 轮询，
+// 合并为一个 1 秒 ticker 按到期时间串行执行，省 goroutine 栈与定时器。
+// 各任务周期与首轮时机与合并前一致：轮转/统计/watcher 立即首跑，
+// 健康检查首轮延迟一个周期（给新域名留 DNS 传播时间）。
+// 串行代价：健康检查重启 cloudflared（罕见）期间其余任务顺延，
+// 到期任务在重启返回后立即补跑；统计是增量聚合，顺延只放大一次采样间隔。
+// 每 60 秒 FreeOSMemory：把订阅渲染/ws 转发突发后空闲的堆页还给 OS
+// （默认 scavenger 用 MADV_FREE，页仍计 RSS 直到内核回收）。
+func daemonScheduler() {
+	now := time.Now()
+	nextRotate := now
+	nextStats := now
+	nextWatch := now
+	var health *tunnelHealthState
+	healthInterval := time.Duration(cfg.tunnelHealthSec) * time.Second
+	if healthInterval < time.Second {
+		healthInterval = 60 * time.Second
+	}
+	nextHealth := now.Add(healthInterval)
+	if cfg.argoRestartCmd != "" {
+		cooldown := time.Duration(cfg.tunnelHealCooldown) * time.Second
+		if cooldown < 0 {
+			cooldown = 300 * time.Second
+		}
+		restartCmd := cfg.argoRestartCmd
+		health = &tunnelHealthState{
+			cooldown: cooldown,
+			check:    resolveDomainHealthy,
+			restart:  func() error { return runRestartCmd(restartCmd) },
+			now:      time.Now,
+		}
+		log.Printf("隧道健康自愈已启用：每 %s 检查临时域名解析，连续 %d 次失败重启 cloudflared（冷却 %s，最多连续 %d 次）",
+			healthInterval, tunnelHealFailThreshold, cooldown, tunnelHealMaxAttempts)
+	}
+	nextFree := now.Add(60 * time.Second)
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		now = time.Now()
+		if !now.Before(nextRotate) {
+			for _, name := range logRotateFiles {
+				rotateLogFile(filepath.Join(cfg.configDir, name))
+			}
+			nextRotate = now.Add(60 * time.Second)
+		}
+		if cfg.stats && !now.Before(nextStats) {
+			_ = statsSampleOnce()
+			nextStats = now.Add(5 * time.Second)
+		}
+		if cfg.watch && !now.Before(nextWatch) {
+			if domain := fetchTempDomainFrom(cfg.metricsPort); domain != "" &&
+				domain != readStateFile(".argo-domain") {
+				refreshTempDomain(domain)
+			}
+			nextWatch = now.Add(10 * time.Second)
+		}
+		if health != nil && !now.Before(nextHealth) {
+			domain := readStateFile(".argo-domain")
+			metricsDomain := ""
+			if cfg.metricsPort > 0 {
+				metricsDomain = fetchTempDomainFrom(cfg.metricsPort)
+			}
+			health.step(domain, metricsDomain)
+			nextHealth = time.Now().Add(healthInterval)
+		}
+		if !now.Before(nextFree) {
+			debug.FreeOSMemory()
+			nextFree = now.Add(60 * time.Second)
+		}
+		<-ticker.C
+	}
 }
 
 // ---------- 订阅服务 ----------
@@ -410,7 +493,21 @@ func currentWSPath() string {
 	return wsPathCached
 }
 
+// ws 转发缓冲池：ReverseProxy 默认每方向现分配 32KB，连接多时反复分配；
+// 池化复用降堆峰值。ws 长连接占用期间缓冲不回池，断开后复用。
+type bufferPool struct{ pool sync.Pool }
+
+func (p *bufferPool) Get() []byte {
+	if b, ok := p.pool.Get().(*[]byte); ok {
+		return *b
+	}
+	return make([]byte, 32*1024)
+}
+
+func (p *bufferPool) Put(b []byte) { p.pool.Put(&b) }
+
 var wsProxy = &httputil.ReverseProxy{
+	BufferPool: &bufferPool{},
 	Director: func(r *http.Request) {
 		r.URL.Scheme = "http"
 		r.URL.Host = cfg.wsOrigin
@@ -509,16 +606,6 @@ func refreshTempDomainFiles(configDir, domain string) {
 	}
 	_ = os.WriteFile(filepath.Join(configDir, ".argo-domain"), []byte(domain), 0o644)
 	log.Printf("Argo ws 临时隧道域名已刷新：%s", domain)
-}
-
-func watchLoop() {
-	for {
-		domain := fetchTempDomainFrom(cfg.metricsPort)
-		if domain != "" && domain != readStateFile(".argo-domain") {
-			refreshTempDomain(domain)
-		}
-		time.Sleep(10 * time.Second)
-	}
 }
 
 // ---------- 流量统计采样（等价 stats-sampler.py，状态格式不变）----------
@@ -716,13 +803,6 @@ func statsReset() error {
 	return saveStatsState(st)
 }
 
-func statsLoop() {
-	for {
-		_ = statsSampleOnce()
-		time.Sleep(5 * time.Second)
-	}
-}
-
 // ---------- 日志轮转（copytruncate，超 5MB 保留尾部 1MB）----------
 
 const (
@@ -731,15 +811,6 @@ const (
 )
 
 var logRotateFiles = []string{"log/sing-box.log", "log/argo.log", "log/agent.log"}
-
-func logRotateLoop() {
-	for {
-		for _, name := range logRotateFiles {
-			rotateLogFile(filepath.Join(cfg.configDir, name))
-		}
-		time.Sleep(60 * time.Second)
-	}
-}
 
 // rotateLogFile：文件超阈值时把尾部 keep 字节搬到文件头再截断（copytruncate）。
 // sing-box/cloudflared/agent 自身均以 O_APPEND（shell >> / OpenRC output_log）
@@ -954,39 +1025,5 @@ func (s *tunnelHealthState) step(domain, metricsDomain string) {
 	log.Printf("隧道自愈：%s 连续解析失败，重启 cloudflared 换新域名（第 %d/%d 次）", domain, s.healAttempts, tunnelHealMaxAttempts)
 	if err := s.restart(); err != nil {
 		log.Printf("隧道自愈：重启命令失败：%v", err)
-	}
-}
-
-// tunnelHealthLoop：周期检查 ws 临时域名解析，坏域名自动重启 cloudflared。
-// 重启命令由脚本注册服务时经 --argo-restart-cmd 传入：临时隧道模式重启主
-// 隧道 argo，Token 模式（订阅固定、ws 临时）重启 ws 临时隧道 argo-ws；
-// metrics 端口同为 ws 临时隧道 metrics。首轮延迟一个周期再查，给刚注册的
-// 新域名留 DNS 传播时间。
-func tunnelHealthLoop() {
-	restartCmd, metricsPort := cfg.argoRestartCmd, cfg.metricsPort
-	interval := time.Duration(cfg.tunnelHealthSec) * time.Second
-	if interval < time.Second {
-		interval = 60 * time.Second
-	}
-	cooldown := time.Duration(cfg.tunnelHealCooldown) * time.Second
-	if cooldown < 0 {
-		cooldown = 300 * time.Second
-	}
-	state := &tunnelHealthState{
-		cooldown: cooldown,
-		check:    resolveDomainHealthy,
-		restart:  func() error { return runRestartCmd(restartCmd) },
-		now:      time.Now,
-	}
-	log.Printf("隧道健康自愈已启用：每 %s 检查临时域名解析，连续 %d 次失败重启 cloudflared（冷却 %s，最多连续 %d 次）",
-		interval, tunnelHealFailThreshold, cooldown, tunnelHealMaxAttempts)
-	for {
-		time.Sleep(interval)
-		domain := readStateFile(".argo-domain")
-		metricsDomain := ""
-		if metricsPort > 0 {
-			metricsDomain = fetchTempDomainFrom(metricsPort)
-		}
-		state.step(domain, metricsDomain)
 	}
 }
