@@ -3,8 +3,11 @@ package main
 import (
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -410,5 +413,313 @@ func TestAudit2WsPathAndNoUtls(t *testing.T) {
 	links, _ = os.ReadFile(filepath.Join(out, "links.txt"))
 	if !strings.Contains(string(links), "path=%2Flegacy123-vless") {
 		t.Errorf("legacy ws path not reused:\n%s", links)
+	}
+}
+
+// 随机方案：结构与默认骨架一致（stop=8、0..7 行、2 行 4 个 checkpoint），
+// 各范围在默认 ±25% 温和带内，均值不激进放大。
+func TestRandomAnyTLSPaddingSchemeMild(t *testing.T) {
+	defaults := map[int][][2]int{
+		0: {{30, 30}},
+		1: {{100, 400}},
+		2: {{400, 500}, {500, 1000}, {500, 1000}, {500, 1000}, {500, 1000}},
+		3: {{9, 9}, {500, 1000}},
+		4: {{500, 1000}},
+		5: {{500, 1000}},
+		6: {{500, 1000}},
+		7: {{500, 1000}},
+	}
+	seen := map[string]bool{}
+	for i := 0; i < 200; i++ {
+		scheme := randomAnyTLSPaddingScheme()
+		if !validAnyTLSPaddingScheme(scheme) {
+			t.Fatalf("generated scheme invalid: %v", scheme)
+		}
+		seen[strings.Join(scheme, "|")] = true
+		if scheme[0] != "stop=8" || len(scheme) != 9 {
+			t.Fatalf("scheme shape: %v", scheme)
+		}
+		for _, line := range scheme[1:] {
+			k, v, _ := strings.Cut(line, "=")
+			idx, _ := strconv.Atoi(k)
+			var ranges [][2]int
+			checkpoints := 0
+			for _, item := range strings.Split(v, ",") {
+				if item == "c" {
+					checkpoints++
+					continue
+				}
+				loS, hiS, _ := strings.Cut(item, "-")
+				lo, _ := strconv.Atoi(loS)
+				hi, _ := strconv.Atoi(hiS)
+				ranges = append(ranges, [2]int{lo, hi})
+			}
+			if idx == 2 && checkpoints != 4 {
+				t.Fatalf("line2 checkpoints=%d want 4: %s", checkpoints, line)
+			}
+			def := defaults[idx]
+			if len(ranges) != len(def) {
+				t.Fatalf("line %s ranges=%d want %d", line, len(ranges), len(def))
+			}
+			for j, r := range ranges {
+				d := def[j]
+				// 温和带：边界在默认 ±30% 内（固定值行允许小宽度展开）
+				if float64(r[0]) < float64(d[0])*0.7 || float64(r[0]) > float64(d[0])*1.3 ||
+					float64(r[1]) < float64(d[1])*0.7 || float64(r[1]) > float64(d[1])*1.35 {
+					t.Fatalf("line %s range %v outside mild band of default %v", line, r, d)
+				}
+				if r[1] < r[0] || (d[1] > d[0] && r[1] <= r[0]) {
+					t.Fatalf("line %s empty range %v", line, r)
+				}
+			}
+		}
+	}
+	if len(seen) < 190 {
+		t.Fatalf("schemes not random enough: %d unique / 200", len(seen))
+	}
+}
+
+func TestValidAnyTLSPaddingScheme(t *testing.T) {
+	good := []string{"stop=8", "0=30-30", "1=100-400",
+		"2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000",
+		"3=9-9,500-1000", "4=500-1000", "5=500-1000", "6=500-1000", "7=500-1000"}
+	if !validAnyTLSPaddingScheme(good) {
+		t.Fatal("default scheme should be valid")
+	}
+	for _, bad := range [][]string{
+		nil, {}, {"stop=8"}, {"0=abc"}, {"0=50-10"}, {"0=1-99999"},
+		{"0=1-2", "0=3-4"}, {"x=1-2"}, {"stop=0", "0=1-2"}, {"0="},
+		{"0=1-2;rm"}, {"64=1-2"},
+	} {
+		if validAnyTLSPaddingScheme(bad) {
+			t.Errorf("scheme %v should be invalid", bad)
+		}
+	}
+}
+
+func anytlsSchemeOf(t *testing.T, out string) (in, outb []string) {
+	t.Helper()
+	cfg := readJSON(t, filepath.Join(out, "config.json"))
+	for _, iv := range cfg["inbounds"].([]any) {
+		m := iv.(map[string]any)
+		if m["tag"] == "anytls-reality" {
+			for _, v := range m["padding_scheme"].([]any) {
+				in = append(in, v.(string))
+			}
+		}
+	}
+	ob := findOutbound(t, out, "anytls")
+	if _, ok := ob["padding_scheme"]; ok {
+		// sing-box anytls 出站无此字段，写了客户端 check 报错；
+		// 方案由服务端协议内下发同步，出站不得携带
+		t.Fatalf("outbound must not carry padding_scheme: %v", ob)
+	}
+	return in, in
+}
+
+// 新装无方案随机生成（只写入站，协议内下发客户端同步）；存量原样复用不轮换。
+func TestGenAnyTLSPaddingSyncAndReuse(t *testing.T) {
+	out := runGenParams(t, testParams())
+	in, outb := anytlsSchemeOf(t, out)
+	if !validAnyTLSPaddingScheme(in) {
+		t.Fatalf("generated inbound scheme invalid: %v", in)
+	}
+	if strings.Join(in, "|") != strings.Join(outb, "|") {
+		t.Fatalf("inbound/outbound scheme mismatch:\n%v\n%v", in, outb)
+	}
+
+	stored := []string{"stop=8", "0=28-34", "1=90-380",
+		"2=420-480,c,520-960,c,480-1040,c,510-990,c,490-1010",
+		"3=8-11,530-970", "4=470-1030", "5=510-980", "6=490-1020", "7=520-950"}
+	p := testParams()
+	p.AnyTLSPadding = stored
+	out = runGenParams(t, p)
+	in, outb = anytlsSchemeOf(t, out)
+	if strings.Join(in, "|") != strings.Join(stored, "|") ||
+		strings.Join(outb, "|") != strings.Join(stored, "|") {
+		t.Fatalf("stored scheme not reused:\nin=%v\nout=%v", in, outb)
+	}
+
+	// 非法存量方案不复用，重新随机生成合法方案
+	p.AnyTLSPadding = []string{"0=broken"}
+	out = runGenParams(t, p)
+	in, _ = anytlsSchemeOf(t, out)
+	if !validAnyTLSPaddingScheme(in) || len(in) != 9 {
+		t.Fatalf("invalid stored scheme should regenerate: %v", in)
+	}
+}
+
+// derive 从存量 config 读回 padding_scheme；无方案/非法方案不读回。
+func TestDeriveAnyTLSPadding(t *testing.T) {
+	mk := func(t *testing.T, inbound string) *app {
+		t.Helper()
+		a := newApp()
+		a.configDir = t.TempDir()
+		if err := os.MkdirAll(filepath.Join(a.configDir, "conf"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cfg := `{"inbounds":[` + inbound + `]}`
+		if err := os.WriteFile(a.configFile(), []byte(cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		a.deriveStateFromConfig()
+		return a
+	}
+	a := mk(t, `{"type":"anytls","tag":"anytls-reality","listen_port":8443,`+
+		`"users":[{"password":"x"}],`+
+		`"padding_scheme":["stop=8","0=28-34","1=90-380","2=420-480,c,520-960,c,480-1040,c,510-990,c,490-1010","3=8-11,530-970","4=470-1030","5=510-980","6=490-1020","7=520-950"],`+
+		`"tls":{"server_name":"gateway.icloud.com","reality":{"private_key":"x","short_id":["eeee5555"]}}}`)
+	if len(a.derivedAnyTLSPad) != 9 || a.derivedAnyTLSPad[1] != "0=28-34" {
+		t.Fatalf("derived padding = %v", a.derivedAnyTLSPad)
+	}
+	// 旧版无 padding_scheme：不读回，生成时随机
+	a = mk(t, `{"type":"anytls","tag":"anytls-reality","listen_port":8443,"users":[{"password":"x"}]}`)
+	if a.derivedAnyTLSPad != nil {
+		t.Fatalf("no-scheme config derived %v", a.derivedAnyTLSPad)
+	}
+	// 非法方案不读回
+	a = mk(t, `{"type":"anytls","tag":"anytls-reality","listen_port":8443,"users":[{"password":"x"}],"padding_scheme":["0=broken"]}`)
+	if a.derivedAnyTLSPad != nil {
+		t.Fatalf("invalid scheme derived %v", a.derivedAnyTLSPad)
+	}
+}
+
+const mockWarpResp = `{"id":"dev1","token":"tok1","config":{
+ "client_id":"AQID",
+ "interface":{"addresses":{"v4":"172.16.0.2","v6":"2606:4700:110:abcd::2"}},
+ "peers":[{"public_key":"bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+   "endpoint":{"host":"engage.cloudflareclient.com:2408","v4":"162.159.192.1:2408","v6":"[2606:4700:d0::a29f:c001]:2408"}}]}}`
+
+func TestParseWarpRegResponse(t *testing.T) {
+	w, err := parseWarpRegResponse([]byte(mockWarpResp), "priv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.AddressV4 != "172.16.0.2" || w.PeerEndpoint != "engage.cloudflareclient.com:2408" {
+		t.Fatalf("字段错: %+v", w)
+	}
+	if len(w.Reserved) != 3 || w.Reserved[0] != 1 || w.Reserved[2] != 3 {
+		t.Fatalf("reserved 错: %v", w.Reserved)
+	}
+	if _, err := parseWarpRegResponse([]byte(`{}`), "p"); err == nil {
+		t.Fatal("空响应应报错")
+	}
+}
+
+func TestEnsureWarpMockRegisterAndReuse(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		calls++
+		var body map[string]string
+		if json.NewDecoder(r.Body).Decode(&body) != nil || body["key"] == "" {
+			t.Error("注册请求缺 key")
+		}
+		rw.Write([]byte(mockWarpResp))
+	}))
+	defer srv.Close()
+	t.Setenv("SB_WARP_REG_URL", srv.URL)
+	dir := t.TempDir()
+	a := &app{configDir: dir, warp: "true", out: &strings.Builder{}, errOut: &strings.Builder{}}
+	w, err := a.ensureWarp()
+	if err != nil || w == nil {
+		t.Fatalf("注册失败: %v", err)
+	}
+	fi, err := os.Stat(filepath.Join(dir, ".warp.json"))
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf(".warp.json 权限错: %v %v", fi, err)
+	}
+	if _, err := a.ensureWarp(); err != nil || calls != 1 {
+		t.Fatalf("应复用不重复注册 calls=%d err=%v", calls, err)
+	}
+	a.warpForce = true
+	if _, err := a.ensureWarp(); err != nil || calls != 2 {
+		t.Fatalf("强制应重新注册 calls=%d err=%v", calls, err)
+	}
+	a.warp = "false"
+	if w, err := a.ensureWarp(); w != nil || err != nil || calls != 2 {
+		t.Fatal("关闭时不应注册")
+	}
+}
+
+func TestWarpInjectServerConfig(t *testing.T) {
+	w, _ := parseWarpRegResponse([]byte(mockWarpResp), "privkey")
+	dir := t.TempDir()
+	g := &genOut{p: &genParams{Warp: w}, dir: dir}
+	if err := g.assembleServerConfig(); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(filepath.Join(dir, "config.json"))
+	s := string(data)
+	for _, want := range []string{`"endpoints"`, `"type": "wireguard"`, `"tag": "warp"`,
+		`"geosite-netflix"`, `"geosite-openai"`, `"final": "direct"`,
+		`"http_clients"`, `"tag": "rule-set-direct"`, `"detour": "direct"`,
+		`"default_http_client": "rule-set-direct"`,
+		`"ntp"`, `"server": "time.apple.com"`, `"interval": "30m0s"`,
+		`"url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/{tag}.srs"`,
+		`"reserved"`} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("config 缺 %s:\n%s", want, s)
+		}
+	}
+	if strings.Contains(s, "download_detour") {
+		t.Fatalf("download_detour 已弃用不应再生成:\n%s", s)
+	}
+	// allowed_ips 必须显式双栈：省略默认双栈是 1.15 才有，
+	// 1.14 check 报 missing allowed ips for peer 0
+	if !strings.Contains(s, `"allowed_ips"`) ||
+		!strings.Contains(s, `"0.0.0.0/0"`) || !strings.Contains(s, `"::/0"`) {
+		t.Fatalf("allowed_ips 应显式双栈生成:\n%s", s)
+	}
+	// tag 数组一条定义 8 个规则集，update_interval 省略（默认 1d）
+	if strings.Contains(s, "update_interval") || strings.Count(s, `"type": "remote"`) != 1 {
+		t.Fatalf("规则集应为 tag 数组单条定义且无 update_interval:\n%s", s)
+	}
+	// cache_file：WARP 开注入（持久化规则集），stats 关时无 clash_api，
+	// buffer_size 是 1.15 字段不写（服务端稳定版 1.14）
+	if !strings.Contains(s, `"cache_file"`) || !strings.Contains(s, `"path": "conf/cache.db"`) {
+		t.Fatalf("WARP 开应注入 cache_file conf/cache.db:\n%s", s)
+	}
+	if strings.Contains(s, "clash_api") || strings.Contains(s, "buffer_size") {
+		t.Fatalf("stats 关不应有 clash_api，buffer_size 不应生成:\n%s", s)
+	}
+	// WARP+stats 同开：experimental 合并 cache_file+clash_api，path 绝对
+	g3 := &genOut{p: &genParams{Warp: w, StatsEnabled: true, StatsSecret: "x", StatsPort: 19090,
+		Info: &genInfo{ConfigDir: "/etc/sing-box"}}, dir: dir}
+	if err := g3.assembleServerConfig(); err != nil {
+		t.Fatal(err)
+	}
+	data, _ = os.ReadFile(filepath.Join(dir, "config.json"))
+	s = string(data)
+	if strings.Count(s, `"experimental"`) != 1 || !strings.Contains(s, `"cache_file"`) ||
+		!strings.Contains(s, `"clash_api"`) || !strings.Contains(s, `"path": "/etc/sing-box/conf/cache.db"`) {
+		t.Fatalf("WARP+stats 应合并 experimental 且 path 绝对:\n%s", s)
+	}
+	// WARP 关 stats 开：只有 clash_api，无 cache_file
+	g4 := &genOut{p: &genParams{StatsEnabled: true, StatsSecret: "x", StatsPort: 19090}, dir: dir}
+	if err := g4.assembleServerConfig(); err != nil {
+		t.Fatal(err)
+	}
+	data, _ = os.ReadFile(filepath.Join(dir, "config.json"))
+	if strings.Contains(string(data), "cache_file") || !strings.Contains(string(data), `"clash_api"`) {
+		t.Fatal("WARP 关 stats 开应只有 clash_api")
+	}
+	// 关：不注入 warp/http_clients/cache_file，ntp 常驻
+	g2 := &genOut{p: &genParams{}, dir: dir}
+	if err := g2.assembleServerConfig(); err != nil {
+		t.Fatal(err)
+	}
+	data, _ = os.ReadFile(filepath.Join(dir, "config.json"))
+	if strings.Contains(string(data), "warp") || strings.Contains(string(data), "http_clients") ||
+		strings.Contains(string(data), "cache_file") || strings.Contains(string(data), "experimental") {
+		t.Fatal("关闭时不应注入 warp/http_clients/cache_file/experimental")
+	}
+	if !strings.Contains(string(data), `"server": "time.apple.com"`) {
+		t.Fatal("ntp 应常驻服务端 config")
+	}
+}
+
+func TestWarpLastArgsRoundTrip(t *testing.T) {
+	if !validLastArgValue("WARP", "true") || validLastArgValue("WARP", "yes") {
+		t.Fatal("WARP 校验错")
 	}
 }
