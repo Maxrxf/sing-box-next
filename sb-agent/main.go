@@ -8,8 +8,7 @@
 //     替换为 Host（域名/IPv4/IPv6 入口得对应节点地址，ws Argo 链接不变；
 //     --dynamic-sub 开启（默认关），--server-ip 告知当前服务器 IP），
 //     行为与原 subscribe-server.py 一致（token 读 .subscribe-token，每请求现读，
-//     重置 token 立即生效）。同时听 dispatch 端口（18080）与订阅端口（18082，
-//     兼容固定隧道旧 ingress 直指订阅端口的配置）。
+//     重置 token 立即生效）。只听 dispatch 端口（18080）。
 //  2. ws/订阅分流：dispatch 端口 18080 作为临时隧道唯一源站，ws path 反代到
 //     sing-box 本机纯 WS 入站 18081（含 WebSocket 升级与长连接双向转发），
 //     订阅路径内部处理，其余 404。临时隧道只起一个 cloudflared 指 18080，
@@ -55,14 +54,12 @@ import (
 	"time"
 )
 
-const version = "sb-agent v2.0.7"
+const version = "sb-agent v2.0.8"
 
 type config struct {
 	configDir          string
 	dispatchPort       int
-	subscribePort      int
 	wsOrigin           string
-	wsPath             string
 	metricsPort        int
 	statsPort          int
 	subscribe          bool
@@ -99,9 +96,7 @@ daemon:
 	var showVersion, once, reset bool
 	flag.StringVar(&cfg.configDir, "config-dir", "/etc/sing-box", "config directory")
 	flag.IntVar(&cfg.dispatchPort, "dispatch-port", agentPort, "ws/subscribe dispatch port (tunnel origin)")
-	flag.IntVar(&cfg.subscribePort, "subscribe-port", subscribePort, "subscribe-only port (legacy ingress compat)")
 	flag.StringVar(&cfg.wsOrigin, "ws-origin", fmt.Sprintf("127.0.0.1:%d", argoOriginPort), "vless-ws origin host:port")
-	flag.StringVar(&cfg.wsPath, "ws-path", "", "ws path override (default: read from config.json)")
 	flag.IntVar(&cfg.metricsPort, "metrics-port", metricsPortWS, "cloudflared metrics port")
 	flag.IntVar(&cfg.statsPort, "stats-port", statsPort, "clash_api port")
 	flag.BoolVar(&cfg.subscribe, "subscribe", true, "serve subscription paths")
@@ -147,28 +142,11 @@ daemon:
 		runtime.GOMAXPROCS(2)
 	}
 
-	log.Printf("%s starting: config-dir=%s dispatch=127.0.0.1:%d subscribe-port=%d subscribe=%v ws-proxy=%v watch=%v stats=%v tunnel-heal=%v",
-		version, cfg.configDir, cfg.dispatchPort, cfg.subscribePort, cfg.subscribe, cfg.wsProxy, cfg.watch, cfg.stats,
+	log.Printf("%s starting: config-dir=%s dispatch=127.0.0.1:%d subscribe=%v ws-proxy=%v watch=%v stats=%v tunnel-heal=%v",
+		version, cfg.configDir, cfg.dispatchPort, cfg.subscribe, cfg.wsProxy, cfg.watch, cfg.stats,
 		cfg.argoRestartCmd != "")
 
 	go daemonScheduler()
-
-	// 订阅端口（18082）：只服务订阅路径，兼容旧固定隧道 ingress 直指此端口。
-	// 与 dispatch 端口相同或为 0 时不重复监听。
-	if cfg.subscribePort > 0 && cfg.subscribePort != cfg.dispatchPort {
-		subSrv := &http.Server{
-			Addr:              fmt.Sprintf("127.0.0.1:%d", cfg.subscribePort),
-			Handler:           http.HandlerFunc(subscribeOnlyHandler),
-			ReadHeaderTimeout: 10 * time.Second,
-			IdleTimeout:       60 * time.Second, // 回收空闲 keep-alive 连接的 goroutine/缓冲
-			MaxHeaderBytes:    64 << 10,
-		}
-		go func() {
-			if err := subSrv.ListenAndServe(); err != nil {
-				log.Printf("subscribe port %d: %v", cfg.subscribePort, err)
-			}
-		}()
-	}
 
 	srv := &http.Server{
 		Addr:              fmt.Sprintf("127.0.0.1:%d", cfg.dispatchPort),
@@ -448,13 +426,6 @@ func notFound(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func subscribeOnlyHandler(w http.ResponseWriter, r *http.Request) {
-	if serveSubscribe(w, r) {
-		return
-	}
-	notFound(w, r)
-}
-
 // ---------- ws/订阅分流 ----------
 
 var (
@@ -463,12 +434,9 @@ var (
 	wsPathAt     time.Time
 )
 
-// currentWSPath：--ws-path 优先；否则从 config.json 找听 18081 的 ws 入站 path（5 秒缓存，
+// currentWSPath：从 config.json 找听 18081 的 ws 入站 path（5 秒缓存，
 // 配置重生成后自动跟随新 UUID path）。
 func currentWSPath() string {
-	if cfg.wsPath != "" {
-		return cfg.wsPath
-	}
 	wsPathMu.Lock()
 	defer wsPathMu.Unlock()
 	if time.Since(wsPathAt) < 5*time.Second {
