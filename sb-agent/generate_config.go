@@ -1,7 +1,6 @@
 package main
 
 import (
-	"crypto/rand"
 	"encoding/base64"
 	"fmt"
 	"net"
@@ -399,6 +398,44 @@ func (a *app) checkGeneratedOutputs() (bool, bool) {
 	return true, true
 }
 
+// 提交快照：check 后提交段任一失败逆序恢复全部目标文件
+// （含被删/新建），不留半新半旧。快照存内存（文件均小）。
+type fileSnap struct {
+	path  string
+	data  []byte
+	perm  os.FileMode
+	exist bool
+}
+
+func snapFiles(paths []string) []fileSnap {
+	out := make([]fileSnap, len(paths))
+	for i, p := range paths {
+		out[i].path = p
+		if data, err := os.ReadFile(p); err == nil {
+			out[i].data, out[i].exist = data, true
+			if info, err := os.Stat(p); err == nil {
+				out[i].perm = info.Mode().Perm()
+			}
+		}
+	}
+	return out
+}
+
+func restoreSnaps(snaps []fileSnap) {
+	for i := len(snaps) - 1; i >= 0; i-- {
+		s := snaps[i]
+		if !s.exist {
+			os.Remove(s.path)
+			continue
+		}
+		perm := s.perm
+		if perm == 0 {
+			perm = 0o600
+		}
+		writeFileAtomicSys(s.path, s.data, perm)
+	}
+}
+
 // writeGeneratedOutputs check 通过后持 state 锁一次性落盘：
 // 暂存凭据（cert/tunnel/token/secret/模板缓存）+ config/sub/info/
 // client/last-args。锁序恒 CLI 锁（调用方 interact 已持有）->
@@ -417,12 +454,24 @@ func (a *app) writeGeneratedOutputs() bool {
 		a.genFatal(fmt.Sprintf("稍后重跑 generate-config；持续失败检查 %s 可写且无残留 sb 进程", a.configDir),
 			"拿不到状态锁 %s（守护 watcher/cert 同步/统计正占用或锁文件不可写）：%v，未落盘任何文件", stateLockName, err)
 	}
+	snaps := snapFiles([]string{
+		a.configFile(), a.lastArgsFile(), a.subTxtFile(), a.subB64File(),
+		a.subInfoFile(), a.clientConfigFile(), a.certFile(), a.keyFile(),
+		a.cert200File(), a.tunnelJSONFile(), a.tunnelYMLFile(),
+		a.argoTokenFile(), a.argoDomainFile(), a.warpFile(),
+		a.clientTemplateCacheFile(), a.clientTemplateSourceFile(),
+		a.subscribeTokenFile(), a.statsSecretFile(),
+	})
 	fail := func(format string, args ...any) {
+		restoreSnaps(snaps)
 		unlockFlock(lock)
 		a.errf(format, args...)
-		a.fixf("已落盘部分可能与旧配置暂时不一致，修好原因后重跑 generate-config 自愈（凭证从文件读回）")
+		a.fixf("已回滚到生成前状态，修好原因后重跑 generate-config")
 		os.RemoveAll(a.genTmp)
 		exitNow(1)
+	}
+	if !a.clearStaleArgoFiles() {
+		fail("清理旧 Argo 凭据失败，未落盘")
 	}
 	// 校验全过后才备份旧配置并一次性落盘（config/sub/info/client/last-args）
 	a.genBackup = ""
@@ -432,13 +481,6 @@ func (a *app) writeGeneratedOutputs() bool {
 			fail("旧配置备份落盘失败（%s）：%v，未覆盖现有配置", bak, err)
 		}
 		a.genBackup = bak // 启动 FATAL 时 startService 据此回滚
-		if baks := a.sortedBackups(); len(baks) > 1 {
-			for _, old := range baks[1:] {
-				if err := os.Remove(old); err != nil {
-					a.warnf("清理旧配置备份 %s 失败（不影响本次生成）：%v", old, err)
-				}
-			}
-		}
 	}
 	// 暂存副作用（cert/tunnel/token/secret/模板缓存）先于 config
 	// 提交：新 config 引用的证书路径内容先到位
@@ -450,7 +492,13 @@ func (a *app) writeGeneratedOutputs() bool {
 	if !a.installTmpFile600("config.json", a.configFile()) {
 		fail("服务端配置落盘失败：%s", a.configFile())
 	}
-	if a.subscribe.or(true) {
+	if !a.subscribe.or(true) {
+		for _, f := range []string{a.subTxtFile(), a.subB64File()} {
+			if err := os.Remove(f); err != nil && !os.IsNotExist(err) {
+				fail("删除旧订阅文件失败 %s：%v", f, err)
+			}
+		}
+	} else {
 		if !a.installTmpFile600("links.txt", a.subTxtFile()) {
 			fail("订阅链接落盘失败：%s/sub/subscription.txt", a.configDir)
 		}
@@ -466,10 +514,17 @@ func (a *app) writeGeneratedOutputs() bool {
 			fail("客户端配置落盘失败：%s/sub/sing-box.json（服务端配置已落盘）", a.configDir)
 		}
 	}
-	ok = a.saveLastArgs() && ok
+	if !a.saveLastArgs() {
+		fail("保存 last-args 失败")
+	}
 	// 旧版临时域名状态文件清理也后移到落盘段（check 失败不动状态）
 	os.Remove(a.argoTempDomainFile())
 	os.Remove(a.argoSubTempDomainFile())
+	if baks := a.sortedBackups(); len(baks) > 1 {
+		for _, old := range baks[1:] {
+			os.Remove(old)
+		}
+	}
 	unlockFlock(lock)
 	a.stage = nil
 	os.RemoveAll(a.genTmp)
@@ -663,7 +718,7 @@ func (a *app) normalizeGenInputs() bool {
 		a.genObfsPass = a.derivedObfsPass // 混淆密码从现有 config 读回复用（字符集同生成侧，防链接 query 注入）
 	} else {
 		raw := make([]byte, 18)
-		rand.Read(raw)
+		mustRand(raw)
 		a.genObfsPass = strings.NewReplacer("/", "", "+", "", "=", "").Replace(base64.StdEncoding.EncodeToString(raw))
 	}
 	if !vObfs(a.hy2Obfs) {
