@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
 	"fmt"
 	"net"
@@ -169,17 +170,12 @@ func (a *app) httpDownloadRetry(url string) []byte {
 	return nil
 }
 
-// sortedBackups 配置备份按修改时间新->旧（Stat 失败排最后，不 panic）
+// sortedBackups 配置备份新->旧：按文件名时间戳后缀排序
+// （.bak.YYYYMMDDHHMMSS 定宽，字典序即时间序），不用 mtime——
+// 旧备份 mtime 被 touch 到未来时曾排第一、修剪误删新备份。
 func (a *app) sortedBackups() []string {
 	baks, _ := filepath.Glob(a.configFile() + ".bak.*")
-	sort.Slice(baks, func(i, j int) bool {
-		si, ei := os.Stat(baks[i])
-		sj, ej := os.Stat(baks[j])
-		if ei != nil || ej != nil {
-			return ei == nil
-		}
-		return si.ModTime().After(sj.ModTime())
-	})
+	sort.Slice(baks, func(i, j int) bool { return baks[i] > baks[j] })
 	return baks
 }
 
@@ -407,33 +403,104 @@ type fileSnap struct {
 	exist bool
 }
 
-func snapFiles(paths []string) []fileSnap {
+// snapFiles 拍快照：只有真不存在才记 exist=false；读错/非普通
+// 文件/悬空链接一律报错中止——当不存在会在回滚时删掉现有凭据。
+func snapFiles(paths []string) ([]fileSnap, error) {
 	out := make([]fileSnap, len(paths))
 	for i, p := range paths {
 		out[i].path = p
-		if data, err := os.ReadFile(p); err == nil {
-			out[i].data, out[i].exist = data, true
-			if info, err := os.Stat(p); err == nil {
-				out[i].perm = info.Mode().Perm()
+		info, err := os.Stat(p)
+		if err != nil {
+			if os.IsNotExist(err) {
+				if _, lerr := os.Lstat(p); lerr == nil {
+					return nil, fmt.Errorf("%s 是悬空链接，拒绝当不存在处理", p)
+				}
+				continue
 			}
+			return nil, fmt.Errorf("快照 %s 失败：%w", p, err)
 		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("%s 不是普通文件，拒绝生成", p)
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return nil, fmt.Errorf("快照 %s 失败：%w", p, err)
+		}
+		out[i].data, out[i].exist, out[i].perm = data, true, info.Mode().Perm()
 	}
-	return out
+	return out, nil
 }
 
-func restoreSnaps(snaps []fileSnap) {
+// restoreSnaps 逆序恢复全部快照（含删新建），任一步失败返回
+// false 但其余照常恢复，不留半新半旧后还报成功。
+func restoreSnaps(snaps []fileSnap) bool {
+	ok := true
 	for i := len(snaps) - 1; i >= 0; i-- {
 		s := snaps[i]
 		if !s.exist {
-			os.Remove(s.path)
+			if err := os.Remove(s.path); err != nil && !os.IsNotExist(err) {
+				ok = false
+			}
 			continue
 		}
 		perm := s.perm
 		if perm == 0 {
 			perm = 0o600
 		}
-		writeFileAtomicSys(s.path, s.data, perm)
+		if writeFileAtomicSys(s.path, s.data, perm) != nil {
+			ok = false
+		}
 	}
+	return ok
+}
+
+// changedSnaps 只留本次提交真正改动（内容/存在性）的快照供
+// 启动回滚，未改动的证书/token 不占内存。
+func changedSnaps(snaps []fileSnap) []fileSnap {
+	var out []fileSnap
+	for _, s := range snaps {
+		data, err := os.ReadFile(s.path)
+		if err != nil {
+			if s.exist || !os.IsNotExist(err) {
+				out = append(out, s)
+			}
+			continue
+		}
+		if !s.exist || !bytes.Equal(data, s.data) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// rollbackGenerated 本次 generate 的新配置启动 FATAL 时全量回滚：
+// config 与证书/token/last-args/sub 等改动文件一并恢复生成前
+// 状态（只恢复 config 会与已轮换的凭据不匹配）。无旧配置
+// （genBackup 空，新装）不回滚；无改动快照时退回 .bak 比对。
+func (a *app) rollbackGenerated() bool {
+	if a.genBackup == "" {
+		return false
+	}
+	if len(a.genSnaps) == 0 {
+		data, err := os.ReadFile(a.genBackup)
+		if err != nil || len(data) == 0 {
+			return false
+		}
+		if cur, err := os.ReadFile(a.configFile()); err == nil && bytes.Equal(cur, data) {
+			return false
+		}
+		if writeFileAtomicSys(a.configFile(), data, 0o600) != nil {
+			return false
+		}
+		a.genBackup = ""
+		return true
+	}
+	ok := restoreSnaps(a.genSnaps)
+	a.genBackup, a.genSnaps = "", nil
+	if !ok {
+		a.warnf("全量回滚未完全成功，部分文件可能仍是新值，请检查 %s 后重跑 generate-config", a.configDir)
+	}
+	return ok
 }
 
 // writeGeneratedOutputs check 通过后持 state 锁一次性落盘：
@@ -454,16 +521,26 @@ func (a *app) writeGeneratedOutputs() bool {
 		a.genFatal(fmt.Sprintf("稍后重跑 generate-config；持续失败检查 %s 可写且无残留 sb 进程", a.configDir),
 			"拿不到状态锁 %s（守护 watcher/cert 同步/统计正占用或锁文件不可写）：%v，未落盘任何文件", stateLockName, err)
 	}
-	snaps := snapFiles([]string{
+	a.genBackup, a.genSnaps = "", nil
+	snaps, err := snapFiles([]string{
 		a.configFile(), a.lastArgsFile(), a.subTxtFile(), a.subB64File(),
 		a.subInfoFile(), a.clientConfigFile(), a.certFile(), a.keyFile(),
 		a.cert200File(), a.tunnelJSONFile(), a.tunnelYMLFile(),
 		a.argoTokenFile(), a.argoDomainFile(), a.warpFile(),
 		a.clientTemplateCacheFile(), a.clientTemplateSourceFile(),
 		a.subscribeTokenFile(), a.statsSecretFile(),
+		a.argoTempDomainFile(), a.argoSubTempDomainFile(),
 	})
+	if err != nil { // 快照不完整不落盘：回滚删凭据比中止更糟
+		unlockFlock(lock)
+		a.genFatal(fmt.Sprintf("检查 %s 下文件权限/形态（须普通文件可读）后重跑 generate-config", a.configDir),
+			"生成前快照失败，未落盘任何文件：%v", err)
+	}
 	fail := func(format string, args ...any) {
-		restoreSnaps(snaps)
+		if !restoreSnaps(snaps) {
+			a.warnf("回滚未完全成功，部分文件可能仍是新值，请检查 %s", a.configDir)
+		}
+		a.genBackup, a.genSnaps = "", nil
 		unlockFlock(lock)
 		a.errf(format, args...)
 		a.fixf("已回滚到生成前状态，修好原因后重跑 generate-config")
@@ -474,7 +551,6 @@ func (a *app) writeGeneratedOutputs() bool {
 		fail("清理旧 Argo 凭据失败，未落盘")
 	}
 	// 校验全过后才备份旧配置并一次性落盘（config/sub/info/client/last-args）
-	a.genBackup = ""
 	if data, err := os.ReadFile(a.configFile()); err == nil {
 		bak := a.configFile() + ".bak." + time.Now().Format("20060102150405")
 		if err := writeFileAtomicSys(bak, data, 0o600); err != nil {
@@ -520,10 +596,20 @@ func (a *app) writeGeneratedOutputs() bool {
 	// 旧版临时域名状态文件清理也后移到落盘段（check 失败不动状态）
 	os.Remove(a.argoTempDomainFile())
 	os.Remove(a.argoSubTempDomainFile())
-	if baks := a.sortedBackups(); len(baks) > 1 {
-		for _, old := range baks[1:] {
+	// 备份只留一份：恒保本次 genBackup（启动回滚源），其余删；
+	// 无本次备份时保文件名时间戳最新的一份。
+	baks := a.sortedBackups()
+	keep := a.genBackup
+	if keep == "" && len(baks) > 0 {
+		keep = baks[0]
+	}
+	for _, old := range baks {
+		if old != keep {
 			os.Remove(old)
 		}
+	}
+	if a.genBackup != "" {
+		a.genSnaps = changedSnaps(snaps) // 启动 FATAL 全量回滚用（新装无旧配置不留）
 	}
 	unlockFlock(lock)
 	a.stage = nil
@@ -699,7 +785,7 @@ func (a *app) normalizeGenInputs() bool {
 	}
 	// 旧版临时域名状态文件清理后移到落盘段（writeGeneratedOutputs），
 	// check 失败时不动任何状态
-	a.stage, a.genBackup = nil, ""
+	a.stage, a.genBackup, a.genSnaps = nil, "", nil
 	if a.argo == triUnset {
 		a.argo = triTrue
 	}
