@@ -112,7 +112,20 @@ func (a *app) acquireCLILock(cmd, statsAction string) (*os.File, bool) {
 }
 
 // runCLI 入口分发，返回退出码
-func runCLI(args []string) int {
+// runCLI CLI 统一出口：深层 fatalf/genFatal/裸退出点以
+// exitError 冒泡到此 recover 转退出码（文案已打印，不补打）；
+// 非 exitError 的 panic 原样 re-panic。菜单内 fatal 同样整
+// 进程退出、不回菜单，与 v7.29 前 os.Exit 语义一致。
+func runCLI(args []string) (code int) {
+	defer func() {
+		if r := recover(); r != nil {
+			if e, ok := r.(exitError); ok {
+				code = e.code
+				return
+			}
+			panic(r)
+		}
+	}()
 	a := newApp()
 	// 先 peek 命令拿锁、再 parseArgs：load/derive 在锁内刷新状态，
 	// 不再 parse 时读旧状态、拿锁后按过期状态生成
@@ -215,7 +228,7 @@ func (a *app) doInstall() {
 	} else {
 		a.infof("已保留现有配置 %s（想重建可用 generate-config）", a.configFile())
 		if err := runCmd(a.binPath, "check", "-c", a.configFile()); err != nil {
-			os.Exit(1)
+			exitNow(1)
 		}
 		a.ensureSubscribeToken()
 		a.resolveAgentMode()
@@ -256,19 +269,34 @@ func (a *app) doUpdate() int {
 		var bak string
 		if data, err := os.ReadFile(a.binPath); err == nil {
 			if f, err := os.CreateTemp("", "sing-box-bak-*"); err == nil {
-				f.Write(data)
-				f.Close()
-				bak = f.Name()
+				// 备份写全才算数：写一半（磁盘满）当有效备份，
+				// 回退时会把截断二进制写回 binPath
+				if n, werr := f.Write(data); werr == nil && n == len(data) && f.Close() == nil {
+					bak = f.Name()
+				} else {
+					f.Close()
+					os.Remove(f.Name())
+					a.warnf("更新前二进制备份失败，本次更新无回退保障")
+				}
 			}
 		}
 		restoreBak := func(msg string) {
-			if bak != "" {
-				if data, err := os.ReadFile(bak); err == nil && len(data) > 0 {
-					writeFileAtomicSys(a.binPath, data, 0o755)
-					a.warnf(msg, strOr(installed, "未知"))
-				}
-				os.Remove(bak)
+			if bak == "" {
+				return
 			}
+			data, err := os.ReadFile(bak)
+			if err == nil && len(data) > 0 {
+				if werr := writeFileAtomicSys(a.binPath, data, 0o755); werr != nil {
+					// 恢复失败保留备份并报路径，不宣称已恢复
+					a.errf("恢复更新前二进制失败：%v；备份保留在 %s，可手动 cp 回 %s", werr, bak, a.binPath)
+					return
+				}
+				a.warnf(msg, strOr(installed, "未知"))
+			} else {
+				a.errf("更新前备份不可读（%s），无法自动恢复", bak)
+				return
+			}
+			os.Remove(bak)
 		}
 		kind := "稳定版"
 		if strings.Contains(latest, "-") {
@@ -522,7 +550,9 @@ func (a *app) doUninstall() int {
 			}
 		}
 		if changed {
-			os.WriteFile(a.sysctlConf, []byte(strings.Join(lines, "\n")), 0o644)
+			if err := writeFileAtomicSys(a.sysctlConf, []byte(strings.Join(lines, "\n")), 0o644); err != nil {
+				a.warnf("sysctl 恢复写回失败 %s：%v，请手动核对该文件", a.sysctlConf, err)
+			}
 		}
 		cmdOK("sysctl", "-p")
 		cmdOK("firewall-cmd", "--reload")
