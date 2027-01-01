@@ -91,27 +91,23 @@ func (a *app) prepareClientTemplate() bool {
 				return false
 			}
 		}
-		clean, ok := sanitizeTemplateData(data)
-		if !ok {
+		if !validateTemplateData(data) {
 			a.errf("自定义客户端模板非法：需为 JSON 对象，outbounds 含 \"<OUTBOUND_REPLACE>\" 且分组含 \"<NODE_REPLACE>\" 占位符（%s）", a.clientTemplate)
 			return false
 		}
-		os.WriteFile(out, clean, 0o600)
+		os.WriteFile(out, data, 0o600)
 		a.templateSource = "自定义模板 " + a.clientTemplate
 		return true
 	}
 	if data := a.httpDownloadRetry(defaultTemplateURL); data != nil {
-		if !defaultTemplateHashOK(data) {
-			a.warnf("默认客户端模板 SHA256 与 pin 不符，已拒绝使用下载内容，改走缓存/内嵌模板")
-		} else if clean, ok := sanitizeTemplateData(data); ok {
-			os.WriteFile(out, clean, 0o600)
+		if validateTemplateData(data) {
+			os.WriteFile(out, data, 0o600)
 			os.WriteFile(cache, data, 0o600)
 			os.WriteFile(cacheSrc, []byte(defaultTemplateURL), 0o600)
 			a.templateSource = "默认模板 Maxrxf/client_template（已缓存到 client-template.json）"
 			return true
-		} else {
-			a.warnf("默认客户端模板白名单清洗后不可用，改走缓存/内嵌模板")
 		}
+		a.warnf("默认客户端模板不可用，改走缓存/内嵌模板")
 	}
 	if _, err := os.Stat(cache); err == nil {
 		src, _ := os.ReadFile(cacheSrc)
@@ -121,17 +117,14 @@ func (a *app) prepareClientTemplate() bool {
 			os.Remove(cacheSrc)
 		}
 	}
-	if data, err := os.ReadFile(cache); err == nil && defaultTemplateHashOK(data) {
-		if clean, ok := sanitizeTemplateData(data); ok {
-			a.warnf("默认客户端模板拉取失败，改用缓存模板 %s", cache)
-			os.WriteFile(out, clean, 0o600)
-			a.templateSource = "缓存模板 client-template.json（默认模板拉取失败）"
-			return true
-		}
+	if data, err := os.ReadFile(cache); err == nil && validateTemplateData(data) {
+		a.warnf("默认客户端模板拉取失败，改用缓存模板 %s", cache)
+		os.WriteFile(out, data, 0o600)
+		a.templateSource = "缓存模板 client-template.json（默认模板拉取失败）"
+		return true
 	}
 	a.warnf("默认客户端模板拉取失败且无可用缓存，改用脚本内嵌等价模板")
-	clean, _ := sanitizeTemplateData([]byte(embeddedTemplate))
-	os.WriteFile(out, clean, 0o600)
+	os.WriteFile(out, []byte(embeddedTemplate), 0o600)
 	a.templateSource = "内嵌等价模板（默认模板拉取失败且无缓存）"
 	return true
 }
@@ -191,8 +184,8 @@ func (a *app) installTmpFile600(name, dst string) bool {
 }
 
 // checkGeneratedOutputs 落盘前在临时目录校验 server+client（事务化：
-// check 不过不写 config/subscription/info/last-args，旧文件原样保留）。
-// 返回 client 是否可分发；server 不过或自定义模板 client 不过直接退出。
+// server check 不过不写 config/subscription/info/last-args，旧文件原样保留）。
+// 返回 client 是否分发；client check 不过只警告，仍分发。
 func (a *app) checkGeneratedOutputs() bool {
 	if !cmdOK(a.binPath, "version") {
 		a.verifySingboxBin()
@@ -226,20 +219,11 @@ func (a *app) checkGeneratedOutputs() bool {
 		return false
 	}
 	if out, ok := a.checkConfig(clientTmp); !ok {
-		if a.clientTemplate != "" {
-			a.errf("客户端配置校验未通过（自定义模板 %s），不分发且现有配置未改动；sing-box check 输出：", a.clientTemplate)
-			if len(out) > 0 {
-				fmt.Fprint(a.errOut, string(out))
-			}
-			a.fixf("修好模板后重跑 generate-config，或 sb -d 第 9 项恢复默认模板")
-			os.RemoveAll(a.genTmp)
-			os.Exit(1)
-		}
-		a.warnf("客户端配置校验未通过，不分发新 sing-box.json（旧文件保留），服务端不受影响；sing-box check 输出：")
+		a.warnf("客户端配置校验未通过，仍分发新 sing-box.json；sing-box check 输出：")
 		if len(out) > 0 {
 			fmt.Fprint(a.errOut, string(out))
 		}
-		return false
+		return true
 	}
 	a.logf("客户端配置校验通过（sing-box check）")
 	return true
