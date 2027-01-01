@@ -9,7 +9,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -57,7 +56,7 @@ import (
 //     计数清零。固定隧道（域名非 trycloudflare.com）不自愈；cloudflared
 //     metrics 无响应（隧道被手动停/进程不在）时不自愈，避免违背 sb -a。
 
-const agentVersion = "sb-agent v2.0.38"
+const agentVersion = "sb-agent v2.0.39"
 
 // daemon 守护进程全部状态：flag 参数（paths 内嵌 configDir 与
 // 全部固定路径）+ 运行时缓存/限流/待办。单进程单实例，main 构造
@@ -247,24 +246,24 @@ daemon:
 		return
 	}
 	if !configDirSafe(d.configDir) {
-		log.Fatalf("config-dir 不安全（须绝对路径、非系统目录）: %s", d.configDir)
+		daemonLogFatalf("config-dir 不安全（须绝对路径、非系统目录）: %s", d.configDir)
 	}
 	if reset {
 		if err := d.statsReset(); err != nil {
-			log.Fatalf("stats reset: %v", err)
+			daemonLogFatalf("stats reset: %v", err)
 		}
 		return
 	}
 	if once {
 		if err := d.statsSampleOnce(); err != nil {
-			log.Fatalf("stats sample: %v", err)
+			daemonLogFatalf("stats sample: %v", err)
 		}
 		return
 	}
 
 	tuneDaemonRuntime()
 
-	log.Printf("%s starting: config-dir=%s dispatch=127.0.0.1:%d subscribe=%v ws-proxy=%v watch=%v stats=%v tunnel-heal=%v",
+	daemonLogf("%s starting: config-dir=%s dispatch=127.0.0.1:%d subscribe=%v ws-proxy=%v watch=%v stats=%v tunnel-heal=%v",
 		agentVersion, d.configDir, d.dispatchPort, d.subscribe, d.wsProxy, d.watch, d.stats,
 		d.argoRestartCmd != "")
 
@@ -292,13 +291,13 @@ daemon:
 	select {
 	case err := <-serveErr:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatal(err)
+			daemonLogFatalf("%v", err)
 		}
 	case <-ctx.Done():
-		log.Printf("%s 收到退出信号，优雅关闭中", agentVersion)
+		daemonLogf("%s 收到退出信号，优雅关闭中", agentVersion)
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := srv.Shutdown(shutdownCtx); err != nil {
-			log.Printf("HTTP 关闭超时，强制关闭：%v", err)
+			daemonLogf("HTTP 关闭超时，强制关闭：%v", err)
 			_ = srv.Close()
 		}
 		cancel()
@@ -309,9 +308,9 @@ daemon:
 		select {
 		case <-schedulerDone:
 		case <-time.After(5 * time.Second):
-			log.Printf("调度器收尾超时，直接退出")
+			daemonLogf("调度器收尾超时，直接退出")
 		}
-		log.Printf("%s 已退出", agentVersion)
+		daemonLogf("%s 已退出", agentVersion)
 	}
 }
 
@@ -372,7 +371,7 @@ func (d *daemon) scheduler(ctx context.Context) {
 			restart:  func() error { return runRestartCmd(restartCmd) },
 			now:      time.Now,
 		}
-		log.Printf("隧道健康自愈已启用：每 %s 检查临时域名解析，连续 %d 次失败重启 cloudflared（冷却 %s，最多连续 %d 次）",
+		daemonLogf("隧道健康自愈已启用：每 %s 检查临时域名解析，连续 %d 次失败重启 cloudflared（冷却 %s，最多连续 %d 次）",
 			healthInterval, tunnelHealFailThreshold, cooldown, tunnelHealMaxAttempts)
 	}
 	lastStatsErr := ""
@@ -395,11 +394,11 @@ func (d *daemon) scheduler(ctx context.Context) {
 			// （sing-box 停机时每 5 秒失败是常态），下周期照常重试。
 			if err := d.statsSampleOnce(); err != nil {
 				if err.Error() != lastStatsErr {
-					log.Printf("流量统计采样失败（下周期重试）：%v", err)
+					daemonLogf("流量统计采样失败（下周期重试）：%v", err)
 					lastStatsErr = err.Error()
 				}
 			} else if lastStatsErr != "" {
-				log.Printf("流量统计采样已恢复")
+				daemonLogf("流量统计采样已恢复")
 				lastStatsErr = ""
 			}
 			return now.Add(5 * time.Second)
@@ -595,10 +594,10 @@ func rotateLogFile(path string) {
 		size = cur.Size()
 	}
 	if err := f.Truncate(written); err != nil {
-		log.Printf("日志轮转截断失败 %s：%v", path, err)
+		daemonLogf("日志轮转截断失败 %s：%v", path, err)
 		return
 	}
-	log.Printf("日志轮转：%s %d -> %d 字节", path, info.Size(), written)
+	daemonLogf("日志轮转：%s %d -> %d 字节", path, info.Size(), written)
 }
 
 // ---------- 隧道健康自愈（临时域名 NXDOMAIN 自动重启换域名）----------
@@ -718,7 +717,7 @@ func (s *tunnelHealthState) step(domain, metricsDomain string) {
 	}
 	if s.check(domain) {
 		if s.healAttempts > 0 {
-			log.Printf("隧道自愈：新域名 %s 解析正常，计数清零", domain)
+			daemonLogf("隧道自愈：新域名 %s 解析正常，计数清零", domain)
 		}
 		s.consecutiveFails = 0
 		s.healAttempts = 0
@@ -733,7 +732,7 @@ func (s *tunnelHealthState) step(domain, metricsDomain string) {
 		if shown > tunnelHealFailThreshold {
 			shown = tunnelHealFailThreshold
 		}
-		log.Printf("隧道健康检查：%s 解析失败（连续 %d/%d）", domain, shown, tunnelHealFailThreshold)
+		daemonLogf("隧道健康检查：%s 解析失败（连续 %d/%d）", domain, shown, tunnelHealFailThreshold)
 	}
 	if s.consecutiveFails < tunnelHealFailThreshold {
 		return
@@ -741,7 +740,7 @@ func (s *tunnelHealthState) step(domain, metricsDomain string) {
 	if s.healAttempts >= tunnelHealMaxAttempts {
 		if !s.gaveUpLogged {
 			s.gaveUpLogged = true
-			log.Printf("隧道自愈：已连续重启 %d 次域名仍解析失败，停手不再重启（手动排查：cloudflared 日志/网络，或改固定隧道）", s.healAttempts)
+			daemonLogf("隧道自愈：已连续重启 %d 次域名仍解析失败，停手不再重启（手动排查：cloudflared 日志/网络，或改固定隧道）", s.healAttempts)
 		}
 		return
 	}
@@ -749,7 +748,7 @@ func (s *tunnelHealthState) step(domain, metricsDomain string) {
 	if !s.lastHeal.IsZero() && now.Sub(s.lastHeal) < s.cooldown {
 		if !s.cooldownLogged {
 			s.cooldownLogged = true
-			log.Printf("隧道自愈：%s 仍解析失败，但距上次自愈不足 %s，冷却中暂不重启", domain, s.cooldown)
+			daemonLogf("隧道自愈：%s 仍解析失败，但距上次自愈不足 %s，冷却中暂不重启", domain, s.cooldown)
 		}
 		return
 	}
@@ -757,9 +756,9 @@ func (s *tunnelHealthState) step(domain, metricsDomain string) {
 	s.lastHeal = now
 	s.cooldownLogged = false
 	s.consecutiveFails = 0 // 重启后按新域名重新连续判定
-	log.Printf("隧道自愈：%s 连续解析失败，重启 cloudflared 换新域名（第 %d/%d 次）", domain, s.healAttempts, tunnelHealMaxAttempts)
+	daemonLogf("隧道自愈：%s 连续解析失败，重启 cloudflared 换新域名（第 %d/%d 次）", domain, s.healAttempts, tunnelHealMaxAttempts)
 	if err := s.restart(); err != nil {
-		log.Printf("隧道自愈：重启命令失败：%v", err)
+		daemonLogf("隧道自愈：重启命令失败：%v", err)
 	}
 }
 
@@ -780,7 +779,7 @@ func (d *daemon) renewCert200Checked() (renewed bool, err error) {
 	certPath := d.cert200File()
 	lock, err := acquireStateLock(d.paths)
 	if err != nil {
-		log.Printf("cert_200 检查失败（拿不到状态锁，下周期重试）：%v", err)
+		daemonLogf("cert_200 检查失败（拿不到状态锁，下周期重试）：%v", err)
 		return false, err
 	}
 	// cert 失败不杀守护：ensureCert200 的 exitError 转 error，
@@ -821,7 +820,7 @@ func (d *daemon) renewCert200Checked() (renewed bool, err error) {
 		if c := parseCertFile(certPath); c != nil {
 			expiry = c.NotAfter.Format("2006-01-02")
 		}
-		log.Printf("cert_200 临期已自动重签并重启 sing-box（SAN=%s，新到期 %s），订阅产物已同步新证书", sni, expiry)
+		daemonLogf("cert_200 临期已自动重签并重启 sing-box（SAN=%s，新到期 %s），订阅产物已同步新证书", sni, expiry)
 	}
 	return renewed, nil
 }
@@ -842,7 +841,7 @@ func (d *daemon) renewCert200Locked(certPath string) (bool, string, error) {
 	if oldPEM, err := os.ReadFile(d.certPendingFile()); err == nil && len(bytes.TrimSpace(oldPEM)) > 0 {
 		newPEM, err := os.ReadFile(certPath)
 		if err != nil && !os.IsNotExist(err) {
-			log.Printf("cert_200 待办恢复失败（读当前证书，下周期重试）：%v", err)
+			daemonLogf("cert_200 待办恢复失败（读当前证书，下周期重试）：%v", err)
 			return false, "", err
 		}
 		if err == nil && !bytes.Equal(oldPEM, newPEM) {
@@ -854,7 +853,7 @@ func (d *daemon) renewCert200Locked(certPath string) (bool, string, error) {
 		}
 		os.Remove(d.certPendingFile())
 	} else if err != nil && !os.IsNotExist(err) {
-		log.Printf("cert_200 待办标记读取失败（下周期重试）：%v", err)
+		daemonLogf("cert_200 待办标记读取失败（下周期重试）：%v", err)
 		return false, "", err
 	}
 	old := parseCertFile(certPath)
@@ -872,25 +871,25 @@ func (d *daemon) renewCert200Locked(certPath string) (bool, string, error) {
 	}
 	if sni == "" || !validDomainName(sni) {
 		err := fmt.Errorf("cert_200 临期但读不到合法 SAN/CN，无法自动重签，请重跑 generate-config")
-		log.Printf("%v", err)
+		daemonLogf("%v", err)
 		return false, "", err
 	}
 	keyPath := d.keyFile()
 	if _, err := os.Stat(keyPath); err != nil {
 		err := fmt.Errorf("cert_200 临期但私钥 %s 不存在，无法自动重签，请重跑 generate-config", keyPath)
-		log.Printf("%v", err)
+		daemonLogf("%v", err)
 		return false, "", err
 	}
 	oldPEM, err := os.ReadFile(certPath)
 	if err != nil {
-		log.Printf("cert_200 自动重签失败（读旧证书，下周期重试）：%v", err)
+		daemonLogf("cert_200 自动重签失败（读旧证书，下周期重试）：%v", err)
 		return false, "", err
 	}
 	// 新证落盘前先持久化旧证为待办标记：落盘后校验/同步失败或
 	// 守护重启，旧证信息都不丢，下周期凭标记恢复同步。标记写
 	// 失败就不重签，避免换了证却无从同步订阅里的旧证。
 	if err := writeFileAtomic(d.certPendingFile(), oldPEM, 0o600); err != nil {
-		log.Printf("cert_200 自动重签失败（写待办标记，下周期重试）：%v", err)
+		daemonLogf("cert_200 自动重签失败（写待办标记，下周期重试）：%v", err)
 		return false, "", err
 	}
 	// 复用 ensureCert200：以旧 SAN 为 SNI，它负责随机 tmp 生成、
@@ -906,7 +905,7 @@ func (d *daemon) renewCert200Locked(certPath string) (bool, string, error) {
 	a.ensureCert200()
 	newPEM, err := os.ReadFile(certPath)
 	if err != nil {
-		log.Printf("cert_200 自动重签失败（读新证书，下周期重试）：%v", err)
+		daemonLogf("cert_200 自动重签失败（读新证书，下周期重试）：%v", err)
 		return false, "", err
 	}
 	if bytes.Equal(oldPEM, newPEM) {
@@ -917,7 +916,7 @@ func (d *daemon) renewCert200Locked(certPath string) (bool, string, error) {
 			return false, sni, nil
 		}
 		err := fmt.Errorf("cert_200 临期但重签未产生新证书，请重跑 generate-config")
-		log.Printf("%v", err)
+		daemonLogf("%v", err)
 		return false, "", err
 	}
 	// 新证已落盘即置 pending（ensureCert200 已在 rename 前验过
@@ -1018,7 +1017,7 @@ func (d *daemon) syncCertRenewLocked() error {
 	}
 	errs.add(recomputeB64(d.paths, txtBytes))
 	if errs.err != nil {
-		log.Printf("cert_200 已重签但订阅产物同步失败（下周期重试）：%v", errs.err)
+		daemonLogf("cert_200 已重签但订阅产物同步失败（下周期重试）：%v", errs.err)
 		return errs.err
 	}
 	d.certPending.synced = true
@@ -1037,7 +1036,7 @@ func (d *daemon) restartSingBoxForCert(certPath string) error {
 		if c := parseCertFile(certPath); c != nil {
 			expiry = c.NotAfter.Format("2006-01-02")
 		}
-		log.Printf("cert_200 已重签（新到期 %s）但 sing-box 重启失败（下周期重试，也可手动重启）：%v", expiry, err)
+		daemonLogf("cert_200 已重签（新到期 %s）但 sing-box 重启失败（下周期重试，也可手动重启）：%v", expiry, err)
 		return err
 	}
 	d.certPending = nil
@@ -1088,7 +1087,7 @@ func fetchTempDomainFrom(port int) string {
 		if validTempDomain(qt.Hostname) {
 			return qt.Hostname
 		}
-		log.Printf("metrics 返回的临时域名形态不合法，已拒绝：%q", qt.Hostname)
+		daemonLogf("metrics 返回的临时域名形态不合法，已拒绝：%q", qt.Hostname)
 		return ""
 	}
 	for _, cand := range tempDomainCandidateRe.FindAllString(string(body), -1) {
@@ -1162,12 +1161,12 @@ func recomputeB64(p paths, txtBytes []byte) error {
 func refreshTempDomainFiles(p paths, domain string) error {
 	if !validTempDomain(domain) {
 		err := fmt.Errorf("临时域名形态不合法，拒绝刷新：%q", domain)
-		log.Printf("Argo 临时域名刷新失败（下周期重试）：%v", err)
+		daemonLogf("Argo 临时域名刷新失败（下周期重试）：%v", err)
 		return err
 	}
 	lock, err := acquireStateLock(p)
 	if err != nil {
-		log.Printf("Argo 临时域名刷新失败（拿不到状态锁，下周期重试）：%v", err)
+		daemonLogf("Argo 临时域名刷新失败（拿不到状态锁，下周期重试）：%v", err)
 		return err
 	}
 	defer unlockFlock(lock)
@@ -1237,13 +1236,13 @@ func refreshTempDomainFiles(p paths, domain string) error {
 	}
 	errs.add(recomputeB64(p, txtBytes))
 	if errs.err != nil {
-		log.Printf("Argo 临时域名刷新失败（.argo-domain 未更新，下周期重试）：%v", errs.err)
+		daemonLogf("Argo 临时域名刷新失败（.argo-domain 未更新，下周期重试）：%v", errs.err)
 		return errs.err
 	}
 	if err := writeFileAtomic(p.argoDomainFile(), []byte(domain), 0o644); err != nil {
-		log.Printf("Argo 临时域名刷新失败（写 .argo-domain，下周期重试）：%v", err)
+		daemonLogf("Argo 临时域名刷新失败（写 .argo-domain，下周期重试）：%v", err)
 		return err
 	}
-	log.Printf("Argo ws 临时隧道域名已刷新：%s", domain)
+	daemonLogf("Argo ws 临时隧道域名已刷新：%s", domain)
 	return nil
 }
