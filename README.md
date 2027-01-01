@@ -1,10 +1,10 @@
 # sing-box-next
 
-sing-box 七协议安装脚本 v7.14（GPL-3.0）。
+sing-box 七协议安装脚本 v7.15（GPL-3.0）。
 
-只保留七个协议（共用一个 UUID）：xtls-reality（Vision）、hysteria2（gecko 混淆）、tuic、vless-ws-tls（只 Argo + CDN 优选地址，默认优选 openai.com，SNI/Host 为隧道域名；优选失效把连接地址改回隧道域名，sb -d 第 4 项可换优选或关闭）、anytls-reality、naive、snell。
+只保留七个协议（共用一个 UUID）：xtls-reality（Vision）、hysteria2（gecko 混淆）、anytls-reality、tuic、naive、snell、vless-ws-tls（只 Argo + CDN 优选地址，默认优选 openai.com，SNI/Host 为隧道域名；优选失效把连接地址改回隧道域名，sb -d 第 4 项可换优选或关闭）。
 
-协议选择只接受字母（全名/别名不解析）：a=全选 b=xtls-reality c=hysteria2 d=tuic e=vless-ws-tls f=anytls-reality g=naive h=snell，如 `--protocols bcdf`。
+协议选择只接受字母（全名/别名不解析）：a=全选 b=xtls-reality c=hysteria2 d=anytls-reality e=tuic f=naive g=snell h=vless-ws-tls，如 `--protocols bcdf`。
 
 架构：90 行 bash 引导层 + Go 二进制 sb-agent（amd64/arm64，零第三方依赖，静态编译）。引导层只负责找/下载 agent 并 exec，菜单、向导、生成、下载、防火墙、卸载与常驻守护全在 agent 内。`sb` 为指向 agent 的软链。
 
@@ -12,7 +12,7 @@ sing-box 七协议安装脚本 v7.14（GPL-3.0）。
 
 - 交互：主菜单（状态行一览）、`-l` 极速安装、自定义向导（固定隧道引导，按所选协议跳过无关步）、`sb -n/-d/-r/-s/-a/-t/-v/-u` 快捷指令；sb -d 分组显示，sb -n 订阅置顶精简显示（`sb -n --full` 明细）；输入连续错误 5 次退出；主要报错附修复指引，危险操作明示影响；install/generate-config 未知参数直接报错退出
 - 默认 SNI gateway.icloud.com（`--sni` 或 sb -d 第 2 项可改）；agent 自动更新：`sb update-agent` 手动更新，守护周期检查默认关（sb -d 第 14 项或 `--auto-update true` 开启，每 24h 检查）
-- CF443 系默认端口布局，NAT port-map（共用内网端口共用外网端口）
+- CF443 系默认端口布局：xtls 443/TCP、hy2 443/UDP、anytls 8443/TCP、tuic 8443/UDP、naive 2053、snell 2083，ws 走 Argo 回环（端口列表末尾占位）；NAT port-map（共用内网端口共用外网端口）
 - 节点名默认 IP 国旗 emoji + 主机名（手动只改主机名部分）
 - 配置即状态：协议/端口/凭证从 config.json 反推，last-args 只存最小状态
 - 完整客户端配置：外部订阅模板（默认 Maxrxf/client_template）+ 出站注入
