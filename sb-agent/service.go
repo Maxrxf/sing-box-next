@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -255,6 +256,8 @@ func (a *app) hasOpenRC() bool {
 	return syscall.Access(a.initdDir, 0x2) == nil // W_OK
 }
 
+var openrcListRe = regexp.MustCompile(`(?m)^openrc`)
+
 func (a *app) ensureOpenRC() {
 	if !a.isAlpine() {
 		return
@@ -265,7 +268,7 @@ func (a *app) ensureOpenRC() {
 			a.warnf("apk add openrc 失败：%v", err)
 		}
 	}
-	if a.hasOpenRC() && !hasLinePrefix(cmdOut("rc-service", "--list"), "openrc") {
+	if a.hasOpenRC() && !openrcListRe.MatchString(cmdOut("rc-service", "--list")) {
 		a.infof("OpenRC 未启动，强行拉起...")
 		cmdOK("rc-update", "add", "openrc", "boot")
 		cmdOK("rc-service", "openrc", "start")
@@ -498,6 +501,11 @@ func (a *app) serviceActive(name string) bool {
 // Argo 隧道：类型判定、cloudflared 安装、临时域名获取、服务编排与统计展示。
 
 // ---------- Argo ----------
+var (
+	tunnelIDRe      = regexp.MustCompile(`"TunnelID"\s*:\s*"([^"]*)"`)
+	tunnelIDShapeRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*$`)
+)
+
 func (a *app) detectArgoType(protocols string) {
 	a.argoEnabled, a.argoTunnel, a.subscribeEnabled = false, false, false
 	a.argoType, a.argoRuns, a.argoDomainEff = "", "", ""
@@ -529,14 +537,14 @@ func (a *app) detectArgoType(protocols string) {
 			tunnelID, _ = authObj["TunnelID"].(string)
 		}
 		if tunnelID == "" {
-			if v, ok := scanJSONField(a.argoAuth, "TunnelID", nil); ok {
-				tunnelID = v
+			if m := tunnelIDRe.FindStringSubmatch(a.argoAuth); m != nil {
+				tunnelID = m[1]
 			}
 		}
 		if tunnelID == "" {
 			a.fatalf("", "Argo Json 里找不到 TunnelID，请检查 --argo-auth 的内容")
 		}
-		if !headCharsetOK(tunnelID, "-", -1) {
+		if !tunnelIDShapeRe.MatchString(tunnelID) {
 			a.fatalf("从 Cloudflare 面板重新复制隧道 Json 凭证后重跑", "Argo Json 里 TunnelID 形态非法：%q（拒绝拼进 tunnel.yml）", tunnelID)
 		}
 		a.ensureDirs()
