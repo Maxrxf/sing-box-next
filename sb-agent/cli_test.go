@@ -85,7 +85,8 @@ func TestDeriveStateFromConfig(t *testing.T) {
 		a.realityPriv != "PRIVKEY" || a.realityPub != "" /* B3: 公钥恒由私钥推导，假私钥推不出为空，不信任 client json */ {
 		t.Fatalf("uuid/sni/keys: %s %s %s %s", a.uuidOverride, a.sni, a.realityPriv, a.realityPub)
 	}
-	if a.hy2Obfs != "salamander" || a.hy2Up != "100" || a.hy2Down != "200" || a.hy2Realm != "false" {
+	// 存量入站 up100/down200 是旧服务端语义，读回互换为客户端语义
+	if a.hy2Obfs != "salamander" || a.hy2Up != "200" || a.hy2Down != "100" || a.hy2Realm != "false" {
 		t.Fatalf("hy2: %s %s %s %s", a.hy2Obfs, a.hy2Up, a.hy2Down, a.hy2Realm)
 	}
 	if a.stats != "true" || a.subscribeToken != "tok123" || a.statsSecret != "sec123" {
