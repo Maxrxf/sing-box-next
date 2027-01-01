@@ -62,7 +62,7 @@ cd sb-agent && CGO_ENABLED=0 go build -trimpath -tags nethttpomithttp2 -gcflags=
 ```
 
 发布：二进制由 GitHub Actions 工作流（`.github/workflows/release.yml`）构建，
-不存仓库。打 tag 前跑 `bash release.sh` 本地校验（版本同步 + vet/test），
+不存仓库。
 然后 `git tag vX.Y && git push origin vX.Y`，工作流核对 tag 与源码
 scriptVersion 一致后双架构静态构建，生成 VERSION/SHA256SUMS 并上传
 Release assets。
