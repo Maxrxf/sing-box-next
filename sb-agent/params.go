@@ -1,0 +1,888 @@
+package main
+
+import (
+	"bufio"
+	"crypto/ecdh"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+)
+
+// app 核心：版本/默认地址常量、app 状态结构、日志与输出。
+// bash 只剩引导层（下载 agent 后 exec），sb 快捷指令直接指向 agent 二进制。
+
+const scriptVersion = "v7.28"
+const fallbackVersion = "1.14.11"
+const defaultTemplateURL = "https://raw.githubusercontent.com/Maxrxf/client_template/main/sing-box"
+
+// 二进制走 GitHub Release assets（不存仓库）；同目录约定下
+// VERSION/SHA256SUMS 亦为同 release 的 assets，sibling 推导不变。
+const defaultAgentURL = "https://github.com/Maxrxf/sing-box-next/releases/latest/download/sb-agent-linux-{arch}"
+
+// legacyDefaultAgentURL v7.28 前默认源（仓库内二进制，已改走 Release）：
+// 存量 last-args/环境里写死的旧默认值迁移到新默认，自定义源不动。
+const legacyDefaultAgentURL = "https://raw.githubusercontent.com/Maxrxf/sing-box-next/main/sb-agent-linux-{arch}"
+
+func normalizeAgentURL(u string) string {
+	if u == legacyDefaultAgentURL {
+		return defaultAgentURL
+	}
+	return u
+}
+
+const defaultSNI = "gateway.icloud.com"
+
+const (
+	agentPort      = 18080
+	argoOriginPort = 18081
+	metricsPortWS  = 18083
+	statsPort      = 19090
+	red            = "\033[0;31m"
+	green          = "\033[0;32m"
+	yellow         = "\033[1;33m"
+	blue           = "\033[0;34m"
+	nc             = "\033[0m"
+)
+
+type app struct {
+	configDir    string
+	sysctlConf   string
+	binPath      string
+	logFile      string
+	sbPath       string
+	systemdDir   string
+	initdDir     string
+	runDir       string
+	prog         string
+	in           *bufio.Reader
+	inputErrs    int  // 连续输入错误计数，达 5 退出，正确输入重置
+	nodesFull    bool // sb -n --full 显示参数明细
+	portMapCanon bool // PORT_MAP 已按当前协议序重排（防 derive 重复重排）
+	out          io.Writer
+	errOut       io.Writer
+	// 参数（命令行 > last-args > 环境 > 默认）
+	protocols        string
+	savedProtocols   string
+	protocolIntent   string // last-args PROTOCOLS：生成意图（含被跳过的 ws），与 config 实装区分
+	portMapAligned   string // PORT_MAP 当前对齐的协议串
+	loadedPortMap    string // load/derive 后 PORT_MAP 快照（未改动才按名 remap）
+	configCorrupt    bool   // derive 发现 config 损坏：generate 必须报错而非静默新装
+	configCorruptErr string
+	derivedShortIDs  map[string]string // xtls/anytls 各自 ShortID（config 读回）
+	derivedObfsPass  string            // Hy2 混淆密码（config 读回）
+	derivedWsPath    string            // ws path（config 读回，旧 path 复用不断链）
+	derivedAnyTLSPad []string          // anytls padding_scheme（config 读回，存量复用不轮换）
+	ports            string
+	portMap          string
+	sni              string
+	serverIP         string // last-args/--server-ip
+	serverIPOver     string
+	hy2Obfs          string
+	hy2Hopping       string
+	hy2Up, hy2Down   string
+	hy2Realm         string
+	hy2RealmURL      string
+	hy2RealmToken    string
+	hy2RealmID       string
+	hy2RealmSTUN     string
+	cdn              string
+	cdnPort          string
+	cdnHost          string
+	argo             string // ""=未表态
+	argoDomain       string
+	argoAuth         string
+	nodeName         string
+	nodeManual       bool
+	nodeForceAuto    bool
+	clientTemplate   string
+	templateSource   string
+	subscribe        string
+	subscribeArgo    string
+	dynamicSub       string
+	autoUpdate       string
+	warp             string
+	warpForce        bool // sb -d 重新注册 WARP（不持久化）
+	stats            string
+	subscribeToken   string
+	statsSecret      string
+	uuidOverride     string
+	realityPriv      string
+	realityPub       string
+	agentBinFlag     string
+	agentURL         string
+	forceConfig      bool
+	cliPortsSet      bool
+	// 运行时
+	osID, osLike, pkg, arch string
+	argoEnabled, argoTunnel bool
+	subscribeEnabled        bool
+	argoType, argoRuns      string
+	argoDomainEff           string
+	agentResolved           bool
+	agentMode               bool
+	agentBin                string
+	countryCode             string
+	countryDetected         bool
+	// 生成上下文
+	protosArr   []string
+	portsArr    []string
+	mapArr      []string
+	effPorts    []int
+	genSNI      string
+	genServerIP string
+	genUUID     string
+	genObfsPass string
+	genPriv     string
+	genPub      string
+	genCert     string
+	genKey      string
+	genCert200  string
+	pinB64      string
+	pinHex      string
+	genNodeName string
+	genNodeEnc  string
+	wsEnabled   bool
+	genTmp      string
+}
+
+func envOr(key, def string) string {
+	if v, ok := os.LookupEnv(key); ok {
+		return v
+	}
+	return def
+}
+
+// validateConfigDir 拒绝浅路径：卸载会 RemoveAll(configDir)，
+// CONFIG_DIR=/、/etc 等误设会删系统目录。至少两级且非系统根目录。
+func validateConfigDir(dir string) string {
+	clean := filepath.Clean(dir)
+	parts := strings.Split(strings.Trim(clean, "/"), "/")
+	bad := clean == "/" || clean == "." || len(parts) < 2
+	switch clean {
+	case "/etc", "/usr", "/var", "/home", "/root", "/opt", "/bin", "/sbin", "/lib", "/boot", "/dev", "/proc", "/sys":
+		bad = true
+	}
+	if bad {
+		fmt.Fprintf(os.Stderr, "[ERROR] CONFIG_DIR=%s 过浅，拒绝使用（卸载会整目录删除）；请用 /etc/sing-box 这类专用目录\n", dir)
+		os.Exit(1)
+	}
+	return clean
+}
+
+func newApp() *app {
+	a := &app{
+		configDir:  validateConfigDir(envOr("CONFIG_DIR", "/etc/sing-box")),
+		sysctlConf: envOr("SYSCTL_CONF", "/etc/sysctl.conf"),
+		binPath:    envOr("SB_BIN_PATH", "/usr/local/bin/sing-box"),
+		logFile:    envOr("SB_LOG_FILE", "/var/log/sing-box-install.log"),
+		sbPath:     envOr("SB_PATH", "/usr/bin/sb"),
+		systemdDir: envOr("SB_SYSTEMD_DIR", "/etc/systemd/system"),
+		initdDir:   envOr("SB_INITD_DIR", "/etc/init.d"),
+		runDir:     envOr("SB_RUN_DIR", "/run"),
+		prog:       os.Args[0],
+		in:         bufio.NewReader(os.Stdin),
+		out:        os.Stdout,
+		errOut:     os.Stderr,
+	}
+	a.protocols = defaultProtocols()
+	a.subscribe = envOr("SUBSCRIBE", "true")
+	a.subscribeArgo = envOr("SUBSCRIBE_ARGO", "true")
+	a.dynamicSub = envOr("DYNAMIC_SUB", "false")
+	a.autoUpdate = envOr("AUTO_UPDATE", "false")
+	a.warp = envOr("WARP", "false")
+	a.stats = envOr("STATS", "true")
+	a.hy2Obfs = envOr("HY2_OBFS", "gecko")
+	a.hy2Hopping = os.Getenv("HY2_HOPPING")
+	a.hy2Up = os.Getenv("HY2_UP")
+	a.hy2Down = os.Getenv("HY2_DOWN")
+	a.hy2Realm = envOr("HY2_REALM", "false")
+	a.hy2RealmURL = envOr("HY2_REALM_URL", "https://realm.hy2.io")
+	a.hy2RealmToken = envOr("HY2_REALM_TOKEN", "public")
+	a.hy2RealmID = os.Getenv("HY2_REALM_ID")
+	a.hy2RealmSTUN = envOr("HY2_REALM_STUN", "turn.cloudflare.com:3478,stun.nextcloud.com:3478,stun.sip.us:3478,global.stun.twilio.com:3478")
+	a.ports = os.Getenv("PORTS")
+	a.portMap = os.Getenv("PORT_MAP")
+	a.cdn = os.Getenv("CDN")
+	a.cdnPort = envOr("CDN_PORT", "443")
+	a.argo = envOr("ARGO", "true")
+	a.argoDomain = os.Getenv("ARGO_DOMAIN")
+	a.argoAuth = os.Getenv("ARGO_AUTH")
+	a.agentBinFlag = os.Getenv("SB_AGENT_BIN")
+	a.agentURL = normalizeAgentURL(envOr("SB_AGENT_URL", defaultAgentURL))
+	a.serverIPOver = os.Getenv("SERVER_IP")
+	a.nodeName = os.Getenv("NODE_NAME")
+	a.clientTemplate = os.Getenv("CLIENT_TEMPLATE")
+	a.sni = os.Getenv("SNI")
+	return a
+}
+
+func (a *app) configFile() string     { return filepath.Join(a.configDir, "conf/config.json") }
+func (a *app) cloudflaredBin() string { return filepath.Join(a.configDir, "cloudflared") }
+
+func (a *app) logLine(w io.Writer, s string) {
+	fmt.Fprintln(w, s)
+	if f, err := os.OpenFile(a.logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+		fmt.Fprintln(f, s)
+		f.Close()
+	}
+}
+func (a *app) logf(format string, args ...any) {
+	a.logLine(a.out, fmt.Sprintf("%s[%s] %s%s", green, time.Now().Format("15:04:05"), fmt.Sprintf(format, args...), nc))
+}
+func (a *app) infof(format string, args ...any) {
+	a.logLine(a.out, fmt.Sprintf("%s[INFO] %s%s", blue, fmt.Sprintf(format, args...), nc))
+}
+func (a *app) warnf(format string, args ...any) {
+	a.logLine(a.out, fmt.Sprintf("%s[WARN] %s%s", yellow, fmt.Sprintf(format, args...), nc))
+}
+func (a *app) errf(format string, args ...any) {
+	a.logLine(a.errOut, fmt.Sprintf("%s[ERROR] %s%s", red, fmt.Sprintf(format, args...), nc))
+}
+
+// fixf 错误修复指引：主要报错后附一行可执行修复路径
+func (a *app) fixf(format string, args ...any) {
+	a.logLine(a.errOut, fmt.Sprintf("%s修复：%s%s", yellow, fmt.Sprintf(format, args...), nc))
+}
+
+// dangerf 危险操作影响明示：确认前显示影响范围
+func (a *app) dangerf(format string, args ...any) {
+	a.logLine(a.out, fmt.Sprintf("%s影响：%s%s", yellow, fmt.Sprintf(format, args...), nc))
+}
+func (a *app) hint(s string)                     { fmt.Fprintf(a.out, "\033[33m\033[01m%s\033[0m\n", s) }
+func (a *app) printf(format string, args ...any) { fmt.Fprintf(a.out, format, args...) }
+func (a *app) println(s string)                  { fmt.Fprintln(a.out, s) }
+
+// readLine 读一行（去尾 \r\n）；EOF 返回 ok=false。提示写 stderr（与 bash read -p 一致，
+// 管道输入时提示不污染 stdout）。
+
+// 协议元数据：七协议顺序/字母/传输/CF443 默认端口/CDN 优选候选，及字母与协议名互转。
+
+var protoNames = []string{"xtls-reality", "hysteria2", "anytls-reality", "tuic", "naive", "snell", "vless-ws-tls"}
+var protoLetters = []string{"b", "c", "d", "e", "f", "g", "h"}
+var protoTransports = []string{"tcp", "udp", "tcp", "udp", "both", "tcp", "tcp"}
+
+// ws 末尾 2096 仅端口列表占位（实际 Argo 回环 18081，不监听公网）
+var protoCFPorts = []int{443, 443, 8443, 8443, 2053, 2083, 2096}
+
+const cf443Label = "CF443系默认（xtls/hy2 443、anytls/tuic 8443、naive 2053、snell 2083；ws 走 Argo 回环不占公网端口）"
+
+var cdnDomains = []string{"openai.com", "staticdelivery.nexusmods.com", "www.shopify.com", "cdn.204910.best", "xin.usfox.qzz.io", "saas.sin.fan", "nrt.xxxxxxxx.nyc.mn", "cf.877771.xyz", "nrtcfdns.zone.id", "cloudflare-ip.mofashi.ltd", "cfyx.aliyun.20237737.xyz"}
+
+func defaultProtocols() string { return strings.Join(protoNames, ",") }
+
+// ---------- 协议元数据 ----------
+func protoIndex(name string) int {
+	for i, p := range protoNames {
+		if p == name {
+			return i
+		}
+	}
+	return -1
+}
+func isSupported(name string) bool { return protoIndex(name) >= 0 }
+
+// 协议选择输入只接受字母：a=全选，b-h 组合如 bcdf。
+// 全名/别名不再解析（展示文案仍保留全名+字母保可读性）；
+// 内部 a.protocols 仍存全名逗号串（配置反推/生成用）。
+var protoLetterHint = func() string {
+	parts := make([]string, len(protoNames))
+	for i, p := range protoNames {
+		parts[i] = protoLetters[i] + "=" + p
+	}
+	return "a=全选 " + strings.Join(parts, " ")
+}()
+
+func lettersToProtocols(input string) (string, bool) {
+	input = strings.TrimSpace(input)
+	if input == "" {
+		return "", false
+	}
+	if input == "a" {
+		return defaultProtocols(), true
+	}
+	lo, hi := protoLetters[0][0], protoLetters[len(protoLetters)-1][0]
+	var idx []int
+	seen := map[byte]bool{}
+	for i := 0; i < len(input); i++ {
+		ch := input[i]
+		if ch < lo || ch > hi || seen[ch] {
+			return "", false
+		}
+		seen[ch] = true
+		idx = append(idx, int(ch-lo))
+	}
+	sort.Ints(idx) // 归一化为协议表顺序，节点/端口列表顺序与输入顺序无关
+	out := make([]string, len(idx))
+	for i, j := range idx {
+		out[i] = protoNames[j]
+	}
+	return strings.Join(out, ","), true
+}
+
+func protocolsToLetters(list string) string {
+	var b strings.Builder
+	for _, p := range strings.Split(list, ",") {
+		if i := protoIndex(p); i >= 0 {
+			b.WriteString(protoLetters[i])
+		}
+	}
+	if b.String() == strings.Join(protoLetters, "") {
+		return "a"
+	}
+	return b.String()
+}
+
+// validateProtocols 校验内部全名串（输入边界已把字母转全名，
+// 配置反推亦为全名）；此处不再接受全名/别名形式的用户输入。
+func (a *app) validateProtocols(list string) {
+	if strings.TrimSpace(list) == "a" {
+		list = defaultProtocols()
+		a.protocols = list
+	}
+	a.protosArr = nil
+	for _, p := range strings.Split(list, ",") {
+		if isSupported(p) {
+			a.protosArr = append(a.protosArr, p)
+		} else {
+			a.errf("不支持的协议：%s（协议选择只接受字母：%s，如 --protocols bcdf）", p, protoLetterHint)
+			os.Exit(1)
+		}
+	}
+}
+func hasProto(list, name string) bool {
+	return strings.Contains(","+list+",", ","+name+",")
+}
+func (a *app) protosInclude(name string) bool {
+	for _, p := range a.protosArr {
+		if p == name {
+			return true
+		}
+	}
+	return false
+}
+
+// 入口字段校验：域名/IP/UUID/short_id/协议列表等，防注入与坏值落盘。
+
+// ---------- 入口字段校验 helpers ----------
+func hasControl(s string) bool {
+	return strings.ContainsFunc(s, func(r rune) bool { return unicode.IsControl(r) })
+}
+
+// validDomainName 严格域名：标签字母数字/连字符、不以连字符起止、含点、TLD 字母
+func validDomainName(s string) bool {
+	if s == "" || len(s) > 253 || hasControl(s) || strings.ContainsAny(s, " \t@#/?%_*:;\\") {
+		return false
+	}
+	labels := strings.Split(strings.TrimSuffix(s, "."), ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for i, lb := range labels {
+		if lb == "" || len(lb) > 63 || lb[0] == '-' || lb[len(lb)-1] == '-' {
+			return false
+		}
+		for _, ch := range lb {
+			if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '-') {
+				return false
+			}
+		}
+		if i == len(labels)-1 { // TLD 纯字母至少 2
+			if len(lb) < 2 {
+				return false
+			}
+			for _, ch := range lb {
+				if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z') {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func validHostOrIP(s string) bool {
+	s = strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
+	if ip := net.ParseIP(s); ip != nil {
+		return true
+	}
+	if strings.Contains(s, ":") {
+		return false // 含冒号又不是合法 IP（端口应已拆出）
+	}
+	return validDomainName(s)
+}
+
+var uuidRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+func validUUID(s string) bool { return uuidRe.MatchString(s) }
+
+// isReservedPort 本机保留口：agent 分流/ws 回源/ws metrics/统计 clash_api
+func isReservedPort(n int) bool {
+	return n == agentPort || n == argoOriginPort || n == metricsPortWS || n == statsPort
+}
+
+func validShortID(s string) bool {
+	if s == "" || len(s) > 16 || len(s)%2 != 0 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+// realityPubFromPriv 公钥恒由私钥 X25519 推导，不信任任何外部保存的公钥
+func realityPubFromPriv(priv string) string {
+	for _, enc := range []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.StdEncoding} {
+		raw, err := enc.DecodeString(priv)
+		if err != nil || len(raw) != 32 {
+			continue
+		}
+		k, err := ecdh.X25519().NewPrivateKey(raw)
+		if err != nil {
+			return ""
+		}
+		return base64.RawURLEncoding.EncodeToString(k.PublicKey().Bytes())
+	}
+	return ""
+}
+
+func validProtocolList(list string) bool {
+	if list == "" {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, p := range strings.Split(list, ",") {
+		if !isSupported(p) || seen[p] {
+			return false
+		}
+		seen[p] = true
+	}
+	return true
+}
+
+func sameProtoSet(a, b string) bool {
+	as, bs := strings.Split(a, ","), strings.Split(b, ",")
+	if len(as) != len(bs) {
+		return false
+	}
+	set := map[string]bool{}
+	for _, p := range as {
+		set[p] = true
+	}
+	for _, p := range bs {
+		if !set[p] {
+			return false
+		}
+	}
+	return true
+}
+
+func removeProto(list, name string) string {
+	var out []string
+	for _, p := range strings.Split(list, ",") {
+		if p != name {
+			out = append(out, p)
+		}
+	}
+	return strings.Join(out, ",")
+}
+
+// 端口推算：CF443 默认端口、协议增删时端口重映射、NAT port-map、CDN 优选解析。
+
+// ---------- 端口推算 ----------
+func defaultPortsFor(list string) string {
+	var out []string
+	for _, p := range strings.Split(list, ",") {
+		i := protoIndex(p)
+		if i < 0 {
+			i = 0
+		}
+		out = append(out, strconv.Itoa(protoCFPorts[i]))
+	}
+	return strings.Join(out, ",")
+}
+func remapPortsFor(oldList, oldPorts, newList string) string {
+	olds := strings.Split(oldList, ",")
+	ops := strings.Split(oldPorts, ",")
+	var out []string
+	for _, p := range strings.Split(newList, ",") {
+		found := ""
+		for j, o := range olds {
+			if o == p && j < len(ops) {
+				found = ops[j]
+				break
+			}
+		}
+		out = append(out, found)
+	}
+	return strings.Join(out, ",")
+}
+
+func portsListValid(list, protos string) bool {
+	list = strings.ReplaceAll(list, " ", "")
+	parr := strings.Split(protos, ",")
+	var ports []string
+	if list != "" {
+		ports = strings.Split(list, ",")
+	}
+	if len(ports) > len(parr) {
+		return false
+	}
+	eff := make([]int, len(parr))
+	for i, p := range parr {
+		name := p
+		if !isSupported(name) {
+			return false
+		}
+		portStr := ""
+		if i < len(ports) {
+			portStr = ports[i]
+		}
+		var port int
+		if portStr != "" {
+			n, err := strconv.Atoi(portStr)
+			if err != nil || n < 1 || n > 65535 {
+				return false
+			}
+			port = n
+		} else {
+			port = protoCFPorts[protoIndex(name)]
+		}
+		if isReservedPort(port) {
+			return false // 18080/18081/18083/19090 为本机保留口，任何协议不得占（含 ws 占位）
+		}
+		eff[i] = port
+	}
+	for i := range parr {
+		for j := i + 1; j < len(parr); j++ {
+			if eff[i] != eff[j] {
+				continue
+			}
+			t1 := protoTransports[protoIndex(parr[i])]
+			t2 := protoTransports[protoIndex(parr[j])]
+			if t1 == "both" || t2 == "both" || t1 == t2 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func trimJoined(arr []string) string {
+	s := strings.Join(arr, ",")
+	s = strings.TrimRight(s, ",")
+	if strings.Trim(s, ",") == "" {
+		return ""
+	}
+	return s
+}
+
+func (a *app) prepareEffectivePorts() {
+	cur := strings.Join(a.protosArr, ",")
+	if a.ports != "" && !a.cliPortsSet && a.savedProtocols != "" && a.savedProtocols != cur {
+		remapped := remapPortsFor(a.savedProtocols, a.ports, cur)
+		a.portsArr = strings.Split(remapped, ",")
+		for len(a.portsArr) < len(a.protosArr) {
+			a.portsArr = append(a.portsArr, "")
+		}
+	}
+	if !portsListValid(strings.Join(a.portsArr, ","), cur) {
+		a.errf("端口列表非法：%s（--ports 需与协议顺序对齐、空位=默认、1-65535、同传输不重复）", a.ports)
+		os.Exit(1)
+	}
+	a.effPorts = nil
+	for i, proto := range a.protosArr {
+		port := protoCFPorts[protoIndex(proto)]
+		if i < len(a.portsArr) && a.portsArr[i] != "" {
+			port, _ = strconv.Atoi(a.portsArr[i])
+		}
+		a.effPorts = append(a.effPorts, port)
+	}
+	a.ports = trimJoined(a.portsArr)
+}
+
+func (a *app) normalizePortMap() {
+	if a.portMap == "" {
+		return
+	}
+	canon := map[int]string{}
+	for i, proto := range a.protosArr {
+		if proto == "vless-ws-tls" || i >= len(a.mapArr) {
+			continue
+		}
+		ext := a.mapArr[i]
+		if ext != "" {
+			if !vPort(ext) {
+				a.errf("--port-map 外网端口非法：%s（%s，须 1-65535 或空位）", ext, proto)
+				os.Exit(1)
+			}
+			if _, ok := canon[a.effPorts[i]]; !ok {
+				canon[a.effPorts[i]] = ext
+			}
+		}
+	}
+	for i, proto := range a.protosArr {
+		for len(a.mapArr) <= i {
+			a.mapArr = append(a.mapArr, "")
+		}
+		if proto == "vless-ws-tls" {
+			if a.mapArr[i] != "" {
+				a.warnf("vless-ws-tls 走 Argo 不占 NAT 映射位，已忽略其外网端口 %s", a.mapArr[i])
+				a.mapArr[i] = ""
+			}
+			continue
+		}
+		if c, ok := canon[a.effPorts[i]]; ok && a.mapArr[i] != c {
+			if a.mapArr[i] != "" {
+				a.warnf("port-map 纠正：%s 与同内网端口 %d 的协议共用外网端口 %s（原填 %s 已改，服务商按内网端口映射）", proto, a.effPorts[i], c, a.mapArr[i])
+			}
+			a.mapArr[i] = c
+		}
+	}
+	a.portMap = trimJoined(a.mapArr)
+}
+
+func (a *app) portsLabel() string {
+	if a.ports != "" {
+		return fmt.Sprintf("手动/沿用端口（%s，空位=默认）", a.ports)
+	}
+	return "CF443系默认"
+}
+
+// ---------- CDN ----------
+var (
+	cdnIPv6Re     = regexp.MustCompile(`^\[([0-9a-fA-F:]+)\](:([0-9]+))?$`)
+	cdnHostPortRe = regexp.MustCompile(`^([^:]+):([0-9]+)$`)
+)
+
+func isAllDigits(s string) bool {
+	return s != "" && strings.Trim(s, "0123456789") == ""
+}
+func (a *app) parseCDN() {
+	a.cdnHost = ""
+	if a.cdnPort == "" {
+		a.cdnPort = "443"
+	}
+	if a.cdn == "" {
+		return
+	}
+	if a.cdn == "off" || a.cdn == "none" {
+		a.cdn = "off" // 明确关闭优选：Argo ws 连接地址回隧道域名（与未设置=默认优选区分）
+		return
+	}
+	raw := a.cdn
+	if isAllDigits(raw) {
+		n, _ := strconv.Atoi(raw)
+		if n >= 1 && n <= len(cdnDomains) {
+			a.cdnHost = cdnDomains[n-1]
+		} else {
+			a.errf("CDN 序号超出范围：%s（1-%d）", raw, len(cdnDomains))
+			os.Exit(1)
+		}
+	} else if m := cdnIPv6Re.FindStringSubmatch(raw); m != nil {
+		a.cdnHost = m[1]
+		if m[3] != "" {
+			a.cdnPort = m[3]
+		}
+	} else if m := cdnHostPortRe.FindStringSubmatch(raw); m != nil {
+		a.cdnHost, a.cdnPort = m[1], m[2]
+	} else {
+		a.cdnHost = raw
+	}
+	if !validHostOrIP(a.cdnHost) {
+		a.errf("CDN 优选地址非法：%s（须域名或 IP，不含空白/控制/注入字符）", a.cdnHost)
+		os.Exit(1)
+	}
+	if !vPort(a.cdnPort) {
+		a.errf("CDN 端口非法：%s（须 1-65535）", a.cdnPort)
+		os.Exit(1)
+	}
+	if a.cdnPort == "80" {
+		a.warnf("CDN_PORT=80 对 TLS 的 WS 无效，已改成 443")
+		a.cdnPort = "443"
+	}
+	switch a.cdnPort {
+	case "443", "2053", "2083", "2087", "2096", "8443":
+	default:
+		a.warnf("CDN_PORT=%s 不在 Cloudflare 支持的 HTTPS 端口里（443/2053/2083/2087/2096/8443），CDN 链接可能连不上", a.cdnPort)
+	}
+	a.cdn = a.cdnHost
+}
+func (a *app) listCDN() {
+	a.println("CDN 优选候选（--cdn 序号 / 域名）：")
+	for i, d := range cdnDomains {
+		a.printf("  %d. %s\n", i+1, d)
+	}
+	a.println("也可直接给域名 / IP[:端口]，例如 --cdn openai.com 或 --cdn 1.1.1.1:443；--cdn off 关闭优选（Argo ws 地址回隧道域名）")
+}
+
+// 节点名：IP 国旗 emoji（固定前缀）+ 主机名，国家探测与名称清洗。
+
+// ---------- 节点名 ----------
+func flagEmoji(cc string) string {
+	var b strings.Builder
+	for _, ch := range cc {
+		b.WriteRune(0x1F1E6 + (ch - 'A'))
+	}
+	return b.String()
+}
+func (a *app) httpGet(url string, timeout time.Duration) string {
+	// 禁止 https->http 降级重定向（模板/IP 探测等不得被中间人降到明文）
+	client := &http.Client{Timeout: timeout, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("too many redirects")
+		}
+		if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+			return fmt.Errorf("https downgrade redirect rejected")
+		}
+		return nil
+	}}
+	resp, err := client.Get(url)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return ""
+	}
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	return string(data)
+}
+
+var (
+	countryCodeRe  = regexp.MustCompile(`^[A-Z]{2}$`)
+	countryJSONRe  = regexp.MustCompile(`"countryCode"\s*:\s*"([A-Z]{2})"`)
+	lastArgsLineRe = regexp.MustCompile(`^([A-Z_0-9]+)=(.*)$`)
+)
+
+// detectCountry 并行探测国家码：4 个源同时发、按优先级取结果
+// （cloudflare > ip-api > ipinfo > ifconfig）。高优先级源成功即返回，
+// 不等低优先级；最坏耗时约单个源的 3s 超时（旧串行最坏约 12s）。
+func (a *app) detectCountry() {
+	if a.countryDetected {
+		return
+	}
+	a.countryDetected = true
+	a.countryCode = ""
+	parsers := []func(string) string{
+		func(body string) string { // cloudflare trace: loc=XX
+			for _, line := range strings.Split(body, "\n") {
+				if strings.HasPrefix(line, "loc=") {
+					return strings.TrimSpace(line[4:])
+				}
+			}
+			return ""
+		},
+		func(body string) string { // ip-api JSON
+			if m := countryJSONRe.FindStringSubmatch(body); m != nil {
+				return m[1]
+			}
+			return ""
+		},
+		func(body string) string { return strings.TrimSpace(body) }, // ipinfo 纯文本
+		func(body string) string { return strings.TrimSpace(body) }, // ifconfig 纯文本
+	}
+	urls := []string{
+		"https://www.cloudflare.com/cdn-cgi/trace",
+		"https://ip-api.com/json/?fields=countryCode",
+		"https://ipinfo.io/country",
+		"https://ifconfig.co/country-iso",
+	}
+	type result struct {
+		idx int
+		cc  string
+	}
+	ch := make(chan result, len(urls))
+	for i, url := range urls {
+		go func(idx int, url string) {
+			cc := parsers[idx](a.httpGet(url, 3*time.Second))
+			if !countryCodeRe.MatchString(cc) {
+				cc = ""
+			}
+			ch <- result{idx, cc}
+		}(i, url)
+	}
+	got := make([]string, len(urls))
+	done := make([]bool, len(urls))
+	for range urls {
+		r := <-ch
+		got[r.idx], done[r.idx] = r.cc, true
+		// 按优先级判定：前面源都已返回时，第一个有效结果即定案
+		for i := range urls {
+			if !done[i] {
+				break
+			}
+			if got[i] != "" {
+				a.countryCode = got[i]
+				return
+			}
+		}
+	}
+}
+func hostnameClean() string {
+	h, err := os.Hostname()
+	if err != nil || h == "" {
+		if out, e := exec.Command("uname", "-n").Output(); e == nil {
+			h = strings.TrimSpace(string(out))
+		}
+	}
+	h = strings.Join(strings.Fields(h), "")
+	if h == "" {
+		h = "sing-box"
+	}
+	return h
+}
+func stripFlagPrefix(s string) string {
+	r := []rune(s)
+	if len(r) >= 2 && r[0] >= 0x1F1E6 && r[0] <= 0x1F1FF && r[1] >= 0x1F1E6 && r[1] <= 0x1F1FF {
+		s = string(r[2:])
+		s = strings.TrimPrefix(s, " ")
+	}
+	return s
+}
+func urlEncodeFragment(s string) string {
+	repl := map[rune]string{' ': "%20", '#': "%23", '&': "%26", '?': "%3F", '%': "%25", '"': "%22", '<': "%3C", '>': "%3E", '\\': "%5C", '^': "%5E", '`': "%60", '{': "%7B", '|': "%7C", '}': "%7D", '/': "%2F", '@': "%40", ':': "%3A", ';': "%3B", '=': "%3D", '+': "%2B", '$': "%24", ',': "%2C", '[': "%5B", ']': "%5D", '\'': "%27", '(': "%28", ')': "%29", '*': "%2A", '!': "%21"}
+	var b strings.Builder
+	for _, ch := range s {
+		if r, ok := repl[ch]; ok {
+			b.WriteString(r)
+		} else {
+			b.WriteRune(ch)
+		}
+	}
+	return b.String()
+}
+func (a *app) autoNodeName() string {
+	host := hostnameClean()
+	a.detectCountry()
+	if a.countryCode != "" {
+		return flagEmoji(a.countryCode) + " " + host
+	}
+	a.warnf("未能探测公网 IP 所在国家，节点名只用主机名：%s（可 --node-name 手动指定）", host)
+	return host
+}
+func (a *app) resolveNodeName() {
+	a.nodeName = stripFlagPrefix(a.nodeName)
+	if a.nodeForceAuto || a.nodeName == "" || a.nodeName == "sing-box" {
+		a.nodeName = hostnameClean()
+		a.nodeForceAuto = false
+	}
+	a.detectCountry()
+	if a.countryCode != "" {
+		a.genNodeName = flagEmoji(a.countryCode) + " " + a.nodeName
+	} else {
+		a.warnf("未能探测公网 IP 所在国家，节点名只用主机名部分：%s", a.nodeName)
+		a.genNodeName = a.nodeName
+	}
+	a.genNodeEnc = urlEncodeFragment(a.genNodeName)
+}
