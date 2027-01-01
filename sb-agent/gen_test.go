@@ -19,7 +19,7 @@ func testParams() genParams {
 			{Name: "naive", Port: 2083, LinkPort: 59878, ShortID: "ffff6666", Enabled: true},
 			{Name: "snell", Port: 2053, LinkPort: 59879, ShortID: "1111aaaa", Enabled: true},
 		},
-		UUID: "11111111-2222-3333-4444-555555555555", SNI: "www.microsoft.com", ServerIP: "1.2.3.4",
+		UUID: "11111111-2222-3333-4444-555555555555", SNI: "gateway.icloud.com", ServerIP: "1.2.3.4",
 		NodeName: "🇺🇸testhost", NodeNameEnc: "%F0%9F%87%BA%F0%9F%87%B8testhost",
 		Priv: "PRIVKEY", Pub: "PUBKEY", Cert: "/etc/sing-box/cert/cert.pem",
 		Key: "/etc/sing-box/cert/key.pem", Cert200: "/etc/sing-box/cert/cert_200.pem",
