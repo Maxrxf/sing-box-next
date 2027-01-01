@@ -619,7 +619,7 @@ func TestEnsureWarpMockRegisterAndReuse(t *testing.T) {
 	defer srv.Close()
 	t.Setenv("SB_WARP_REG_URL", srv.URL)
 	dir := t.TempDir()
-	a := &app{configDir: dir, warp: "true", out: &strings.Builder{}, errOut: &strings.Builder{}}
+	a := &app{paths: paths{configDir: dir}, settings: settings{warp: "true"}, runtimeState: runtimeState{out: &strings.Builder{}, errOut: &strings.Builder{}}}
 	w, err := a.ensureWarp()
 	if err != nil || w == nil {
 		t.Fatalf("注册失败: %v", err)
