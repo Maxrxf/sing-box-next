@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -17,7 +16,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"regexp"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -58,7 +56,7 @@ import (
 //     计数清零。固定隧道（域名非 trycloudflare.com）不自愈；cloudflared
 //     metrics 无响应（隧道被手动停/进程不在）时不自愈，避免违背 sb -a。
 
-const agentVersion = "sb-agent v2.0.33"
+const agentVersion = "sb-agent v2.0.34"
 
 // daemon 守护进程全部状态：flag 参数（paths 内嵌 configDir 与
 // 全部固定路径）+ 运行时缓存/限流/待办。单进程单实例，main 构造
@@ -96,8 +94,8 @@ type daemon struct {
 
 // certPendingState cert_200 重签后未完成的同步/重启：同步或重启
 // 失败时保留旧/新 PEM，下周期重试，不因新证书已不临期而吞掉失败。
-// 只存内存：守护重启后若仍未同步，订阅里旧证书与服务端新证书
-// 不一致，需重跑 generate-config（日志里已提示）。
+// 旧 PEM 在重签落盘前先持久化到 .cert-pending，守护重启后凭它与
+// 当前 cert_200 对比恢复待办；同步+重启都完成才删标记。
 type certPendingState struct {
 	oldPEM, newPEM []byte
 	synced         bool // sub/ 产物已同步，只剩重启 sing-box
@@ -298,7 +296,8 @@ daemon:
 // 任务表驱动：表序即同 tick 执行序，enabled 构建时定（flag 解析后
 // 不再变），run 返回下次到期时刻。各任务周期与首轮时机与合并前
 // 一致：轮转/统计/watcher 立即首跑，健康检查首轮延迟一个周期
-// （给新域名留 DNS 传播时间），cert/自动更新首查延迟 1 小时。
+// （给新域名留 DNS 传播时间），cert/自动更新首查延迟 1 小时
+// （cert 有未完成重签待办时例外，重启后立即恢复同步）。
 // 串行代价：健康检查重启 cloudflared（罕见）期间其余任务顺延，
 // 到期任务在重启返回后立即补跑；统计是增量聚合，顺延只放大一次采样间隔。
 // 每 60 秒查空闲堆：订阅渲染/ws 转发突发后空闲页超阈值才
@@ -352,6 +351,12 @@ func (d *daemon) scheduler(ctx context.Context) {
 	}
 	lastStatsErr := ""
 	var autoUpdateRunning atomic.Bool
+	certCheck := now.Add(time.Hour)
+	if oldPEM, err := os.ReadFile(d.certPendingFile()); err == nil {
+		if newPEM, err := os.ReadFile(d.cert200File()); err == nil && !bytes.Equal(oldPEM, newPEM) {
+			certCheck = now // 新证已落盘待同步：立即恢复，不等首查 1 小时
+		}
+	}
 	tasks := []daemonTask{
 		{true, now, func(now time.Time) time.Time { // 日志轮转
 			for _, logFile := range logRotateFiles {
@@ -395,7 +400,7 @@ func (d *daemon) scheduler(ctx context.Context) {
 			releaseIdleHeap()
 			return now.Add(60 * time.Second)
 		}},
-		{true, now.Add(time.Hour), func(now time.Time) time.Time { // naive cert_200 临期检查，之后每日
+		{true, certCheck, func(now time.Time) time.Time { // naive cert_200 临期检查，之后每日
 			if _, err := d.renewCert200Checked(); err != nil {
 				// 重签/同步/重启任一步失败：10 分钟后重试，不等到明天
 				// （临期证书拖一天可能直接过期）。
@@ -738,7 +743,8 @@ func (s *tunnelHealthState) step(domain, metricsDomain string) {
 // tls_certificate 编码形态），重算 b64，再重启 sing-box 使新证书生效。
 // 重签复用 system.go 的 ensureCert200（随机 tmp 生成、验新证与私钥
 // 配对/SAN/有效期后才 rename 替换，不再在守护里另拼 openssl 与
-// 可预测 tmp）；守护以旧证书 SAN 为 SNI 构造 app 调用。
+// 可预测 tmp）；守护以旧证书 SAN 为 SNI 构造 app 调用。旧证先落
+// .cert-pending 标记，同步+重启完成才删，守护重启不丢待办。
 // renewCert200Checked 返回 (本次是否新重签, 错误)；错误非空时调度器
 // 缩短到 10 分钟重试。没装 naive/未临期是 (false, nil) 正常路径。
 // 重签+同步全程持 state 锁，与 generate 落盘段、watcher 互斥
@@ -782,6 +788,27 @@ func (d *daemon) renewCert200Locked(certPath string) (bool, string, error) {
 		}
 		return false, "", nil
 	}
+	// 守护重启恢复：标记在 = 上次重签可能已落盘但同步/重启未完成，
+	// 新证已不临期也不能跳过。标记与当前证相同/当前证已删 = 新证
+	// 未落盘，标记过期删掉后落到下面的临期判定照常重签。
+	if oldPEM, err := os.ReadFile(d.certPendingFile()); err == nil && len(bytes.TrimSpace(oldPEM)) > 0 {
+		newPEM, err := os.ReadFile(certPath)
+		if err != nil && !os.IsNotExist(err) {
+			log.Printf("cert_200 待办恢复失败（读当前证书，下周期重试）：%v", err)
+			return false, "", err
+		}
+		if err == nil && !bytes.Equal(oldPEM, newPEM) {
+			d.certPending = &certPendingState{oldPEM: oldPEM, newPEM: newPEM}
+			if err := d.syncCertRenewLocked(); err != nil {
+				return false, "", err
+			}
+			return false, "", nil // 待锁外重启 sing-box 后清标记
+		}
+		os.Remove(d.certPendingFile())
+	} else if err != nil && !os.IsNotExist(err) {
+		log.Printf("cert_200 待办标记读取失败（下周期重试）：%v", err)
+		return false, "", err
+	}
 	old := parseCertFile(certPath)
 	if old == nil {
 		return false, "", nil // 没装 naive 或证书不存在，生成流程负责
@@ -811,10 +838,17 @@ func (d *daemon) renewCert200Locked(certPath string) (bool, string, error) {
 		log.Printf("cert_200 自动重签失败（读旧证书，下周期重试）：%v", err)
 		return false, "", err
 	}
+	// 新证落盘前先持久化旧证为待办标记：落盘后校验/同步失败或
+	// 守护重启，旧证信息都不丢，下周期凭标记恢复同步。标记写
+	// 失败就不重签，避免换了证却无从同步订阅里的旧证。
+	if err := writeFileAtomic(d.certPendingFile(), oldPEM, 0o600); err != nil {
+		log.Printf("cert_200 自动重签失败（写待办标记，下周期重试）：%v", err)
+		return false, "", err
+	}
 	// 复用 ensureCert200：以旧 SAN 为 SNI，它负责随机 tmp 生成、
 	// 验新证（配对/SAN/有效期）后 rename 替换。失败时它走
 	// certFatal 以 exitError 冒泡经 runDaemonTask 守卫退出进程，
-	// 服务管理器 respawn 后下周期再查；
+	// 服务管理器 respawn 后凭标记恢复/再查；
 	// 上面已预检 SNI/私钥存在，正常路径不会触发。
 	a := &app{
 		paths:        d.paths,
@@ -829,7 +863,8 @@ func (d *daemon) renewCert200Locked(certPath string) (bool, string, error) {
 	}
 	if bytes.Equal(oldPEM, newPEM) {
 		// ensureCert200 判定无需重签（如刚被 generate 换过新证）：
-		// 证书未变则无同步待办，不报假成功也不误重启
+		// 证书未变则无同步待办，删标记，不报假成功也不误重启
+		os.Remove(d.certPendingFile())
 		if c := parseCertFile(certPath); c != nil && time.Until(c.NotAfter) > 7*24*time.Hour {
 			return false, sni, nil
 		}
@@ -837,13 +872,9 @@ func (d *daemon) renewCert200Locked(certPath string) (bool, string, error) {
 		log.Printf("%v", err)
 		return false, "", err
 	}
-	// 同步/重启前再验新证：SAN 须含原 SNI、有效期须脱离临期、
-	// 须与私钥配对；验不过不把坏证书同步进订阅（ensureCert200
-	// 已在 rename 前验过，这里是守护侧最后一道闸）。
-	if err := verifyRenewedCert200(certPath, keyPath, sni); err != nil {
-		log.Printf("cert_200 新证书校验不通过，未同步订阅（下周期重试，也可重跑 generate-config）：%v", err)
-		return true, sni, err
-	}
+	// 新证已落盘即置 pending（ensureCert200 已在 rename 前验过
+	// 配对/SAN/有效期，不再复核）：此后同步/重启失败或守护重启
+	// 都凭 pending/标记重试，订阅旧证不会永不同步。
 	d.certPending = &certPendingState{oldPEM: oldPEM, newPEM: newPEM}
 	if err := d.syncCertRenewLocked(); err != nil {
 		return true, sni, err // 已重签但同步未完成，下周期凭 certPending 重试
@@ -851,29 +882,51 @@ func (d *daemon) renewCert200Locked(certPath string) (bool, string, error) {
 	return true, sni, nil
 }
 
-// verifyRenewedCert200 守护侧复核重签结果：可解析、SAN 含 SNI、
-// 有效期 >7 天、与私钥配对。
-func verifyRenewedCert200(certPath, keyPath, sni string) error {
-	c := parseCertFile(certPath)
-	if c == nil {
-		return fmt.Errorf("新 cert_200 不可解析")
+// replaceCertJSONLines 把 JSON 字符串数组形态的旧证逐行序列整段
+// 换成新证序列：元素间空白/缩进不限，新序列沿用首个间隔样式。
+// PEM 行只含 base64 与连字符，引号包裹即字面匹配、无需转义。
+func replaceCertJSONLines(s string, oldLines, newLines []string) string {
+	if len(oldLines) < 2 || len(newLines) == 0 {
+		return s
 	}
-	sanOK := false
-	for _, d := range c.DNSNames {
-		if d == sni {
-			sanOK = true
+	needle := `"` + oldLines[0] + `"`
+	for off := 0; ; {
+		i := strings.Index(s[off:], needle)
+		if i < 0 {
+			return s
 		}
+		i += off
+		pos, sep, ok := i+len(needle), "", true
+		for _, line := range oldLines[1:] {
+			rest := s[pos:]
+			j := 0
+			for j < len(rest) && (rest[j] == ' ' || rest[j] == '\t' || rest[j] == '\r' || rest[j] == '\n') {
+				j++
+			}
+			if j >= len(rest) || rest[j] != ',' {
+				ok = false
+				break
+			}
+			j++
+			for j < len(rest) && (rest[j] == ' ' || rest[j] == '\t' || rest[j] == '\r' || rest[j] == '\n') {
+				j++
+			}
+			if !strings.HasPrefix(rest[j:], `"`+line+`"`) {
+				ok = false
+				break
+			}
+			if sep == "" {
+				sep = rest[:j]
+			}
+			pos += j + len(line) + 2
+		}
+		if !ok {
+			off = i + len(needle)
+			continue
+		}
+		repl := `"` + strings.Join(newLines, `"`+sep+`"`) + `"`
+		s, off = s[:i]+repl+s[pos:], i+len(repl)
 	}
-	if !sanOK {
-		return fmt.Errorf("新 cert_200 SAN %v 不含 %s", c.DNSNames, sni)
-	}
-	if time.Until(c.NotAfter) <= 7*24*time.Hour {
-		return fmt.Errorf("新 cert_200 仍临期（到期 %s）", c.NotAfter.Format("2006-01-02"))
-	}
-	if _, err := tls.LoadX509KeyPair(certPath, keyPath); err != nil {
-		return fmt.Errorf("新 cert_200 与私钥不配对：%w", err)
-	}
-	return nil
 }
 
 // syncCertRenewLocked 持 state 锁把 sub/ 产物里的旧证书换成新证书
@@ -883,12 +936,10 @@ func (d *daemon) syncCertRenewLocked() error {
 		return nil
 	}
 	oldPEM, newPEM := d.certPending.oldPEM, d.certPending.newPEM
-	// 循环外预算三种形态（整 PEM / jqURI 编码 / 逐行）并拼成
-	// 单趟 Replacer：pair 顺序即原逐趟 ReplaceAll 顺序（整 PEM
-	// 先于 jqURI 先于逐行），同位置多形态可匹配时 Replacer 按
-	// pair 顺序优先，整 PEM/jqURI 形态起始更早而整段消费，
-	// 内含的旧行不会被二次替换——与原顺序等价。原逐文件重复
-	// 算 jqURI/切行一并省掉。
+	// 三种形态：整 PEM / jqURI 编码走单趟 Replacer（整段消费，
+	// 内含旧行不二次替换）；client JSON 的逐行字符串数组走
+	// replaceCertJSONLines 整段换（行数增减时逐行同位替换会
+	// 残留旧行或吞掉 END 行，损坏证书）。
 	oldStr, newStr := string(oldPEM), string(newPEM)
 	var pairs []string
 	if oldStr != "" {
@@ -896,11 +947,6 @@ func (d *daemon) syncCertRenewLocked() error {
 	}
 	oldLines := strings.Split(strings.TrimSpace(oldStr), "\n")
 	newLines := strings.Split(strings.TrimSpace(newStr), "\n")
-	for i, ol := range oldLines {
-		if i < len(newLines) && ol != "" {
-			pairs = append(pairs, ol, newLines[i])
-		}
-	}
 	replacer := strings.NewReplacer(pairs...)
 	var errs errCollector
 	var txtBytes []byte // 与磁盘一致的 txt 字节，同 refreshTempDomainFiles
@@ -913,7 +959,7 @@ func (d *daemon) syncCertRenewLocked() error {
 		if fp == d.subTxtFile() {
 			txtBytes = data
 		}
-		s := replacer.Replace(string(data))
+		s := replaceCertJSONLines(replacer.Replace(string(data)), oldLines, newLines)
 		if s != string(data) {
 			if err := writeFileAtomic(fp, []byte(s), 0o600); err != nil {
 				errs.add(err)
@@ -947,6 +993,7 @@ func (d *daemon) restartSingBoxForCert(certPath string) error {
 		return err
 	}
 	d.certPending = nil
+	os.Remove(d.certPendingFile())
 	return nil
 }
 
@@ -954,16 +1001,82 @@ func (d *daemon) restartSingBoxForCert(certPath string) error {
 
 // ---------- 临时域名 watcher ----------
 
-// tempDomainRe 严格形态：单标签小写字母/数字/连字符（cloudflared
+// validTempDomain 严格形态：单标签小写字母/数字/连字符（cloudflared
 // quick tunnel 实际形态如 abc-def-ghi.trycloudflare.com），
 // 拒绝多级子域、空标签、连字符开头/结尾、大写与尾随点等伪造形态。
-var tempDomainRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com$`)
-
+// 原正则 ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com$：
+// 标签 1 字符，或 2-63 字符且首尾为小写字母/数字。
 func validTempDomain(domain string) bool {
-	return len(domain) <= 253 && tempDomainRe.MatchString(domain)
+	const suffix = ".trycloudflare.com"
+	if len(domain) > 253 || !strings.HasSuffix(domain, suffix) {
+		return false
+	}
+	label := domain[:len(domain)-len(suffix)]
+	if label == "" || len(label) > 63 {
+		return false
+	}
+	for i := 0; i < len(label); i++ {
+		c := label[i]
+		if isDigitB(c) || c >= 'a' && c <= 'z' {
+			continue
+		}
+		if c == '-' && i > 0 && i < len(label)-1 {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
-var tempDomainCandidateRe = regexp.MustCompile(`[A-Za-z0-9-]+\.trycloudflare\.com`)
+// tempCandidateSpans [A-Za-z0-9-]+\.trycloudflare\.com 全部匹配区间
+// （左most：后缀前字符集串取最长；匹配间不重叠）。
+func tempCandidateSpans(s string) [][2]int {
+	const suffix = ".trycloudflare.com"
+	var spans [][2]int
+	for from := 0; ; {
+		j := strings.Index(s[from:], suffix)
+		if j < 0 {
+			return spans
+		}
+		j += from
+		start := j
+		for start > from && (isAlnumB(s[start-1]) || s[start-1] == '-') {
+			start--
+		}
+		if start == j {
+			from = j + 1
+			continue
+		}
+		end := j + len(suffix)
+		spans = append(spans, [2]int{start, end})
+		from = end
+	}
+}
+
+func tempDomainCandidates(s string) []string {
+	var res []string
+	for _, sp := range tempCandidateSpans(s) {
+		res = append(res, s[sp[0]:sp[1]])
+	}
+	return res
+}
+
+// replaceTempDomainCandidates 原 ReplaceAllStringFunc 语义
+func replaceTempDomainCandidates(s string, f func(string) string) string {
+	spans := tempCandidateSpans(s)
+	if len(spans) == 0 {
+		return s
+	}
+	var b strings.Builder
+	prev := 0
+	for _, sp := range spans {
+		b.WriteString(s[prev:sp[0]])
+		b.WriteString(f(s[sp[0]:sp[1]]))
+		prev = sp[1]
+	}
+	b.WriteString(s[prev:])
+	return b.String()
+}
 
 func fetchTempDomainFrom(port int) string {
 	// 属主精确判定 fail-closed：metrics 口（18083）监听者不是
@@ -996,7 +1109,7 @@ func fetchTempDomainFrom(port int) string {
 		log.Printf("metrics 返回的临时域名形态不合法，已拒绝：%q", qt.Hostname)
 		return ""
 	}
-	for _, cand := range tempDomainCandidateRe.FindAllString(string(body), -1) {
+	for _, cand := range tempDomainCandidates(string(body)) {
 		if validTempDomain(cand) {
 			return cand
 		}
@@ -1092,7 +1205,7 @@ func refreshTempDomainFiles(p paths, domain string) error {
 	// sub/ 产物里出现的 *.trycloudflare.com 只可能是本隧道旧域名
 	// （固定订阅域名不是 trycloudflare），整批替换安全。
 	sweepStale := func(s string) string {
-		return tempDomainCandidateRe.ReplaceAllStringFunc(s, func(cand string) string {
+		return replaceTempDomainCandidates(s, func(cand string) string {
 			if cand != domain && validTempDomain(cand) {
 				return domain
 			}
