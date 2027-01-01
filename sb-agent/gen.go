@@ -228,12 +228,8 @@ func (g *genOut) hy2(pr genProto) error {
 		"tls": map[string]any{"enabled": true, "server_name": p.SNI, "alpn": []string{"h3"},
 			"certificate_path": p.Cert, "key_path": p.Key},
 	}
-	if p.Hy2Up > 0 {
-		in["up_mbps"] = p.Hy2Up
-	}
-	if p.Hy2Down > 0 {
-		in["down_mbps"] = p.Hy2Down
-	}
+	// 服务端不写带宽上限：只保留 ignore_client_bandwidth=false，
+	// 完全按客户端上报 Brutal 发包（--hy2-up/down 指客户端上/下行）。
 	if p.Hy2Obfs == "gecko" || p.Hy2Obfs == "salamander" {
 		in["obfs"] = g.obfsMap()
 	}
@@ -252,11 +248,11 @@ func (g *genOut) hy2(pr genProto) error {
 		out["server"] = p.ServerIP
 		out["server_port"] = pr.LinkPort
 	}
-	if p.Hy2Down > 0 {
-		out["up_mbps"] = p.Hy2Down
-	}
 	if p.Hy2Up > 0 {
-		out["down_mbps"] = p.Hy2Up
+		out["up_mbps"] = p.Hy2Up // 客户端上行上报
+	}
+	if p.Hy2Down > 0 {
+		out["down_mbps"] = p.Hy2Down // 客户端下行上报
 	}
 	if p.Hy2Hopping != "" {
 		out["server_ports"] = []string{p.Hy2Hopping}
