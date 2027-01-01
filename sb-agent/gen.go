@@ -171,6 +171,19 @@ func (g *genOut) realmMap(realmID string) map[string]any {
 		"realm_id": realmID, "stun_servers": splitNonEmpty(p.Hy2RealmSTUN)}
 }
 
+// obfsEnabled hy2 混淆是否开启（入站/出站/链接共用；生产 vObfs
+// 校验下取值只 gecko/salamander/none，与旧出站/链接的 !=none 等价）
+func (g *genOut) obfsEnabled() bool {
+	return g.p.Hy2Obfs == "gecko" || g.p.Hy2Obfs == "salamander"
+}
+
+// serverTLS hy2/tuic 入站 TLS（自签证书 + h3 ALPN，共用）
+func (g *genOut) serverTLS() map[string]any {
+	p := g.p
+	return map[string]any{"enabled": true, "server_name": p.SNI, "alpn": []string{"h3"},
+		"certificate_path": p.Cert, "key_path": p.Key}
+}
+
 func (g *genOut) obfsMap() map[string]any {
 	obfs := map[string]any{"type": g.p.Hy2Obfs, "password": g.p.Hy2ObfsPassword}
 	if g.p.Hy2Obfs == "gecko" {
@@ -226,16 +239,15 @@ func (g *genOut) hy2(pr genProto) error {
 		"type": "hysteria2", "tag": "hysteria2", "listen": "::", "listen_port": pr.Port,
 		"users":                   []any{map[string]any{"password": p.UUID}},
 		"ignore_client_bandwidth": false, "idle_timeout": "60s", "keep_alive_period": "15s",
-		"tls": map[string]any{"enabled": true, "server_name": p.SNI, "alpn": []string{"h3"},
-			"certificate_path": p.Cert, "key_path": p.Key},
+		"tls": g.serverTLS(),
 	}
 	// 服务端不写带宽上限：只保留 ignore_client_bandwidth=false，
 	// 完全按客户端上报 Brutal 发包（--hy2-up/down 指客户端上/下行）。
-	if p.Hy2Obfs == "gecko" || p.Hy2Obfs == "salamander" {
+	if g.obfsEnabled() {
 		in["obfs"] = g.obfsMap()
 	}
 	realmID := p.Hy2RealmID
-	if realmID == "" {
+	if p.Hy2Realm && realmID == "" {
 		realmID = randHex(16) // 独立随机，绝不用 UUID（避免 realm 会合暴露节点凭证）
 	}
 	if p.Hy2Realm {
@@ -259,7 +271,7 @@ func (g *genOut) hy2(pr genProto) error {
 		out["server_ports"] = []string{p.Hy2Hopping}
 		out["hop_interval"] = "30s"
 	}
-	if p.Hy2Obfs != "none" {
+	if g.obfsEnabled() {
 		out["obfs"] = g.obfsMap()
 	}
 	out["tls"] = g.pinnedTLS()
@@ -268,7 +280,7 @@ func (g *genOut) hy2(pr genProto) error {
 	if p.Hy2Hopping != "" {
 		link += "&mport=" + strings.Replace(p.Hy2Hopping, ":", "-", 1)
 	}
-	if p.Hy2Obfs != "none" {
+	if g.obfsEnabled() {
 		link += "&obfs=" + p.Hy2Obfs + "&obfs-password=" + p.Hy2ObfsPassword
 	}
 	g.links = append(g.links, link+"#"+p.NodeNameEnc+"-hysteria2")
@@ -297,8 +309,7 @@ func (g *genOut) tuic(pr genProto) error {
 		"users":              []any{map[string]any{"uuid": p.UUID, "password": p.UUID}},
 		"congestion_control": "bbr", "zero_rtt_handshake": false, "heartbeat": "10s",
 		"idle_timeout": "60s", "keep_alive_period": "15s",
-		"tls": map[string]any{"enabled": true, "server_name": p.SNI, "alpn": []string{"h3"},
-			"certificate_path": p.Cert, "key_path": p.Key},
+		"tls": g.serverTLS(),
 	})
 	g.addOutbound("tuic", map[string]any{
 		"type": "tuic", "tag": p.NodeName + "-tuic", "server": p.ServerIP, "server_port": pr.LinkPort,
@@ -346,12 +357,8 @@ func (g *genOut) ws() error {
 			"max_early_data": 2560, "early_data_header_name": "Sec-WebSocket-Protocol"},
 		"multiplex": mux,
 	})
-	addr := server
-	if strings.Contains(addr, ":") && !strings.HasPrefix(addr, "[") {
-		addr = "[" + addr + "]" // IPv6 优选地址链接里加方括号
-	}
 	g.links = append(g.links, fmt.Sprintf("vless://%s@%s:%d?encryption=none&security=tls&sni=%s&type=ws&host=%s&path=%s#%s-vless-ws-tls",
-		p.UUID, addr, port, tunnel, tunnel, jqURI(wsPath), p.NodeNameEnc))
+		p.UUID, linkHost(server), port, tunnel, tunnel, jqURI(wsPath), p.NodeNameEnc))
 	if p.CDNPreferred != "" {
 		fmt.Fprintf(&g.info, "  Argo 隧道链接：连接地址 %s:%d（CDN 优选，SNI/Host=隧道域名 %s，类型：%s）\n", p.CDNPreferred, p.CDNPort, tunnel, p.ArgoType)
 		fmt.Fprintf(&g.info, "  注：CDN 优选失效时，把 ws 连接地址改回隧道域名 %s 即可（sb -d 第 4 项可换优选地址或关闭优选）\n\n", tunnel)
