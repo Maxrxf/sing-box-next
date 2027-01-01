@@ -5,9 +5,12 @@ import (
 	"encoding/base64"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // 交互/安装关键路径流程测试：stdin 注入驱动菜单/向导/改参数，
@@ -139,6 +142,62 @@ func TestMenuStatusLineInstalled(t *testing.T) {
 	}
 	if a.menuServiceRunning("sing-box") {
 		t.Error("no sing-box process should not be running")
+	}
+}
+
+// 临时隧道 cloudflared argv 不含 configDir：靠 exe 在 configDir
+// 下判定运行（菜单/pidfile/卸载验死共用）；别处同名进程不算。
+func TestTempTunnelProcDetection(t *testing.T) {
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("no sleep binary")
+	}
+	a := feedApp(t, "")
+	start := func(dir string) *exec.Cmd {
+		data, err := os.ReadFile(sleep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bin := filepath.Join(dir, "cloudflared")
+		if err := os.WriteFile(bin, data, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(bin, "30")
+		cmd.Args[0] = "cloudflared" // 临时隧道形态：cmdline 无 configDir
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+		return cmd
+	}
+	ours := start(a.configDir)
+	found := false
+	for i := 0; i < 50 && !found; i++ {
+		for _, pid := range a.configDirProcesses() {
+			found = found || pid == ours.Process.Pid
+		}
+		if !found {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	if !found {
+		t.Error("configDirProcesses missed temp-tunnel cloudflared (uninstall would leak orphan)")
+	}
+	os.WriteFile(filepath.Join(a.runDir, "sing-box-argo.pid"),
+		[]byte(strconv.Itoa(ours.Process.Pid)), 0o644)
+	if !a.pidfileRunning("argo") || !a.menuServiceRunning("argo") {
+		t.Error("temp-tunnel cloudflared should read as running in menu/pidfile")
+	}
+	other := start(t.TempDir())
+	os.WriteFile(filepath.Join(a.runDir, "sing-box-argo.pid"),
+		[]byte(strconv.Itoa(other.Process.Pid)), 0o644)
+	if a.pidfileRunning("argo") {
+		t.Error("foreign cloudflared pidfile should not read as ours")
+	}
+	for _, pid := range a.configDirProcesses() {
+		if pid == other.Process.Pid {
+			t.Error("foreign cloudflared counted as configDir process")
+		}
 	}
 }
 
