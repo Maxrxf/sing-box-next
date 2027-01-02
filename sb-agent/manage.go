@@ -132,7 +132,7 @@ func (a *app) showNodes() int {
 			a.printf("节点信息文件不可读（%s）：%v，请重跑 generate-config 重新生成。\n", infoFile, err)
 			return 1
 		}
-		fmt.Fprint(a.out, string(data))
+		fmt.Fprint(a.outW(), string(data))
 		if data, err := os.ReadFile(a.subB64File()); err == nil {
 			a.println("")
 			a.println("订阅 base64（贴给客户端导入）：")
@@ -156,7 +156,7 @@ func (a *app) showNodes() int {
 		a.printf("链接文件不可读（%s）：%v，请重跑 generate-config 重新生成。\n", txtFile, err)
 		return 1
 	}
-	fmt.Fprint(a.out, string(data))
+	fmt.Fprint(a.outW(), string(data))
 	if !strings.HasSuffix(string(data), "\n") {
 		a.println("")
 	}
@@ -913,7 +913,7 @@ func (a *app) toggleService(svc, label string) int {
 
 func (a *app) doStatus() {
 	if out := cmdOut(a.binPath, "version"); out != "" {
-		fmt.Fprint(a.out, out)
+		fmt.Fprint(a.outW(), out)
 	} else {
 		a.printf("sing-box 二进制无法执行：%s\n", a.binPath)
 	}
@@ -936,7 +936,7 @@ func (a *app) doStatus() {
 		a.println("systemd 未运行 sing-box")
 		return
 	}
-	fmt.Fprint(a.out, string(out))
+	fmt.Fprint(a.outW(), string(out))
 	if err != nil {
 		// bash 原版：systemctl status 失败走 || echo
 		a.println("systemd 未运行 sing-box")
