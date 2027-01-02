@@ -44,7 +44,12 @@ function escapeHTML(value) {
 }
 
 function formatPercent(value) {
-  return Number.isFinite(Number(value)) ? `${Number(value).toFixed(1)}%` : "—";
+  return Number.isFinite(Number(value)) ? `${Number(value).toFixed(2)}%` : "—";
+}
+
+function formatNumber(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number.toFixed(2) : "—";
 }
 
 function formatBytes(value) {
@@ -54,7 +59,7 @@ function formatBytes(value) {
   let size = bytes;
   let unit = 0;
   while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit += 1; }
-  return `${size.toFixed(unit ? 1 : 0)} ${units[unit]}`;
+  return `${size.toFixed(2)} ${units[unit]}`;
 }
 
 function quotaText(quota) {
@@ -107,7 +112,7 @@ function renderNodes() {
         <div class="muted">${escapeHTML(node.variant)} · ${node.proxy_enabled ? "代理开启" : "纯探针"}${node.remark ? ` · ${escapeHTML(node.remark)}` : ""}</div>
         <div class="metrics">
           <span>CPU ${formatPercent(latest.cpu_percent)}</span>
-          <span>负载 ${escapeHTML(latest.load1 ?? "—")} / ${escapeHTML(latest.load5 ?? "—")} / ${escapeHTML(latest.load15 ?? "—")}</span>
+          <span>负载 ${formatNumber(latest.load1)} / ${formatNumber(latest.load5)} / ${formatNumber(latest.load15)}</span>
           <span>内存 ${formatBytes(latest.memory_used)} / ${formatBytes(latest.memory_total)} (${pct(latest.memory_used, latest.memory_total)})</span>
           <span>Swap ${formatBytes(latest.swap_used)} / ${formatBytes(latest.swap_total)} (${pct(latest.swap_used, latest.swap_total)})</span>
           <span>磁盘 ${formatBytes(latest.disk_used)} / ${formatBytes(latest.disk_total)} (${pct(latest.disk_used, latest.disk_total)})</span>
