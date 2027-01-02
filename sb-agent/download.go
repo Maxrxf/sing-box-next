@@ -18,7 +18,6 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,40 +28,90 @@ import (
 // 下载安装：sing-box 版本探测、SHA256 校验下载、tar 解包安装。
 
 // ---------- 版本探测 ----------
+// versionCompare 按 semver 规则比较：核心段逐段数值比较（缺段补 0，
+// 故 7.45 == 7.45.0）；无预发布 > 有预发布；预发布标识逐个比较，
+// 纯数字标识数值比较且恒小于字母数字标识（字典序），前缀全等时
+// 标识少者小；构建元数据（+ 后）忽略。数字段按去前导零后的
+// 长度+字典序比较，超 int64 不溢出。任意输入都是全序（传递），
+// 旧实现数字/混合段跨类走字典序会非传递（-2 < -10 < -1a < -2）。
 func versionCompare(a, b string) int {
-	pa := strings.FieldsFunc(a, func(r rune) bool { return r == '.' || r == '-' })
-	pb := strings.FieldsFunc(b, func(r rune) bool { return r == '.' || r == '-' })
-	for i := 0; i < len(pa) || i < len(pb); i++ {
-		var x, y string
-		if i < len(pa) {
-			x = pa[i]
+	ca, pa, hasA := splitVersion(a)
+	cb, pb, hasB := splitVersion(b)
+	for i := 0; i < len(ca) || i < len(cb); i++ {
+		x, y := "0", "0"
+		if i < len(ca) && ca[i] != "" {
+			x = ca[i]
 		}
-		if i < len(pb) {
-			y = pb[i]
+		if i < len(cb) && cb[i] != "" {
+			y = cb[i]
 		}
-		nx, ex := strconv.Atoi(x)
-		ny, ey := strconv.Atoi(y)
-		if ex == nil && ey == nil {
-			if nx != ny {
-				if nx < ny {
-					return -1
-				}
-				return 1
-			}
-			continue
-		}
-		// 无后缀（正式版）> 有后缀（预发布）
-		if x == "" && y != "" {
-			return 1
-		}
-		if y == "" && x != "" {
-			return -1
-		}
-		if c := strings.Compare(x, y); c != 0 {
+		if c := cmpVersionIdent(x, y); c != 0 {
 			return c
 		}
 	}
+	if hasA != hasB {
+		if hasA {
+			return -1 // 有预发布 < 正式版
+		}
+		return 1
+	}
+	for i := 0; i < len(pa) && i < len(pb); i++ {
+		if c := cmpVersionIdent(pa[i], pb[i]); c != 0 {
+			return c
+		}
+	}
+	switch {
+	case len(pa) < len(pb):
+		return -1
+	case len(pa) > len(pb):
+		return 1
+	}
 	return 0
+}
+
+// splitVersion 切核心段与预发布标识：首个 '-' 后为预发布
+// （标识内可含 '-'），'+' 后构建元数据忽略。
+func splitVersion(v string) (core, pre []string, hasPre bool) {
+	if i := strings.IndexByte(v, '+'); i >= 0 {
+		v = v[:i]
+	}
+	if i := strings.IndexByte(v, '-'); i >= 0 {
+		return strings.Split(v[:i], "."), strings.Split(v[i+1:], "."), true
+	}
+	return strings.Split(v, "."), nil, false
+}
+
+func cmpVersionIdent(x, y string) int {
+	xn, yn := isNumericIdent(x), isNumericIdent(y)
+	switch {
+	case xn && yn:
+		x, y = strings.TrimLeft(x, "0"), strings.TrimLeft(y, "0")
+		if len(x) != len(y) {
+			if len(x) < len(y) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(x, y)
+	case xn:
+		return -1 // semver：数字标识 < 字母数字标识
+	case yn:
+		return 1
+	default:
+		return strings.Compare(x, y)
+	}
+}
+
+func isNumericIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 func maxVersion(vs []string) string {
 	if len(vs) == 0 {
