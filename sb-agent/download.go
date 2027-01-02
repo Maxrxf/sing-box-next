@@ -355,11 +355,13 @@ func (a *app) httpDownload(url, dest string) bool {
 		if attempt > 0 {
 			time.Sleep(downloadRetrySleep)
 		}
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithTimeout(context.Background(), downloadMaxDuration) // 绝对上限：涓滴也不无限占更新锁
 		sr := &stallReader{}
 		sr.last.Store(time.Now().UnixNano())
 		done := make(chan struct{})
+		stallDone := make(chan struct{})
 		go func() {
+			defer close(stallDone)
 			tick := time.NewTicker(downloadStallTimeout / 6)
 			defer tick.Stop()
 			for {
@@ -374,7 +376,7 @@ func (a *app) httpDownload(url, dest string) bool {
 				}
 			}
 		}()
-		finish := func() { close(done); cancel() }
+		finish := func() { close(done); cancel(); <-stallDone } // join 看门狗，不留 goroutine 读全局
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
 			finish()
