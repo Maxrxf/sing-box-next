@@ -55,8 +55,18 @@ const Ctx = struct {
 };
 
 pub fn main(init: std.process.Init) void {
+    // Own Io instance with a real async limit: the default is cpu_count-1,
+    // which is 0 on single-core containers, and then std.http's
+    // happy-eyeballs connect cannot race IPv6 against IPv4, so a domain
+    // resolving to AAAA on a host without IPv6 route hangs forever.
+    var threaded: Io.Threaded = .init(init.gpa, .{
+        .async_limit = .limited(16),
+        .concurrent_limit = .limited(16),
+        .stack_size = 256 * 1024,
+    });
+    defer threaded.deinit();
     const ctx: Ctx = .{
-        .io = init.io,
+        .io = threaded.io(),
         .gpa = init.gpa,
         .arena = init.arena.allocator(),
     };
