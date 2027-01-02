@@ -25,10 +25,15 @@ case "$VARIANT" in
   *) echo "--variant must be probe or node" >&2; exit 2 ;;
 esac
 [ "$(id -u)" = "0" ] || { echo "run as root" >&2; exit 1; }
-[ -n "$BINARY_URL" ] || {
-  echo "SUB_AGENT_BINARY_URL is not set; phase-one dev builds are not published as formal Release assets yet" >&2
-  exit 1
-}
+ARCH="$(uname -m)"
+case "$ARCH" in
+  x86_64|amd64) ARCH="amd64" ;;
+  aarch64|arm64) ARCH="arm64" ;;
+  *) echo "unsupported architecture: $ARCH" >&2; exit 1 ;;
+esac
+ASSET="$VARIANT-linux-$ARCH"
+RELEASE_BASE="${SUB_AGENT_RELEASE_BASE:-https://github.com/Maxrxf/sing-box-next/releases/download/sub-agent-dev}"
+[ -n "$BINARY_URL" ] || BINARY_URL="$RELEASE_BASE/$ASSET"
 
 mkdir -p "$INSTALL_DIR"
 TMP="$(mktemp)"
@@ -43,10 +48,19 @@ else
   exit 1
 fi
 
-if [ -n "$SHA256" ]; then
-  ACTUAL="$(sha256sum "$TMP" | awk '{print $1}')"
-  [ "$ACTUAL" = "$SHA256" ] || { echo "sha256 mismatch" >&2; exit 1; }
+if [ -z "$SHA256" ]; then
+  SUMS="$(mktemp)"
+  trap 'rm -f "$TMP" "$SUMS"' EXIT INT TERM
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$RELEASE_BASE/SHA256SUMS" -o "$SUMS"
+  else
+    wget -qO "$SUMS" "$RELEASE_BASE/SHA256SUMS"
+  fi
+  SHA256="$(awk -v asset="$ASSET" '$2 == asset {print $1}' "$SUMS")"
 fi
+[ -n "$SHA256" ] || { echo "sha256 for $ASSET not found" >&2; exit 1; }
+ACTUAL="$(sha256sum "$TMP" | awk '{print $1}')"
+[ "$ACTUAL" = "$SHA256" ] || { echo "sha256 mismatch" >&2; exit 1; }
 
 install -m 0755 "$TMP" "$INSTALL_DIR/$VARIANT"
 ln -sfn "$INSTALL_DIR/$VARIANT" /usr/local/bin/sb
