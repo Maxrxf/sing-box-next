@@ -71,7 +71,7 @@ func menuStaticInfoCached() menuStaticInfo {
 		arch:     strings.TrimSpace(cmdOut("uname", "-m")),
 		virt:     strings.TrimSpace(cmdOut("systemd-detect-virt")),
 	}
-	if data, err := os.ReadFile("/etc/os-release"); err == nil {
+	if data, err := os.ReadFile(osReleasePath); err == nil {
 		if m := osReleasePrettyRe.FindSubmatch(data); m != nil {
 			info.osPretty = string(m[1])
 		}
