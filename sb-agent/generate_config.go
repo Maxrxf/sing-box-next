@@ -396,7 +396,7 @@ func (a *app) printCheckOut(out []byte, alsoLog bool) {
 	if len(out) == 0 {
 		return
 	}
-	fmt.Fprint(a.errOut, string(out))
+	fmt.Fprint(a.errW(), string(out))
 	if alsoLog {
 		if f, e := os.OpenFile(a.logFile, os.O_APPEND|os.O_WRONLY, 0o600); e == nil {
 			f.Write(out)
