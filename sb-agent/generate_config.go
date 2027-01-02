@@ -24,6 +24,9 @@ var (
 	realmIDRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 )
 
+// templateRetrySleep 模板拉取重试间隔（var 供测试缩短，生产 1s）。
+var templateRetrySleep = time.Second
+
 func (a *app) prepareRealityKeys() {
 	if !a.protosInclude("xtls-reality") && !a.protosInclude("anytls-reality") {
 		return
@@ -188,7 +191,7 @@ func (a *app) prepareClientTemplate() bool {
 func (a *app) httpDownloadRetry(url string) []byte {
 	for i := 0; i < 3; i++ {
 		if i > 0 {
-			time.Sleep(time.Second)
+			time.Sleep(templateRetrySleep)
 		}
 		body, retryable := a.httpGetRetryable(context.Background(), url, 15*time.Second)
 		if body != "" {
