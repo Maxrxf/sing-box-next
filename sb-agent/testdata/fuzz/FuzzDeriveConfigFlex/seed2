@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"inbounds\":[{\"tag\":\"xtls-reality\",\"listen_port\":1e10}]}")
