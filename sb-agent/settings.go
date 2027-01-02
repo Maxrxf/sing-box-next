@@ -5,6 +5,19 @@ import (
 	"strings"
 )
 
+// 状态五通道与优先级（高→低）：
+//  1. CLI flag（parseArgs 在 load/derive 后应用，恒胜）；
+//  2. config.json 反推（derived 段：协议/端口/SNI/凭证等，
+//     config-as-state，存量实装为准）；
+//  3. last-args（不可反推的意图/开关，loadLastArgsFile）；
+//  4. 环境变量（applySettingDefaults，newApp 时注入）；
+//  5. 表内默认值 def。
+// 例外：hy2 带宽双源（config 入站旧式/server 不写时读 client
+// 出站，见 derive）；守护 flag 是生成时烘焙的通道快照
+// （auto-update/dynamic-sub 等，last-args 后改靠守护现读纠正，
+// 见 autoUpdateSource）。PORTS env 属第 4 通道：无 config 的
+// 首装生效，有 config 时被反推端口覆盖（第 2 通道胜）。
+//
 // 设置单一事实源：同一设置只在 settingDefs 登记一行，
 // flag 表（strFlags/boolFlags）、last-args 读写键（lastArgFields/
 // lastArgRows）、字段校验（validLastArgValue）、环境/默认值
