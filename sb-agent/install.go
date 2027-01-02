@@ -248,7 +248,7 @@ func (a *app) doInstall() int {
 		a.println("Argo 已关闭（沿用你的设置）；想开：sb -d 选 Argo，或重跑 install --argo true。")
 	}
 	if a.isAlpine() {
-		fmt.Fprint(a.out, a.alpineNote())
+		fmt.Fprint(a.outW(), a.alpineNote())
 	}
 	if a.showNodes() != 0 {
 		ok = false
