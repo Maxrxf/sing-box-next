@@ -14,6 +14,7 @@ const ENROLL_TTL_MS = 15 * 60 * 1000;
 const VIEW_TTL_MS = 15 * 1000;
 const MAX_BODY_BYTES = 64 * 1024;
 const COMMAND_TTL_MS = 10 * 60 * 1000;
+const POWER_COMMAND_TTL_MS = 5 * 60 * 1000;
 const PROBE_KINDS = ["tcp", "http", "dns", "icmp"];
 const MONITOR_RESULT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -290,6 +291,11 @@ function nodeView(row, state = null) {
     created_at: row.created_at,
     updated_at: row.updated_at,
     static: state?.static || parseStoredJSON(row.static_json, null),
+    capabilities: {
+      shutdown_enabled: Boolean(
+        (state?.static || parseStoredJSON(row.static_json, null))?.capabilities?.shutdown_enabled,
+      ),
+    },
     latest: state?.latest || null,
     last_seq: state?.seq ?? null,
     last_report_at: lastReportAt,
@@ -416,8 +422,12 @@ async function handleCreateCommand(request, env, nodeId) {
   if (!node) throw new HttpError(404, "node not found", "node_not_found");
   const body = await readJSON(request);
   const type = cleanString(body.type, "type", 40, true);
-  if (type !== "probe") throw new HttpError(400, "only probe commands are supported");
-  const payload = normalizeProbePayload(body.payload || {});
+  if (!["probe", "reboot", "shutdown"].includes(type)) {
+    throw new HttpError(400, "type must be probe, reboot or shutdown");
+  }
+  // Power commands carry no parameters: fixed argv on the agent,
+  // nothing panel-supplied reaches execution.
+  const payload = type === "probe" ? normalizeProbePayload(body.payload || {}) : {};
   const now = new Date();
   const row = {
     id: crypto.randomUUID(),
@@ -427,7 +437,9 @@ async function handleCreateCommand(request, env, nodeId) {
     status: "pending",
     result_json: null,
     created_at: now.toISOString(),
-    expires_at: new Date(now.getTime() + COMMAND_TTL_MS).toISOString(),
+    expires_at: new Date(
+      now.getTime() + (type === "probe" ? COMMAND_TTL_MS : POWER_COMMAND_TTL_MS),
+    ).toISOString(),
     sent_at: null,
     finished_at: null,
   };
@@ -468,6 +480,21 @@ async function applyCommandResults(env, nodeId, results) {
       `UPDATE commands SET status = ?, result_json = ?, finished_at = ?
        WHERE id = ? AND node_id = ? AND status IN ('pending', 'sent')`,
     ).bind(result.ok ? "done" : "failed", JSON.stringify(result), nowIso, item.id, nodeId).run();
+  }
+}
+
+async function applyRebootConfirmations(env, nodeId, events) {
+  for (const event of events) {
+    if (!event || event.type !== "reboot_confirmed") continue;
+    if (typeof event.command_id !== "string" || !event.command_id) continue;
+    const cmd = await env.DB.prepare(
+      "SELECT * FROM commands WHERE id = ? AND node_id = ? AND type = 'reboot'",
+    ).bind(event.command_id, nodeId).first();
+    if (!cmd) continue;
+    const result = { ...(parseStoredJSON(cmd.result_json, null) || { ok: true }), confirmed: true };
+    await env.DB.prepare(
+      "UPDATE commands SET result_json = ? WHERE id = ? AND node_id = ?",
+    ).bind(JSON.stringify(result), event.command_id, nodeId).run();
   }
 }
 
@@ -781,6 +808,11 @@ async function handleReport(request, env) {
   const cleanSamples = samples.map((sample) => sanitizeJSON(sample));
   const cleanEvents = events.map((event) => sanitizeJSON(event));
   const staticInfo = body.static === undefined ? undefined : sanitizeJSON(body.static);
+  // Capability switch state is agent-reported and read-only here;
+  // there is deliberately no API to change it remotely.
+  const capabilities = body.capabilities && typeof body.capabilities === "object"
+    ? { shutdown_enabled: body.capabilities.shutdown_enabled === true }
+    : null;
 
   const current = await getNodeState(env, row.id);
   const viewing = Boolean(current?.view_until && current.view_until > Date.now());
@@ -789,13 +821,18 @@ async function handleReport(request, env) {
     await saveNodeState(env, row.id, {
       seq: body.seq,
       latest: cleanSamples.length ? cleanSamples[cleanSamples.length - 1] : current?.latest || null,
-      static: staticInfo === undefined ? current?.static || null : staticInfo,
+      static: (() => {
+        const base = staticInfo === undefined ? current?.static || null : staticInfo;
+        if (!capabilities) return base;
+        return { ...(base || {}), capabilities };
+      })(),
       events: cleanEvents.slice(-20),
       received_at: new Date().toISOString(),
       view_until: current?.view_until || 0,
     });
   }
   await applyCommandResults(env, row.id, commandResults);
+  await applyRebootConfirmations(env, row.id, cleanEvents);
   await applyMonitorResults(env, row.id, monitorResults);
   const commands = await pendingCommandsForReport(env, row.id);
   const monitors = await monitorsForReport(env, row.id);

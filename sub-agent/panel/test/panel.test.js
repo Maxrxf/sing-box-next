@@ -65,6 +65,9 @@ class FakeDB {
         .sort((a, b) => a.created_at.localeCompare(b.created_at))
         .slice(0, 16);
     }
+    if (sql.includes("FROM commands WHERE id")) {
+      return this.commands.filter((c) => c.id === args[0] && c.node_id === args[1] && c.type === "reboot");
+    }
     if (sql.includes("FROM commands WHERE node_id")) {
       return this.commands
         .filter((c) => c.node_id === args[0])
@@ -146,6 +149,12 @@ class FakeDB {
         && ["pending", "sent"].includes(item.status));
       if (!c) return { meta: { changes: 0 } };
       c.status = args[0]; c.result_json = args[1]; c.finished_at = args[2];
+      return { meta: { changes: 1 } };
+    }
+    if (sql.includes("SET result_json = ? WHERE id")) {
+      const c = this.commands.find((item) => item.id === args[1] && item.node_id === args[2]);
+      if (!c) return { meta: { changes: 0 } };
+      c.result_json = args[0];
       return { meta: { changes: 1 } };
     }
     if (sql.startsWith("INSERT INTO service_monitors")) {
@@ -380,7 +389,7 @@ test("probe command creation validates type and payload", async () => {
   const env = makeEnv();
   const { nodeId } = await enrolledNode(env);
   const bad = [
-    { type: "reboot", payload: { kind: "tcp", target: "example.com" } },
+    { type: "shell", payload: { kind: "tcp", target: "example.com" } },
     { type: "probe", payload: { kind: "bogus", target: "example.com" } },
     { type: "probe", payload: { kind: "tcp", target: "" } },
     { type: "probe", payload: { kind: "tcp", target: "x".repeat(254) } },
@@ -580,4 +589,51 @@ test("monitor results drive threshold, maintenance and recovery state machine", 
     { authorization: `Bearer ${other.token}` },
   ));
   assert.equal(env.DB.monitorResults.length, 5);
+});
+
+test("power commands: create, 5min expiry, capabilities view, reboot confirmed", async () => {
+  const env = makeEnv();
+  const { nodeId: powerNodeId, token: powerToken } = await enrolledNode(env, "power-1");
+  const node = { id: powerNodeId, token: powerToken };
+  const create = (body) => call(env, `/api/admin/nodes/${node.id}/commands`, post(body));
+
+  const bad = await create({ type: "shell", payload: {} });
+  assert.equal(bad.status, 400);
+  const badCap = await create({ type: "capabilities", payload: { shutdown_enabled: true } });
+  assert.equal(badCap.status, 400);
+
+  const before = Date.now();
+  const reboot = await create({ type: "reboot", payload: { ignored: "x" } });
+  assert.equal(reboot.status, 201);
+  assert.equal(reboot.body.command.type, "reboot");
+  assert.deepEqual(reboot.body.command.payload, {});
+  const ttl = Date.parse(reboot.body.command.expires_at) - before;
+  assert.ok(ttl > 4.9 * 60 * 1000 && ttl <= 5 * 60 * 1000 + 1000, `ttl ${ttl}`);
+
+  const shutdown = await create({ type: "shutdown", payload: {} });
+  assert.equal(shutdown.status, 201);
+
+  // Capabilities default false, then agent report flips the view.
+  let nodes = await call(env, "/api/admin/nodes");
+  assert.equal(nodes.body.nodes[0].capabilities.shutdown_enabled, false);
+  await call(env, "/api/v1/report", post(
+    { seq: 1, samples: [], capabilities: { shutdown_enabled: true } },
+    { authorization: `Bearer ${node.token}` },
+  ));
+  nodes = await call(env, "/api/admin/nodes");
+  assert.equal(nodes.body.nodes[0].capabilities.shutdown_enabled, true);
+
+  // Receipt + reboot_confirmed event annotates the command result.
+  await call(env, "/api/v1/report", post(
+    {
+      seq: 2, samples: [],
+      command_results: [{ id: reboot.body.command.id, ok: true }],
+      events: [{ type: "reboot_confirmed", ts: 1, command_id: reboot.body.command.id }],
+    },
+    { authorization: `Bearer ${node.token}` },
+  ));
+  const list = await call(env, `/api/admin/nodes/${node.id}/commands`);
+  const cmd = list.body.commands.find((c) => c.id === reboot.body.command.id);
+  assert.equal(cmd.status, "done");
+  assert.equal(cmd.result.confirmed, true);
 });

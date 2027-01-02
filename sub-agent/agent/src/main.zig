@@ -2,12 +2,13 @@ const std = @import("std");
 const build_options = @import("build_options");
 const collect = @import("collect.zig");
 const probe = @import("probe.zig");
+const power = @import("power.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const variant: []const u8 = build_options.variant;
 const proxy_capable: bool = build_options.proxy_capable;
-const version = "v0.5.0-dev";
+const version = "v0.6.0-dev";
 const default_state_dir = "/etc/sub-agent";
 const sample_interval_ns: i96 = 3_000_000_000;
 const max_pending: usize = 28800;
@@ -35,6 +36,7 @@ const EnrollResponse = struct {
 const Event = struct {
     type: []const u8,
     ts: i64,
+    command_id: ?[]const u8 = null,
 };
 
 const ReportRequest = struct {
@@ -47,6 +49,8 @@ const ReportRequest = struct {
     command_results: ?[]const probe.CommandResult = null,
     /// Service monitor results since the last successful report.
     monitor_results: ?[]const probe.MonitorResult = null,
+    /// Local capability switch state; panel can observe, never set.
+    capabilities: power.Capabilities = .{},
 };
 
 const ReportResponse = probe.ReportResponse;
@@ -55,6 +59,7 @@ const Ctx = struct {
     io: Io,
     gpa: Allocator,
     arena: Allocator,
+    power_dry_run: bool = false,
 };
 
 pub fn main(init: std.process.Init) void {
@@ -73,10 +78,12 @@ pub fn main(init: std.process.Init) void {
         .stack_size = 1024 * 1024,
     });
     defer threaded.deinit();
+    const dry_run_value = init.environ_map.get(power.dry_run_env) orelse "";
     const ctx: Ctx = .{
         .io = threaded.io(),
         .gpa = init.gpa,
         .arena = init.arena.allocator(),
+        .power_dry_run = std.mem.eql(u8, dry_run_value, "1"),
     };
     const args = init.minimal.args.toSlice(ctx.arena) catch std.process.exit(1);
     run(ctx, if (args.len > 0) args[1..] else &.{}) catch |err| {
@@ -115,6 +122,8 @@ fn run(ctx: Ctx, args: []const [:0]const u8) !void {
         return cmdEnroll(ctx, args[1..]);
     } else if (std.mem.eql(u8, cmd, "daemon")) {
         return cmdDaemon(ctx, args[1..]);
+    } else if (std.mem.eql(u8, cmd, "capabilities")) {
+        return cmdCapabilities(ctx, args[1..]);
     } else if (std.mem.eql(u8, cmd, "status")) {
         return cmdStatus(ctx, args[1..]);
     } else if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version") or
@@ -138,15 +147,17 @@ fn usage(io: Io) void {
         \\  {s} enroll --panel https://panel.example.com --code CODE [--state-dir /etc/sub-agent]
         \\  {s} daemon [--state-dir /etc/sub-agent]
         \\  {s} status [--state-dir /etc/sub-agent]
+        \\  {s} capabilities [--shutdown on|off] [--state-dir /etc/sub-agent]
         \\  {s} version
         \\
-    , .{ variant, version, variant, variant, variant, variant });
+    , .{ variant, version, variant, variant, variant, variant, variant });
 }
 
 const Opts = struct {
     panel: []const u8 = "",
     code: []const u8 = "",
     state_dir: []const u8 = default_state_dir,
+    shutdown: ?bool = null,
 };
 
 fn parseOpts(io: Io, args: []const [:0]const u8) !Opts {
@@ -163,7 +174,8 @@ fn parseOpts(io: Io, args: []const [:0]const u8) !Opts {
         const is_panel = std.mem.eql(u8, key, "--panel");
         const is_code = std.mem.eql(u8, key, "--code");
         const is_state_dir = std.mem.eql(u8, key, "--state-dir");
-        if (!is_panel and !is_code and !is_state_dir) {
+        const is_shutdown = std.mem.eql(u8, key, "--shutdown");
+        if (!is_panel and !is_code and !is_state_dir and !is_shutdown) {
             return fail(io, "unknown flag {s}", .{key});
         }
         const value = inline_value orelse blk: {
@@ -175,6 +187,14 @@ fn parseOpts(io: Io, args: []const [:0]const u8) !Opts {
             opts.panel = value;
         } else if (is_code) {
             opts.code = value;
+        } else if (is_shutdown) {
+            if (std.mem.eql(u8, value, "on")) {
+                opts.shutdown = true;
+            } else if (std.mem.eql(u8, value, "off")) {
+                opts.shutdown = false;
+            } else {
+                return fail(io, "--shutdown must be on or off", .{});
+            }
         } else {
             opts.state_dir = value;
         }
@@ -211,6 +231,20 @@ fn cmdEnroll(ctx: Ctx, args: []const [:0]const u8) !void {
     });
     outPrint(ctx.io, "enrolled node {s} ({s}), next report in {d}s\n", .{
         resp.node_id, variant, clampInterval(resp.next_interval_seconds),
+    });
+}
+
+/// Local-only capability switch. The panel can observe the state in
+/// reports but has no command to change it.
+fn cmdCapabilities(ctx: Ctx, args: []const [:0]const u8) !void {
+    const opts = try parseOpts(ctx.io, args);
+    var caps = power.loadCapabilities(ctx.io, ctx.gpa, opts.state_dir);
+    if (opts.shutdown) |enabled| {
+        caps.shutdown_enabled = enabled;
+        try power.saveCapabilities(ctx.io, ctx.gpa, opts.state_dir, caps);
+    }
+    outPrint(ctx.io, "shutdown_enabled: {s}\n", .{
+        if (caps.shutdown_enabled) "true" else "false",
     });
 }
 
@@ -294,12 +328,25 @@ fn runDaemon(ctx: Ctx, state: *const PanelState, state_dir: []const u8, col: *co
     var engine = probe.Engine.init(ctx.io, ctx.gpa, state_dir);
     defer engine.deinit();
     engine.user_agent = "sub-agent/" ++ version ++ " (" ++ variant ++ ")";
+    var power_executor: power.SpawnExecutor = .{ .io = ctx.io, .dry_run = ctx.power_dry_run };
+    engine.power_executor = power_executor.executor();
+    engine.boot_id = static_info.boot_id orelse "";
+    if (ctx.power_dry_run) {
+        errPrint(ctx.io, "power dry-run enabled ({s}=1): reboot/shutdown will be logged, not executed\n", .{power.dry_run_env});
+    }
     var scheduler = probe.MonitorScheduler.init(ctx.io, ctx.gpa, &engine);
     defer scheduler.deinit();
 
     try pending.append(ctx.gpa, col.sample(scratch.allocator()));
     _ = scratch.reset(.retain_capacity);
     try events.append(ctx.gpa, .{ .type = "boot", .ts = unixNow(ctx.io) });
+    if (engine.rebootConfirmedId(engine.boot_id)) |command_id| {
+        try events.append(ctx.gpa, .{
+            .type = "reboot_confirmed",
+            .ts = unixNow(ctx.io),
+            .command_id = command_id,
+        });
+    }
 
     var seq: u64 = @intCast(@max(unixNow(ctx.io), 0));
     var first_report = true;
@@ -316,6 +363,7 @@ fn runDaemon(ctx: Ctx, state: *const PanelState, state_dir: []const u8, col: *co
             const sent_results = result_views.len;
             const monitor_views = scheduler.pendingViews(scratch.allocator()) catch &.{};
             const sent_monitor_results = monitor_views.len;
+            engine.capabilities = power.loadCapabilities(ctx.io, ctx.gpa, state_dir);
             const req: ReportRequest = .{
                 .seq = seq,
                 .samples = pending.items,
@@ -323,6 +371,7 @@ fn runDaemon(ctx: Ctx, state: *const PanelState, state_dir: []const u8, col: *co
                 .static = if (first_report) &static_info else null,
                 .command_results = if (sent_results > 0) result_views else null,
                 .monitor_results = if (sent_monitor_results > 0) monitor_views else null,
+                .capabilities = engine.capabilities,
             };
             _ = alarm(25);
             const result = client.report(scratch.allocator(), state.token, req, &msg);
@@ -334,8 +383,15 @@ fn runDaemon(ctx: Ctx, state: *const PanelState, state_dir: []const u8, col: *co
                 failures = 0;
                 // Receipts are only dropped once the report carrying
                 // them succeeded; a failed report keeps them queued.
+                const power_receipt_delivered = engine.powerReceiptPending() and sent_results > 0;
                 engine.ackSent(sent_results);
                 scheduler.ackSent(sent_monitor_results);
+                if (power_receipt_delivered) {
+                    // Receipt is safely at the panel; give it a
+                    // moment, then execute the fixed power action.
+                    Io.sleep(ctx.io, .fromMilliseconds(2000), .awake) catch {};
+                    engine.executePendingPower();
+                }
                 // Execute commands after the report alarm is cleared
                 // and before the next sample; receipts ride the next
                 // report. resp lives in scratch, engine clones what
@@ -349,6 +405,10 @@ fn runDaemon(ctx: Ctx, state: *const PanelState, state_dir: []const u8, col: *co
                 );
                 next_report_ns = Io.Clock.awake.now(ctx.io).nanoseconds +
                     @as(i96, @intCast(clampInterval(resp.next_interval_seconds))) * 1_000_000_000;
+                if (engine.powerReceiptPending()) {
+                    // Power receipt goes out immediately, not next interval.
+                    next_report_ns = Io.Clock.awake.now(ctx.io).nanoseconds;
+                }
             } else |_| {
                 failures += 1;
                 next_report_ns = Io.Clock.awake.now(ctx.io).nanoseconds + backoffNs(ctx.io, failures);
@@ -673,4 +733,5 @@ test "state round trip" {
 test {
     _ = collect;
     _ = probe;
+    _ = power;
 }

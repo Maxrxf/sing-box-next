@@ -22,6 +22,7 @@
 //! failing the whole report response parse.
 
 const std = @import("std");
+const power = @import("power.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const IpAddress = Io.net.IpAddress;
@@ -91,8 +92,55 @@ pub const CommandResult = struct {
     resolved: ?[]const []const u8 = null,
 };
 
+pub const PowerIntent = struct {
+    id: []const u8,
+    type: []const u8,
+    boot_id: []const u8 = "",
+    ts: i64 = 0,
+};
+
 const JournalFile = struct {
     executed: []CommandResult = &.{},
+    power_intents: []PowerIntent = &.{},
+};
+
+const OwnedPowerIntent = struct {
+    id: []u8,
+    type: []u8,
+    boot_id: []u8,
+    ts: i64,
+
+    fn clone(gpa: Allocator, intent: PowerIntent) Allocator.Error!OwnedPowerIntent {
+        var out: OwnedPowerIntent = .{
+            .id = try gpa.dupe(u8, intent.id),
+            .type = undefined,
+            .boot_id = undefined,
+            .ts = intent.ts,
+        };
+        errdefer gpa.free(out.id);
+        out.type = try gpa.dupe(u8, intent.type);
+        errdefer gpa.free(out.type);
+        out.boot_id = try gpa.dupe(u8, intent.boot_id);
+        return out;
+    }
+
+    fn deinit(self: *OwnedPowerIntent, gpa: Allocator) void {
+        gpa.free(self.id);
+        gpa.free(self.type);
+        gpa.free(self.boot_id);
+        self.* = undefined;
+    }
+
+    fn view(self: *const OwnedPowerIntent) PowerIntent {
+        return .{ .id = self.id, .type = self.type, .boot_id = self.boot_id, .ts = self.ts };
+    }
+};
+
+/// A power action accepted and journaled, waiting for its receipt to
+/// be delivered by a successful report before execution.
+pub const PendingPower = struct {
+    id: []u8,
+    kind: power.Kind,
 };
 
 const Family = enum { auto, v4, v6 };
@@ -176,12 +224,22 @@ pub const Engine = struct {
     user_agent: []const u8 = "sub-agent-probe",
     journal: std.ArrayList(Owned) = .empty,
     pending: std.ArrayList(Owned) = .empty,
+    power_intents: std.ArrayList(OwnedPowerIntent) = .empty,
+    /// Local capability switch, loaded at init; shutdown gate.
+    capabilities: power.Capabilities = .{},
+    /// Injected by main (spawn executor, dry-run aware); tests inject
+    /// a fake. Null means power commands fail closed.
+    power_executor: ?power.Executor = null,
+    /// Current boot id, set by main; recorded in power intents.
+    boot_id: []const u8 = "",
+    power_pending: ?PendingPower = null,
 
     /// Loads the journal from state_dir. Missing or corrupt journal is
     /// tolerated as empty: worst case a redelivered command re-executes
     /// once, which beats refusing to start.
     pub fn init(io: Io, gpa: Allocator, state_dir: []const u8) Engine {
         var self: Engine = .{ .io = io, .gpa = gpa, .state_dir = state_dir };
+        self.capabilities = power.loadCapabilities(io, gpa, state_dir);
         self.loadJournal();
         return self;
     }
@@ -191,6 +249,9 @@ pub const Engine = struct {
         self.journal.deinit(self.gpa);
         for (self.pending.items) |*e| e.deinit(self.gpa);
         self.pending.deinit(self.gpa);
+        for (self.power_intents.items) |*e| e.deinit(self.gpa);
+        self.power_intents.deinit(self.gpa);
+        if (self.power_pending) |pending_power| self.gpa.free(pending_power.id);
     }
 
     fn journalPath(self: *Engine, alloc: Allocator) Allocator.Error![]u8 {
@@ -209,6 +270,10 @@ pub const Engine = struct {
         for (parsed.executed) |entry| {
             if (entry.id.len == 0) continue;
             self.journalInsert(entry) catch return;
+        }
+        for (parsed.power_intents) |intent| {
+            if (intent.id.len == 0) continue;
+            self.powerIntentInsert(intent) catch return;
         }
     }
 
@@ -243,6 +308,8 @@ pub const Engine = struct {
         const alloc = arena_state.allocator();
         const views = try alloc.alloc(CommandResult, self.journal.items.len);
         for (self.journal.items, 0..) |*e, i| views[i] = e.view();
+        const intent_views = try alloc.alloc(PowerIntent, self.power_intents.items.len);
+        for (self.power_intents.items, 0..) |*e, i| intent_views[i] = e.view();
 
         const cwd = Io.Dir.cwd();
         try cwd.createDirPath(self.io, self.state_dir);
@@ -252,16 +319,25 @@ pub const Engine = struct {
 
         var out: Io.Writer.Allocating = .init(alloc);
         try std.json.Stringify.value(
-            JournalFile{ .executed = views },
+            JournalFile{ .executed = views, .power_intents = intent_views },
             .{ .emit_null_optional_fields = false },
             &out.writer,
         );
         try out.writer.writeByte('\n');
-        try dir_handle.writeFile(self.io, .{
-            .sub_path = journal_file_name ++ ".tmp",
-            .data = out.written(),
-            .flags = .{ .permissions = .fromMode(0o600) },
+        // Write + fsync before rename: a power intent must survive
+        // the reboot it is about to cause.
+        var file = try dir_handle.createFile(self.io, journal_file_name ++ ".tmp", .{
+            .permissions = .fromMode(0o600),
+            .truncate = true,
         });
+        {
+            defer file.close(self.io);
+            var buf: [4096]u8 = undefined;
+            var w = file.writerStreaming(self.io, &buf);
+            try w.interface.writeAll(out.written());
+            try w.interface.flush();
+            try file.sync(self.io);
+        }
         try dir_handle.setFilePermissions(self.io, journal_file_name ++ ".tmp", .fromMode(0o600), .{});
         try dir_handle.rename(journal_file_name ++ ".tmp", dir_handle, journal_file_name, self.io);
     }
@@ -335,8 +411,18 @@ pub const Engine = struct {
             return;
         }
 
+        if (power.parseKind(cmd.type)) |kind| {
+            self.processPower(id, kind, cmd, now_unix);
+            return;
+        }
+        // Unknown types (including any attempt to flip local
+        // capabilities remotely) are unsupported, payload or not.
         const payload = cmd.payload orelse {
-            self.recordTerminal(.{ .id = id, .ok = false, .@"error" = "invalid_payload" });
+            const err = if (std.mem.eql(u8, cmd.type, "probe"))
+                "invalid_payload"
+            else
+                "unsupported";
+            self.recordTerminal(.{ .id = id, .ok = false, .@"error" = err });
             return;
         };
         const kind_known = std.mem.eql(u8, payload.kind, "tcp") or
@@ -404,6 +490,121 @@ pub const Engine = struct {
         self.journalInsert(result) catch {};
         self.saveJournal() catch {};
         self.queuePending(result);
+    }
+    fn powerIntentInsert(self: *Engine, intent: PowerIntent) Allocator.Error!void {
+        for (self.power_intents.items) |*e| {
+            if (std.mem.eql(u8, e.id, intent.id)) return;
+        }
+        try self.power_intents.append(self.gpa, try OwnedPowerIntent.clone(self.gpa, intent));
+        while (self.power_intents.items.len > max_journal_entries) {
+            var oldest = self.power_intents.orderedRemove(0);
+            oldest.deinit(self.gpa);
+        }
+    }
+
+    fn powerIntentFind(self: *Engine, id: []const u8) ?*OwnedPowerIntent {
+        for (self.power_intents.items) |*e| {
+            if (std.mem.eql(u8, e.id, id)) return e;
+        }
+        return null;
+    }
+
+    /// Power commands: journal dedup already handled by caller via
+    /// the executed journal; intent journal is the second lock so a
+    /// crash between intent and receipt can never re-execute.
+    fn processPower(self: *Engine, id: []const u8, kind: power.Kind, cmd: Command, now_unix: i64) void {
+        if (self.powerIntentFind(id) != null) {
+            // Intent already recorded: never execute twice, replay ok.
+            self.queuePending(.{ .id = id, .ok = true });
+            return;
+        }
+        if (commandExpiry(cmd)) |expiry| {
+            if (expiry <= now_unix) {
+                self.recordTerminal(.{ .id = id, .ok = false, .@"error" = "expired" });
+                return;
+            }
+        } else {
+            // Power commands must carry an expiry; without one they
+            // could execute arbitrarily late. Fail closed.
+            self.recordTerminal(.{ .id = id, .ok = false, .@"error" = "invalid_payload" });
+            return;
+        }
+        if (kind == .shutdown and !self.capabilities.shutdown_enabled) {
+            self.recordTerminal(.{ .id = id, .ok = false, .@"error" = "shutdown_disabled" });
+            return;
+        }
+        if (self.power_executor == null or self.power_pending != null) {
+            self.recordTerminal(.{ .id = id, .ok = false, .@"error" = "unsupported" });
+            return;
+        }
+        // Journal intent + executed placeholder, fsynced, BEFORE the
+        // receipt is reported and long before execution.
+        self.powerIntentInsert(.{
+            .id = id,
+            .type = @tagName(kind),
+            .boot_id = self.boot_id,
+            .ts = now_unix,
+        }) catch {
+            self.queuePending(.{ .id = id, .ok = false, .@"error" = "journal_failed" });
+            return;
+        };
+        self.journalInsert(.{ .id = id, .ok = true }) catch {
+            self.queuePending(.{ .id = id, .ok = false, .@"error" = "journal_failed" });
+            return;
+        };
+        self.saveJournal() catch {
+            self.queuePending(.{ .id = id, .ok = false, .@"error" = "journal_failed" });
+            return;
+        };
+        const owned_id = self.gpa.dupe(u8, id) catch {
+            self.queuePending(.{ .id = id, .ok = false, .@"error" = "journal_failed" });
+            return;
+        };
+        self.power_pending = .{ .id = owned_id, .kind = kind };
+        self.queuePending(.{ .id = id, .ok = true });
+    }
+
+    /// True when a power receipt is queued and main should report
+    /// immediately instead of waiting for the next interval.
+    pub fn powerReceiptPending(self: *const Engine) bool {
+        return self.power_pending != null;
+    }
+
+    /// Execute the pending power action. Main calls this only after
+    /// the report carrying the receipt succeeded, plus a delay.
+    /// Failure updates the journal and queues an error receipt; the
+    /// intent stays, so the command is never retried automatically.
+    pub fn executePendingPower(self: *Engine) void {
+        const pending_power = self.power_pending orelse return;
+        self.power_pending = null;
+        defer self.gpa.free(pending_power.id);
+        const executor = self.power_executor orelse return;
+        executor.run(pending_power.kind) catch |err| {
+            const result: CommandResult = .{
+                .id = pending_power.id,
+                .ok = false,
+                .@"error" = @errorName(err),
+            };
+            self.journalInsert(result) catch {};
+            self.saveJournal() catch {};
+            self.queuePending(result);
+        };
+    }
+
+    /// Most recent reboot intent whose recorded boot_id differs from
+    /// the current one: proof the reboot happened. Returns command id.
+    pub fn rebootConfirmedId(self: *Engine, current_boot_id: []const u8) ?[]const u8 {
+        if (current_boot_id.len == 0) return null;
+        var i = self.power_intents.items.len;
+        while (i > 0) {
+            i -= 1;
+            const intent = &self.power_intents.items[i];
+            if (!std.mem.eql(u8, intent.type, "reboot")) continue;
+            if (intent.boot_id.len == 0) return null;
+            if (!std.mem.eql(u8, intent.boot_id, current_boot_id)) return intent.id;
+            return null;
+        }
+        return null;
     }
 };
 
@@ -1491,7 +1692,7 @@ test "journal round trip, dedup across restart, terminal receipts" {
         defer engine.deinit();
         const commands = try parseCommands(alloc,
             \\{"commands":[
-            \\ {"id":"u1","type":"reboot","payload":{"kind":"tcp","target":"example.com"}},
+            \\ {"id":"u1","type":"shell","payload":{"kind":"tcp","target":"example.com"}},
             \\ {"id":"u2","type":"probe","payload":{"kind":"ping","target":"example.com"}},
             \\ {"id":"e1","type":"probe","expires_at_unix":100,
             \\  "payload":{"kind":"tcp","target":"example.com"}},
@@ -1724,4 +1925,98 @@ test "monitor scheduler due, reschedule, definition sync, result cap" {
     try std.testing.expectEqual(max_monitor_results, views.len);
     scheduler.ackSent(views.len);
     try std.testing.expectEqual(@as(usize, 0), scheduler.results.items.len);
+}
+
+test "power shutdown gate, expiry, dedup, boot confirm" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try testEngineDir(alloc, &tmp);
+    const now: i64 = 1_800_000_000;
+
+    const Fake = struct {
+        calls: usize = 0,
+        last: ?power.Kind = null,
+        fail: bool = false,
+        fn run(ctx: *anyopaque, kind: power.Kind) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            self.last = kind;
+            if (self.fail) return error.FakeFailure;
+        }
+    };
+    var fake: Fake = .{};
+
+    {
+        var engine = Engine.init(io, std.testing.allocator, dir);
+        defer engine.deinit();
+        engine.power_executor = .{ .ctx = &fake, .run_fn = Fake.run };
+        engine.boot_id = "boot-a";
+        // Shutdown switch defaults off: refused, executor untouched.
+        try std.testing.expect(!engine.capabilities.shutdown_enabled);
+        engine.process(try parseCommands(alloc,
+            \\{"commands":[
+            \\ {"id":"s1","type":"shutdown","payload":{},"expires_at_unix":1800000300},
+            \\ {"id":"r0","type":"reboot","payload":{},"expires_at_unix":100},
+            \\ {"id":"c1","type":"capabilities","payload":{"shutdown_enabled":true},"expires_at_unix":1800000300}
+            \\]}
+        ), now);
+        const views = try engine.pendingViews(alloc);
+        try std.testing.expectEqual(@as(usize, 3), views.len);
+        try std.testing.expectEqualStrings("shutdown_disabled", views[0].@"error".?);
+        try std.testing.expectEqualStrings("expired", views[1].@"error".?);
+        try std.testing.expectEqualStrings("unsupported", views[2].@"error".?);
+        try std.testing.expectEqual(@as(usize, 0), fake.calls);
+        try std.testing.expect(!engine.powerReceiptPending());
+        engine.ackSent(views.len);
+
+        // Reboot accepted: intent journaled, receipt queued, not yet run.
+        engine.process(try parseCommands(alloc,
+            \\{"commands":[{"id":"r1","type":"reboot","payload":{},"expires_at_unix":1800000300}]}
+        ), now);
+        try std.testing.expect(engine.powerReceiptPending());
+        try std.testing.expectEqual(@as(usize, 0), fake.calls);
+        const receipt = try engine.pendingViews(alloc);
+        try std.testing.expect(receipt[0].ok);
+        engine.ackSent(receipt.len);
+        engine.executePendingPower();
+        try std.testing.expectEqual(@as(usize, 1), fake.calls);
+        try std.testing.expectEqual(power.Kind.reboot, fake.last.?);
+
+        // Redelivery never re-executes.
+        engine.process(try parseCommands(alloc,
+            \\{"commands":[{"id":"r1","type":"reboot","payload":{},"expires_at_unix":1800000300}]}
+        ), now);
+        engine.executePendingPower();
+        try std.testing.expectEqual(@as(usize, 1), fake.calls);
+        // Same boot id: not confirmed yet.
+        try std.testing.expect(engine.rebootConfirmedId("boot-a") == null);
+    }
+    {
+        // Restart with a different boot id: reboot confirmed, and a
+        // redelivered reboot still does not execute again.
+        var engine = Engine.init(io, std.testing.allocator, dir);
+        defer engine.deinit();
+        engine.power_executor = .{ .ctx = &fake, .run_fn = Fake.run };
+        engine.boot_id = "boot-b";
+        try std.testing.expectEqualStrings("r1", engine.rebootConfirmedId("boot-b").?);
+        engine.process(try parseCommands(alloc,
+            \\{"commands":[{"id":"r1","type":"reboot","payload":{},"expires_at_unix":1800000300}]}
+        ), now);
+        engine.executePendingPower();
+        try std.testing.expectEqual(@as(usize, 1), fake.calls);
+
+        // Shutdown with local switch on executes via fake only.
+        engine.capabilities.shutdown_enabled = true;
+        engine.process(try parseCommands(alloc,
+            \\{"commands":[{"id":"s2","type":"shutdown","payload":{},"expires_at_unix":1800000300}]}
+        ), now);
+        try std.testing.expect(engine.powerReceiptPending());
+        engine.executePendingPower();
+        try std.testing.expectEqual(@as(usize, 2), fake.calls);
+        try std.testing.expectEqual(power.Kind.shutdown, fake.last.?);
+    }
 }

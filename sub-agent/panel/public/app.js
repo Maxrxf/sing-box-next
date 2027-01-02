@@ -108,7 +108,9 @@ function renderCommands(nodeId) {
   return list.slice(0, 5).map((cmd) => {
     const r = cmd.result || {};
     const parts = [
-      `${cmd.payload?.kind || cmd.type} ${cmd.payload?.target || ""}${cmd.payload?.port ? `:${cmd.payload.port}` : ""}`,
+      cmd.type === "probe"
+        ? `${cmd.payload?.kind || cmd.type} ${cmd.payload?.target || ""}${cmd.payload?.port ? `:${cmd.payload.port}` : ""}`
+        : cmd.type === "reboot" ? "重启" : "关机",
       commandStatusText(cmd.status),
     ];
     if (Number.isFinite(Number(r.latency_ms)) && r.latency_ms !== undefined) {
@@ -117,6 +119,7 @@ function renderCommands(nodeId) {
     if (r.status_code) parts.push(`HTTP ${r.status_code}`);
     if (r.resolved?.length) parts.push(r.resolved.join(", "));
     if (r.error) parts.push(r.error);
+    if (r.confirmed) parts.push("已确认重启");
     parts.push(new Date(cmd.finished_at || cmd.created_at).toLocaleTimeString());
     return `<div class="command">${escapeHTML(parts.join(" · "))}</div>`;
   }).join("");
@@ -140,6 +143,38 @@ function renderProbeSection(node) {
       </div>
       <div class="commands">${renderCommands(node.id)}</div>
     </div>`;
+}
+
+function renderPowerSection(node) {
+  const shutdownEnabled = Boolean(node.capabilities?.shutdown_enabled);
+  return `
+    <div class="probe-box">
+      <div class="probe-title">电源</div>
+      <div class="probe-form">
+        <button type="button" class="power-reboot" data-id="${escapeHTML(node.id)}" data-name="${escapeHTML(node.name)}">重启</button>
+        <button type="button" class="power-shutdown" data-id="${escapeHTML(node.id)}" data-name="${escapeHTML(node.name)}" ${shutdownEnabled ? "" : "disabled"}>关机</button>
+        ${shutdownEnabled ? "" : '<span class="muted">关机未开启：需在机器本机执行 sb capabilities --shutdown on</span>'}
+      </div>
+    </div>`;
+}
+
+async function sendPower(nodeId, nodeName, type) {
+  const label = type === "reboot" ? "重启" : "关机";
+  const impact = type === "reboot"
+    ? `确认重启节点「${nodeName}」？机器将短暂离线，代理与探针都会中断，重启后自动恢复上报。`
+    : `确认关机节点「${nodeName}」？机器将完全离线，只能通过服务商控制台开机，面板无法远程开机。`;
+  if (!window.confirm(impact)) return;
+  try {
+    await api(`/api/admin/nodes/${encodeURIComponent(nodeId)}/commands`, {
+      method: "POST",
+      body: JSON.stringify({ type, payload: {} }),
+    });
+    await loadCommands(nodeId);
+    renderNodes();
+    showError("");
+  } catch (err) {
+    showError(err.message);
+  }
 }
 
 async function loadCommands(nodeId) {
@@ -208,6 +243,7 @@ function renderNodes() {
         <div class="muted">最后上报：${escapeHTML(node.last_report_at || "尚未上报")}</div>
         <button type="button" class="view-node" data-id="${escapeHTML(node.id)}">查看并加速到 3 秒</button>
         ${renderProbeSection(node)}
+        ${renderPowerSection(node)}
       </article>`;
   }).join("");
   document.querySelectorAll(".view-node").forEach((button) => {
@@ -233,6 +269,12 @@ function renderNodes() {
   bindDraft(".probe-family", "family");
   document.querySelectorAll(".send-probe").forEach((button) => {
     button.addEventListener("click", () => sendProbe(button.dataset.id));
+  });
+  document.querySelectorAll(".power-reboot").forEach((button) => {
+    button.addEventListener("click", () => sendPower(button.dataset.id, button.dataset.name, "reboot"));
+  });
+  document.querySelectorAll(".power-shutdown").forEach((button) => {
+    button.addEventListener("click", () => sendPower(button.dataset.id, button.dataset.name, "shutdown"));
   });
 }
 
