@@ -32,6 +32,14 @@ import (
 
 // runCmd 前台执行（包管理/check/服务重启）：10 分钟上限防挂死持
 // CLI 锁，DEBIAN_FRONTEND 防 dpkg conffile 交互提问卡住 install。
+// 编排层测试缝（生产默认值不变）：resolveAgentMode 的信任判定
+// 读 os.Executable、detectOS 读 os-release，沙盒里指向假路径
+// 才能覆盖候选选择/发行版判定，不碰真机文件。
+var (
+	osExecutable  = os.Executable
+	osReleasePath = "/etc/os-release"
+)
+
 func runCmd(name string, args ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
@@ -270,7 +278,7 @@ func (a *app) checkRoot() {
 
 func (a *app) detectOS() {
 	a.osID, a.osLike = "unknown", ""
-	if data, err := os.ReadFile("/etc/os-release"); err == nil {
+	if data, err := os.ReadFile(osReleasePath); err == nil {
 		for _, line := range strings.Split(string(data), "\n") {
 			if strings.HasPrefix(line, "ID=") {
 				a.osID = strings.Trim(strings.TrimPrefix(line, "ID="), `"`)
@@ -323,7 +331,7 @@ func (a *app) isAlpine() bool {
 	if a.pkg != "" {
 		return a.pkg == "apk"
 	}
-	data, _ := os.ReadFile("/etc/os-release")
+	data, _ := os.ReadFile(osReleasePath)
 	return alpineIDRe.Match(data)
 }
 func isMusl() bool {
@@ -1138,7 +1146,7 @@ func (a *app) resolveAgentMode() {
 	}
 	a.agentResolved = true
 	a.agentMode = false
-	self, _ := os.Executable()
+	self, _ := osExecutable()
 	arch := strOr(a.arch, "amd64")
 	dest := a.agentFile()
 	type candidate struct {
