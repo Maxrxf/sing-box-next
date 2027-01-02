@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"inbounds\":[{\"tag\":\"hysteria2\",\"listen_port\":443,\"obfs\":{\"type\":\"gecko\",\"password\":\"x\"}}]}")
