@@ -57,7 +57,7 @@ import (
 //     计数清零。固定隧道（域名非 trycloudflare.com）不自愈；cloudflared
 //     metrics 无响应（隧道被手动停/进程不在）时不自愈，避免违背 sb -a。
 
-const agentVersion = "sb-agent v2.0.42"
+const agentVersion = "sb-agent v2.0.43"
 
 // daemon 守护进程全部状态：flag 参数（paths 内嵌 configDir 与
 // 全部固定路径）+ 运行时缓存/限流/待办。单进程单实例，main 构造
@@ -335,24 +335,6 @@ type daemonTask struct {
 	run     func(now time.Time) time.Time // 返回下次到期时刻
 }
 
-// runDaemonTask 执行单个调度任务。cert 重签链复用 CLI 的
-// ensureCert200，其 certFatal 现以 exitError 冒泡（v7.30）；
-// 守护侧语义不变——文案已打印、进程以该码退出、服务管理器
-// respawn 后下周期再查（state 锁靠进程死亡释放，故 recover
-// 必须在 renewCert200Checked 手工解锁之外，即此处）。
-// 非 exitError 的 panic 原样崩溃，不吞真 bug。
-func runDaemonTask(run func(time.Time) time.Time, now time.Time) (next time.Time) {
-	defer func() {
-		if r := recover(); r != nil {
-			if e, ok := r.(exitError); ok {
-				os.Exit(e.code)
-			}
-			panic(r)
-		}
-	}()
-	return run(now)
-}
-
 func (d *daemon) scheduler(ctx context.Context) {
 	now := time.Now()
 	var health *tunnelHealthState
@@ -462,7 +444,7 @@ func (d *daemon) scheduler(ctx context.Context) {
 		now = time.Now()
 		for i := range tasks {
 			if tasks[i].enabled && !now.Before(tasks[i].next) {
-				tasks[i].next = runDaemonTask(tasks[i].run, now)
+				tasks[i].next = tasks[i].run(now)
 			}
 		}
 		timer.Reset(nextTaskWait(tasks, time.Now()))
@@ -767,7 +749,7 @@ func (s *tunnelHealthState) step(domain, metricsDomain string) {
 // cert_200 是 200 天自签且整证钉进 naive 链接/outbound；临期（<7 天）或已过期时
 // 重签同 SAN 证书，同步替换 sub/ 产物里的旧证书（PEM 行、链接内
 // tls_certificate 编码形态），重算 b64，再重启 sing-box 使新证书生效。
-// 重签复用 system.go 的 ensureCert200（随机 tmp 生成、验新证与私钥
+// 重签复用 system.go 的 ensureCert200At（随机 tmp 生成、验新证与私钥
 // 配对/SAN/有效期后才 rename 替换，不再在守护里另拼证书生成与
 // 可预测 tmp）；守护以旧证书 SAN 为 SNI 构造 app 调用。旧证先落
 // .cert-pending 标记，同步+重启完成才删，守护重启不丢待办。
@@ -783,20 +765,13 @@ func (d *daemon) renewCert200Checked() (renewed bool, err error) {
 		log.Printf("cert_200 检查失败（拿不到状态锁，下周期重试）：%v", err)
 		return false, err
 	}
-	// cert 失败不杀守护：ensureCert200 的 exitError 转 error，
-	// 调度器 10 分钟重试，订阅/ws/watcher 不陪葬。locked 标记
-	// 保证 panic 路径也解锁、正常路径只解一次。
+	// cert 失败不杀守护：ensureCert200At 以 error 返回，调度器
+	// 10 分钟重试，订阅/ws/watcher 不陪葬。locked 标记保证
+	// 正常路径只解一次（重启在锁外，见下）。
 	locked := true
 	defer func() {
 		if locked {
 			unlockFlock(lock)
-		}
-		if r := recover(); r != nil {
-			if e, ok := r.(exitError); ok {
-				renewed, err = false, fmt.Errorf("cert 重签失败 %d，重试", e.code)
-				return
-			}
-			panic(r)
 		}
 	}()
 	var sni string
@@ -893,24 +868,20 @@ func (d *daemon) renewCert200Locked(certPath string) (bool, string, error) {
 		log.Printf("cert_200 自动重签失败（写待办标记，下周期重试）：%v", err)
 		return false, "", err
 	}
-	// 复用 ensureCert200：以旧 SAN 为 SNI，它负责随机 tmp 生成、
-	// 验新证（配对/SAN/有效期）后 rename 替换。失败时它走
-	// certFatal 以 exitError 冒泡经 runDaemonTask 守卫退出进程，
-	// 服务管理器 respawn 后凭标记恢复/再查；
-	// 上面已预检 SNI/私钥存在，正常路径不会触发。
-	a := &app{
-		paths:        d.paths,
-		settings:     settings{sni: sni},
-		runtimeState: runtimeState{out: os.Stderr, errOut: os.Stderr, logFile: d.agentLogFile()},
+	// 复用 ensureCert200At：以旧 SAN 为 SNI，它负责随机 tmp 生成、
+	// 验新证（配对/SAN/有效期）后 rename 替换。失败以 error 返回
+	// 下周期重试（标记已落盘，凭标记恢复同步），不杀守护。
+	if _, err := ensureCert200At(d.paths, sni, os.Stderr); err != nil {
+		log.Printf("cert_200 自动重签失败（下周期重试）：%v", err)
+		return false, "", err
 	}
-	a.ensureCert200()
 	newPEM, err := os.ReadFile(certPath)
 	if err != nil {
 		log.Printf("cert_200 自动重签失败（读新证书，下周期重试）：%v", err)
 		return false, "", err
 	}
 	if bytes.Equal(oldPEM, newPEM) {
-		// ensureCert200 判定无需重签（如刚被 generate 换过新证）：
+		// ensureCert200At 判定无需重签（如刚被 generate 换过新证）：
 		// 证书未变则无同步待办，删标记，不报假成功也不误重启
 		os.Remove(d.certPendingFile())
 		if c := parseCertFile(certPath); c != nil && time.Until(c.NotAfter) > 7*24*time.Hour {
@@ -920,7 +891,7 @@ func (d *daemon) renewCert200Locked(certPath string) (bool, string, error) {
 		log.Printf("%v", err)
 		return false, "", err
 	}
-	// 新证已落盘即置 pending（ensureCert200 已在 rename 前验过
+	// 新证已落盘即置 pending（ensureCert200At 已在 rename 前验过
 	// 配对/SAN/有效期，不再复核）：此后同步/重启失败或守护重启
 	// 都凭 pending/标记重试，订阅旧证不会永不同步。
 	d.certPending = &certPendingState{oldPEM: oldPEM, newPEM: newPEM}
