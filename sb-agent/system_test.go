@@ -369,6 +369,36 @@ func TestVersionCompare(t *testing.T) {
 	if maxVersion([]string{"1.14.9", "1.14.11", "1.14.10"}) != "1.14.11" {
 		t.Fatal("maxVersion wrong")
 	}
+	// semver 预发布：数字标识数值比且 < 字母数字标识，传递链
+	// 2 < 10 < 1a（旧实现跨类字典序非传递）；标识少者小；
+	// 缺段补 0；构建元数据忽略；超 int64 数字段不溢出。
+	for _, c := range []struct {
+		a, b string
+		want int
+	}{
+		{"1.0.0-2", "1.0.0-10", -1},
+		{"1.0.0-10", "1.0.0-1a", -1},
+		{"1.0.0-1a", "1.0.0-2", 1},
+		{"1.0.0-alpha", "1.0.0-alpha.1", -1},
+		{"1.0.0-alpha.1", "1.0.0-alpha.beta", -1},
+		{"1.0.0-alpha.beta", "1.0.0-beta", -1},
+		{"1.0.0-beta", "1.0.0-beta.2", -1},
+		{"1.0.0-beta.2", "1.0.0-beta.11", -1},
+		{"1.0.0-beta.11", "1.0.0-rc.1", -1},
+		{"1.0.0-rc.1", "1.0.0", -1},
+		{"7.45", "7.45.0", 0},
+		{"1.0.0+build", "1.0.0", 0},
+		{"99999999999999999999.0.0", "100000000000000000000.0.0", -1},
+	} {
+		if got := versionCompare(c.a, c.b); got != c.want {
+			t.Errorf("versionCompare(%q,%q)=%d want %d", c.a, c.b, got, c.want)
+		}
+	}
+	for _, bad := range []string{"0]", "{}]", "[]}", "1 2", "{} {}"} {
+		if _, err := parseOrdered([]byte(bad)); err == nil {
+			t.Errorf("parseOrdered(%q) trailing accepted", bad)
+		}
+	}
 }
 
 // H2 fail-closed：无哈希/坏哈希拒绝下载，dest 不落盘；http 源
