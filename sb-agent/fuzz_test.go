@@ -592,3 +592,131 @@ func FuzzServeSubscribeTokenGate(f *testing.F) {
 		}
 	})
 }
+
+// ---------- P3 解析面补齐（v7.50）：flex 反推 / /proc 解析 /
+// 动态渲染 / URL 校验。种子语料入仓 testdata/fuzz/<目标>/，
+// go test 默认回放，CI 枚举自动纳入短跑。----------
+
+// FuzzDeriveConfigFlex 任意 config.json 字节喂 derive：不 panic，
+// 未判损坏时协议恒为已知集、端口槽恒空或 1-65535 且与协议数对齐
+// （生成侧按此不变量拼端口表，错位会静默串口）。
+func FuzzDeriveConfigFlex(f *testing.F) {
+	f.Add([]byte(`{"inbounds":[{"tag":"xtls-reality","listen_port":443,"users":[{"uuid":"u1"}]}]}`))
+	f.Add([]byte(`{"inbounds":[{"tag":"snell","listen_port":2083,"psk":"p"}]}`))
+	f.Add([]byte(`{"inbounds":"x"}`))
+	f.Add([]byte(`{"inbounds":[{"tag":1,"listen_port":"443"}]}`))
+	f.Add([]byte(`not json`))
+	dir := f.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "conf"), 0o700); err != nil {
+		f.Fatal(err)
+	}
+	cfg := filepath.Join(dir, "conf", "config.json")
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 64<<10 {
+			return
+		}
+		if err := os.WriteFile(cfg, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		a := &app{paths: paths{configDir: dir},
+			runtimeState: runtimeState{out: io.Discard, errOut: io.Discard, logFile: os.DevNull}}
+		a.deriveStateFromConfig()
+		if a.configCorrupt {
+			if a.configCorruptErr == "" {
+				t.Fatalf("corrupt without reason: %q", data)
+			}
+			return
+		}
+		protos := strings.Split(a.protocols, ",")
+		for _, p := range protos {
+			if !isSupported(p) {
+				t.Fatalf("unknown proto %q from %q", p, data)
+			}
+		}
+		if a.ports != "" {
+			slots := strings.Split(a.ports, ",")
+			if len(slots) != len(protos) {
+				t.Fatalf("ports %q misaligned with protos %q from %q", a.ports, a.protocols, data)
+			}
+			for _, s := range slots {
+				if s == "" {
+					continue
+				}
+				n, err := strconv.Atoi(s)
+				if err != nil || n < 1 || n > 65535 {
+					t.Fatalf("bad port slot %q from %q", s, data)
+				}
+			}
+		}
+	})
+}
+
+// FuzzParseListenSockets 任意 /proc/net/tcp 字节：结果恒为指定
+// 端口的 LISTEN 行投影，uid 恒 -1 或非负，inode 非空。
+func FuzzParseListenSockets(f *testing.F) {
+	f.Add([]byte("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:46A0 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345 1 0000000000000000 100 0 0 10 0\n"), 18080)
+	f.Add([]byte(""), 443)
+	f.Add([]byte("header\n0: 00000000:01BB 00000000:0000 0A 0 0 0 0 1000 0 999\n"), 443)
+	f.Fuzz(func(t *testing.T, data []byte, port int) {
+		port = ((port % 65536) + 65536) % 65536
+		for _, s := range parseListenSockets(data, port) {
+			if s.inode == "" || s.uid < -1 {
+				t.Fatalf("bad socket %+v port=%d data=%q", s, port, data)
+			}
+		}
+	})
+}
+
+// FuzzDynamicRender 动态订阅渲染：renderLinks/renderSingBoxJSON
+// 对任意字节不 panic；无服务器 IP 模式时逐字节原样返回
+// （不误伤 ws/CDN 域名链接与无关文本）。
+func FuzzDynamicRender(f *testing.F) {
+	f.Add([]byte("vless://u@1.2.3.4:443#x\nsnell://c2VjcmV0QDEuMi4zLjQ6MjA4Mw==?version=6\n"), "example.com")
+	f.Add([]byte(`{"outbounds":[{"server":"1.2.3.4"},{"server":"openai.com"}]}`), "cdn.example.com")
+	f.Add([]byte(""), "::1")
+	d := &daemon{}
+	d.serverIP = "1.2.3.4"
+	f.Fuzz(func(t *testing.T, data []byte, host string) {
+		if len(data) > 64<<10 || len(host) > 255 || strings.ContainsAny(host, " \t\r\n@/") {
+			return // host 生产侧经 requestHost 校验，此处只喂合法形态
+		}
+		links := d.renderLinks(data, host)
+		js := d.renderSingBoxJSON(data, host)
+		// snell 地址藏在 base64 里，明文无 IP 也可能命中替换，
+		// 原样不变式只对无 snell 行的输入成立
+		if !bytes.Contains(data, []byte("1.2.3.4")) && !bytes.Contains(data, []byte("snell://")) {
+			if !bytes.Equal(links, data) || !bytes.Equal(js, data) {
+				t.Fatalf("render mutated IP-free input %q host=%q", data, host)
+			}
+		}
+		// 渲染后不应再残留 @IP: 直连形态（snell base64 内除外，
+		// 其明文形态不在输出里出现）
+		if bytes.Contains(links, []byte("@1.2.3.4:")) && host != "1.2.3.4" {
+			t.Fatalf("renderLinks left @IP: %q host=%q", links, host)
+		}
+	})
+}
+
+// FuzzValidateHTTPSURL 下载源校验：放行恒为 https+host+无
+// userinfo/fragment/空格控制字符（下载侧据此直连，漏放即
+// 明文/凭证进 URL）。
+func FuzzValidateHTTPSURL(f *testing.F) {
+	f.Add("https://github.com/Maxrxf/sing-box-next/releases/latest/download/sb-agent-linux-{arch}")
+	f.Add("http://example.com/x")
+	f.Add("https://user:pass@example.com/x")
+	f.Add("https://example.com/x#frag")
+	f.Add("")
+	f.Fuzz(func(t *testing.T, raw string) {
+		if validateHTTPSURL(raw) != nil {
+			return
+		}
+		probe := strings.ReplaceAll(raw, "{arch}", "amd64")
+		u, err := url.Parse(probe)
+		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Fragment != "" {
+			t.Fatalf("validateHTTPSURL passed bad %q -> %+v err=%v", raw, u, err)
+		}
+		if strings.ContainsAny(raw, " \t\r\n") || hasControl(raw) {
+			t.Fatalf("validateHTTPSURL passed control/space %q", raw)
+		}
+	})
+}
