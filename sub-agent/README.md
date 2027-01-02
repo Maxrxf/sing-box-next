@@ -5,7 +5,7 @@ sub-agent 是服务器探针与节点控制面板的第一期开发分支实现�
 - `probe`：纯探针版，只做只读采集、注册和 HTTPS POST 上报；
 - `node`：节点版，探针加 sing-box 管理。第一期先打通探针、注册、上报和面板骨架，期望配置应用与面板订阅在后续分期接入。
 
-面板部署在 Cloudflare Workers，使用 D1 保存节点、设置和凭证哈希，使用 Durable Object 保存每节点最新状态，使用 Static Assets 提供静态前端。面板域名在部署 Worker 时绑定，代码不硬编码域名；安装命令以部署后的实际面板域名为准。
+面板部署在 Cloudflare Workers，使用 D1 保存节点、设置、凭证哈希和每节点最新状态，使用 Static Assets 提供静态前端。测试阶段不依赖 Durable Object，控制台手动部署只需要绑定 D1。面板域名在部署 Worker 时绑定，代码不硬编码域名；安装命令以部署后的实际面板域名为准。
 
 ## 第一期边界
 
@@ -70,7 +70,7 @@ npx wrangler dev
 
 ## Workers 部署
 
-测试阶段也可以完全在 Cloudflare 控制台手动部署：下载 `panel/dashboard/worker.js` 并粘贴到 Worker，再按 `panel/dashboard/README.md` 创建 D1、执行 `schema.sql`、添加 `DB`/`NODE_STATE` 绑定和 `ADMIN_TOKEN`。前端已经内嵌在单个 `worker.js` 里，不需要单独上传静态文件。
+测试阶段也可以完全在 Cloudflare 控制台手动部署：下载 `panel/dashboard/worker.js` 并粘贴到 Worker，再按 `panel/dashboard/README.md` 创建 D1、执行 `schema.sql`、添加 `DB` 绑定和 `ADMIN_TOKEN`。前端已经内嵌在单个 `worker.js` 里，不需要单独上传静态文件。
 
 命令行最简部署只需要一条命令。脚本会自动登录 Cloudflare、创建或查找 D1、写入 database_id、执行远程 migration、生成管理员令牌并部署到 `workers.dev`：
 

@@ -32,3 +32,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_nodes_enroll_code_hash
   WHERE enroll_code_hash IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_nodes_created_at ON nodes (created_at);
+
+CREATE TABLE IF NOT EXISTS node_state (
+  node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+  seq INTEGER,
+  latest_json TEXT,
+  static_json TEXT,
+  events_json TEXT NOT NULL DEFAULT '[]',
+  received_at TEXT,
+  view_until INTEGER NOT NULL DEFAULT 0
+);

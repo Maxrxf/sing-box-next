@@ -338,11 +338,47 @@ async function getNodeRow(env, id) {
   return env.DB.prepare("SELECT * FROM nodes WHERE id = ?").bind(id).first();
 }
 
+function parseNodeState(row) {
+  if (!row) return null;
+  const parse = (value) => {
+    try { return value ? JSON.parse(value) : null; } catch { return null; }
+  };
+  return {
+    seq: row.seq,
+    latest: parse(row.latest_json),
+    static: parse(row.static_json),
+    events: parse(row.events_json) || [],
+    received_at: row.received_at,
+    view_until: Number(row.view_until || 0),
+    viewing: Number(row.view_until || 0) > Date.now(),
+  };
+}
+
 async function getNodeState(env, id) {
-  const stub = env.NODE_STATE.get(env.NODE_STATE.idFromName(id));
-  const response = await stub.fetch("https://node-state/state");
-  if (!response.ok) return null;
-  return response.json();
+  const row = await env.DB.prepare("SELECT * FROM node_state WHERE node_id = ?").bind(id).first();
+  return parseNodeState(row);
+}
+
+async function saveNodeState(env, id, state) {
+  await env.DB.prepare(
+    `INSERT INTO node_state (node_id, seq, latest_json, static_json, events_json, received_at, view_until)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(node_id) DO UPDATE SET
+       seq = excluded.seq,
+       latest_json = excluded.latest_json,
+       static_json = excluded.static_json,
+       events_json = excluded.events_json,
+       received_at = excluded.received_at,
+       view_until = excluded.view_until`,
+  ).bind(
+    id,
+    state.seq ?? null,
+    state.latest ? JSON.stringify(state.latest) : null,
+    state.static ? JSON.stringify(state.static) : null,
+    JSON.stringify(state.events || []),
+    state.received_at || null,
+    Number(state.view_until || 0),
+  ).run();
 }
 
 function installCommand(request, code, variant) {
@@ -422,20 +458,20 @@ async function handleReport(request, env) {
   const cleanEvents = events.map((event) => sanitizeJSON(event));
   const staticInfo = body.static === undefined ? undefined : sanitizeJSON(body.static);
 
-  const stub = env.NODE_STATE.get(env.NODE_STATE.idFromName(row.id));
-  const stateResponse = await stub.fetch("https://node-state/report", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
+  const current = await getNodeState(env, row.id);
+  const viewing = Boolean(current?.view_until && current.view_until > Date.now());
+  const duplicate = Boolean(current && Number.isSafeInteger(current.seq) && body.seq <= current.seq);
+  if (!duplicate) {
+    await saveNodeState(env, row.id, {
       seq: body.seq,
-      samples: cleanSamples,
-      events: cleanEvents,
-      static: staticInfo,
+      latest: cleanSamples.length ? cleanSamples[cleanSamples.length - 1] : current?.latest || null,
+      static: staticInfo === undefined ? current?.static || null : staticInfo,
+      events: cleanEvents.slice(-20),
       received_at: new Date().toISOString(),
-    }),
-  });
-  if (!stateResponse.ok) throw new HttpError(503, "node state is unavailable", "state_unavailable");
-  const state = await stateResponse.json();
+      view_until: current?.view_until || 0,
+    });
+  }
+  const state = { duplicate, viewing };
   const quota = await currentQuota(env);
   return json({
     ok: true,
@@ -447,7 +483,9 @@ async function handleReport(request, env) {
 
 async function handleAdminNodes(request, env) {
   const { results } = await env.DB.prepare("SELECT * FROM nodes ORDER BY created_at ASC").all();
-  const states = await Promise.all(results.map((row) => getNodeState(env, row.id).catch(() => null)));
+  const { results: stateRows } = await env.DB.prepare("SELECT * FROM node_state").all();
+  const stateByNode = new Map(stateRows.map((row) => [row.node_id, parseNodeState(row)]));
+  const states = results.map((row) => stateByNode.get(row.id) || null);
   const settings = await getSettings(env, true);
   return json({
     nodes: results.map((row, index) => nodeView(row, states[index])),
@@ -527,15 +565,17 @@ async function handlePatchNode(request, env, id) {
 async function handleViewNode(env, id) {
   const row = await getNodeRow(env, id);
   if (!row) throw new HttpError(404, "node not found", "node_not_found");
-  const stub = env.NODE_STATE.get(env.NODE_STATE.idFromName(id));
-  const response = await stub.fetch("https://node-state/view", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ view_until: Date.now() + VIEW_TTL_MS }),
+  const current = await getNodeState(env, id);
+  const viewUntil = Date.now() + VIEW_TTL_MS;
+  await saveNodeState(env, id, {
+    seq: current?.seq ?? null,
+    latest: current?.latest || null,
+    static: current?.static || null,
+    events: current?.events || [],
+    received_at: current?.received_at || null,
+    view_until: viewUntil,
   });
-  if (!response.ok) throw new HttpError(503, "node state is unavailable", "state_unavailable");
-  const state = await response.json();
-  return json({ ok: true, node_id: id, viewing: true, view_until: state.view_until, next_interval_seconds: 3 });
+  return json({ ok: true, node_id: id, viewing: true, view_until: viewUntil, next_interval_seconds: 3 });
 }
 
 async function handleSettings(request, env) {
@@ -565,59 +605,6 @@ async function handleSettings(request, env) {
   invalidateQuotaCache();
   const settings = await getSettings(env, true);
   return json({ budget_percent: percent, preview: quotaPreview(settings.enrolled_node_count, percent) });
-}
-
-export class NodeState {
-  constructor(ctx) {
-    this.ctx = ctx;
-    this.state = null;
-  }
-
-  async load() {
-    if (!this.state) this.state = (await this.ctx.storage.get("state")) || null;
-    return this.state;
-  }
-
-  async save() {
-    await this.ctx.storage.put("state", this.state);
-  }
-
-  async fetch(request) {
-    const url = new URL(request.url);
-    const current = await this.load();
-    if (request.method === "GET" && url.pathname === "/state") {
-      return json(current || { seq: null, latest: null, received_at: null, view_until: 0, viewing: false });
-    }
-    if (request.method === "POST" && url.pathname === "/view") {
-      const body = await request.json();
-      this.state = {
-        ...(current || { seq: null, latest: null, received_at: null, static: null, events: [] }),
-        view_until: Number(body.view_until) || Date.now() + VIEW_TTL_MS,
-      };
-      await this.save();
-      return json({ view_until: this.state.view_until, viewing: true });
-    }
-    if (request.method === "POST" && url.pathname === "/report") {
-      const body = await request.json();
-      const viewing = Boolean(current?.view_until && current.view_until > Date.now());
-      if (current && Number.isSafeInteger(current.seq) && body.seq <= current.seq) {
-        return json({ duplicate: true, viewing, view_until: current.view_until || 0 });
-      }
-      const samples = Array.isArray(body.samples) ? body.samples : [];
-      this.state = {
-        seq: body.seq,
-        latest: samples.length ? samples[samples.length - 1] : current?.latest || null,
-        sample_count: samples.length,
-        events: Array.isArray(body.events) ? body.events.slice(-20) : [],
-        static: body.static === undefined ? current?.static || null : body.static,
-        received_at: body.received_at || new Date().toISOString(),
-        view_until: current?.view_until || 0,
-      };
-      await this.save();
-      return json({ duplicate: false, viewing, view_until: this.state.view_until });
-    }
-    return error("not found", 404, "not_found");
-  }
 }
 
 async function route(request, env) {

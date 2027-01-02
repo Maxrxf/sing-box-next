@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import worker, { NodeState, __resetCachesForTest } from "../src/index.js";
+import worker, { __resetCachesForTest } from "../src/index.js";
 import { quotaPreview, validateBudgetPercent } from "../src/quota.js";
 
 class FakeStatement {
@@ -29,6 +29,7 @@ class FakeDB {
   constructor() {
     this.settings = new Map([["budget_percent", "30"]]);
     this.nodes = [];
+    this.states = new Map();
   }
   prepare(sql) {
     return new FakeStatement(this, sql);
@@ -51,6 +52,11 @@ class FakeDB {
       return this.nodes.filter((node) => node.id === args[0]);
     }
     if (sql.includes("FROM nodes ORDER BY")) return [...this.nodes];
+    if (sql.includes("FROM node_state WHERE node_id")) {
+      const row = this.states.get(args[0]);
+      return row ? [row] : [];
+    }
+    if (sql.includes("FROM node_state")) return [...this.states.values()];
     throw new Error(`unhandled query: ${sql}`);
   }
   execute(sql, args) {
@@ -88,6 +94,11 @@ class FakeDB {
       [node.name, node.remark, node.variant, node.proxy_enabled, node.settings_json, node.updated_at] = args;
       return { meta: { changes: 1 } };
     }
+    if (sql.startsWith("INSERT INTO node_state")) {
+      const [node_id, seq, latest_json, static_json, events_json, received_at, view_until] = args;
+      this.states.set(node_id, { node_id, seq, latest_json, static_json, events_json, received_at, view_until });
+      return { meta: { changes: 1 } };
+    }
     if (sql.startsWith("INSERT INTO settings")) {
       this.settings.set("budget_percent", args[0]);
       return { meta: { changes: 1 } };
@@ -99,27 +110,10 @@ class FakeDB {
 function makeEnv(overrides = {}) {
   __resetCachesForTest();
   const db = new FakeDB();
-  const states = new Map();
   return {
     DB: db,
     ENVIRONMENT: "development",
     ADMIN_DEV_BYPASS: "true",
-    NODE_STATE: {
-      idFromName: (name) => name,
-      get: (name) => {
-        if (!states.has(name)) {
-          const storage = new Map();
-          states.set(name, new NodeState({
-            storage: {
-              get: async (key) => storage.get(key),
-              put: async (key, value) => storage.set(key, value),
-            },
-          }));
-        }
-        const state = states.get(name);
-        return { fetch: (url, init) => state.fetch(new Request(url, init)) };
-      },
-    },
     ...overrides,
   };
 }
