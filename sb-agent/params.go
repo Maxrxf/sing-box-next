@@ -23,7 +23,7 @@ import (
 // app 核心：版本/默认地址常量、app 状态结构、日志与输出。
 // bash 只剩引导层（下载 agent 后 exec），sb 快捷指令直接指向 agent 二进制。
 
-const scriptVersion = "v7.46"
+const scriptVersion = "v7.47"
 const fallbackVersion = "1.14.11"
 
 // defaultTemplateURL var 仅供测试改指假仓库，生产恒默认。
@@ -284,8 +284,8 @@ func (a *app) fixf(format string, args ...any) {
 // 按原顺序打印完毕，此处只带退出码；runCLI 统一 recover 后
 // 返回该码，recover 处绝不补打输出（防双打/错序）。真 bug 的
 // panic 原样 re-panic（exit 2 + 栈）。fatalf 家族只许在 CLI
-// 主 goroutine 调用（daemon cert 链经 scheduler 窄守卫转
-// os.Exit，见 daemon.go）；新 goroutine 里调用无人 recover。
+// 主 goroutine 调用（daemon 侧一律 error 返回重试，不进 fatal
+// 家族）；新 goroutine 里调用无人 recover。
 type exitError struct{ code int }
 
 func (e exitError) Error() string { return fmt.Sprintf("exit %d", e.code) }
