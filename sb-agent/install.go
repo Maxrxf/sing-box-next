@@ -404,7 +404,7 @@ func (a *app) waitConfigProcessesDead() bool {
 		if len(a.configDirProcesses()) == 0 {
 			return true
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(svcPollInterval)
 	}
 	return len(a.configDirProcesses()) == 0
 }
@@ -443,7 +443,7 @@ func (a *app) stopServicesForUninstall() bool {
 				if i == 20 {
 					cmdOK("systemctl", "kill", "-s", "SIGKILL", unit)
 				}
-				time.Sleep(100 * time.Millisecond)
+				time.Sleep(svcPollInterval)
 			}
 			if a.serviceActive(unit) {
 				a.errf("卸载中止：%s 停止后仍在运行，配置未删除", unit)
