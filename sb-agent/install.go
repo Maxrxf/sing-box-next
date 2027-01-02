@@ -548,7 +548,7 @@ func (a *app) doUninstall() int {
 		return 1
 	}
 	stateF := a.installStateFile()
-	fwReload := false
+	fwReload, fwOffline := false, false
 	if data, err := os.ReadFile(stateF); err == nil {
 		sysctlContent, _ := os.ReadFile(a.sysctlConf)
 		lines := strings.Split(string(sysctlContent), "\n")
@@ -609,10 +609,25 @@ func (a *app) doUninstall() int {
 						resid("ufw 放行规则 %s/%s 残留", port, proto)
 					}
 				case "firewalld":
+					if !lookPath("firewall-cmd") {
+						// 后端已不存在（旧状态记录残留/包已卸）：
+						// 无运行时规则可残留，不 reload、不误报；
+						// 配置目录仍在才如实报永久规则可能复活。
+						if _, err := os.Stat(fwFirewalldDir); err == nil {
+							resid("firewalld 配置目录 %s 仍在但无 firewall-cmd，永久放行规则 %s/%s 可能残留", fwFirewalldDir, port, proto)
+						}
+						break
+					}
 					cmdOK("firewall-cmd", "--permanent", "--remove-port="+port+"/"+proto)
-					fwReload = true
 					if fwRuleExists("firewalld", proto, port) {
 						resid("firewalld 放行规则 %s/%s 残留", port, proto)
+					}
+					if firewalldRunning() {
+						fwReload = true
+					} else {
+						// 未运行时 --permanent 删改/查询均不可靠，
+						// 永久规则可能在下次启动时复活，如实报。
+						fwOffline = true
 					}
 				}
 			}
@@ -623,6 +638,9 @@ func (a *app) doUninstall() int {
 			}
 		}
 		cmdOK("sysctl", "-p")
+		if fwOffline {
+			resid("firewalld 未运行，永久放行规则未能核对删除，启动后可能复活")
+		}
 		if fwReload && !cmdOK("firewall-cmd", "--reload") {
 			resid("firewalld reload 失败，运行时放行可能残留")
 		}
