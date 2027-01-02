@@ -149,13 +149,10 @@ func fuzzVersionOf(s string) string {
 	return v
 }
 
-// versionCompare：反对称/自反/取值域对任意输入断言；传递性只在
-// 真实 tag 形态（fuzzVersionOf）上断言。已知限制：数字段与
-// 字母数字混合段跨类比较走字典序，混合预发布段非传递，如
-// 1.0.0-2 < 1.0.0-10 < 1.0.0-1a < 1.0.0-2；数字段超 int64 时
-// Atoi 失败同样落字典序。生产输入经 anyVerRe/agentVersionOf
-// 过滤且为 alpha/beta.N 形态，不进混合段，故此处不把该域写成
-// 断言（修法是 semver 预发布规则，属生产代码改动，另议）。
+// versionCompare：semver 预发布规则下任意输入都是全序，
+// 反对称/自反/取值域/传递性对任意输入断言（混合段
+// 1.0.0-2 < 1.0.0-10 < 1.0.0-1a 传递）；等价与 maxVersion
+// 在真实 tag 形态（fuzzVersionOf）上断言。
 func FuzzVersionCompareOrder(f *testing.F) {
 	f.Add("1.14.11", "1.15.0-alpha.1", "1.15.0")
 	f.Add("7.45", "7.44", "7.45")
@@ -171,6 +168,10 @@ func FuzzVersionCompareOrder(f *testing.F) {
 			if versionCompare(p[0], p[0]) != 0 {
 				t.Fatalf("reflexivity %q", p[0])
 			}
+		}
+		ab0, bc0, ac0 := versionCompare(a, b), versionCompare(b, c), versionCompare(a, c)
+		if ab0 <= 0 && bc0 <= 0 && ac0 > 0 || ab0 >= 0 && bc0 >= 0 && ac0 < 0 {
+			t.Fatalf("transitivity arbitrary %q %q %q: %d %d %d", a, b, c, ab0, bc0, ac0)
 		}
 		va, vb, vc := fuzzVersionOf(a), fuzzVersionOf(b), fuzzVersionOf(c)
 		ab, bc, ac := versionCompare(va, vb), versionCompare(vb, vc), versionCompare(va, vc)
@@ -448,10 +449,7 @@ func fuzzCheckNoDupKeys(t *testing.T, v any, depth int) {
 
 // 有序 JSON：接受的文档 marshal 恒为合法 JSON 且重解析再
 // marshal 逐字节稳定、无重复键；构造的重复键文档（顶层/嵌套）
-// 恒拒绝，单键恒接受。已知小洞：parseOrdered 用 dec.More()
-// 查尾部，尾随 ']'/'}' 被吞（"0]" 被接受为 0、"{}]" 同理），
-// 故尾部多余内容只断言干净 marshal 产物 + "{}" 恒拒绝；
-// 修法是改 Token() 查 EOF，属生产改动，另议。
+// 恒拒绝，单键恒接受；尾部多余内容（含尾随 ']'/'}'）恒拒绝。
 func FuzzParseOrderedJSON(f *testing.F) {
 	f.Add([]byte(`{"b":1,"a":[true,null,"x"]}`), "a")
 	f.Add([]byte(`{"a":1,"a":2}`), "")
@@ -475,8 +473,10 @@ func FuzzParseOrderedJSON(f *testing.F) {
 				t.Fatalf("marshal not idempotent %q -> %q -> %q", data, out, out2)
 			}
 			fuzzCheckNoDupKeys(t, v, 0)
-			if _, err := parseOrdered(append(slices.Clone(out), '{', '}')); err == nil {
-				t.Fatalf("trailing garbage accepted after %q", out)
+			for _, tail := range []string{"{}", "]", "}", "0", " ] "} {
+				if _, err := parseOrdered(append(slices.Clone(out), tail...)); err == nil {
+					t.Fatalf("trailing %q accepted after %q", tail, out)
+				}
 			}
 		}
 		q, _ := json.Marshal(key)
