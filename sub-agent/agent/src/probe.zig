@@ -23,6 +23,7 @@
 
 const std = @import("std");
 const power = @import("power.zig");
+const net = @import("net.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const IpAddress = Io.net.IpAddress;
@@ -32,8 +33,6 @@ pub const max_commands_per_round: usize = 64;
 pub const max_journal_entries: usize = 256;
 pub const max_pending_results: usize = 64;
 pub const journal_file_name = ".command-journal.json";
-
-extern "c" fn alarm(seconds: c_uint) c_uint;
 
 pub const Payload = struct {
     kind: []const u8 = "",
@@ -143,7 +142,7 @@ pub const PendingPower = struct {
     kind: power.Kind,
 };
 
-const Family = enum { auto, v4, v6 };
+const Family = net.Family;
 
 fn parseFamily(raw: ?[]const u8) ?Family {
     const s = raw orelse return .auto;
@@ -388,9 +387,9 @@ pub const Engine = struct {
         };
     }
 
-    /// Handle commands from one report response. Runs after the report
-    /// alarm is cleared and before the next sample; receipts ride the
-    /// following report.
+    /// Handle commands from one report response. Runs after the
+    /// report completes and before the next sample; receipts ride
+    /// the following report.
     pub fn process(self: *Engine, commands: []const Command, now_unix: i64) void {
         var probes_run: usize = 0;
         for (commands[0..@min(commands.len, max_commands_per_round)]) |cmd| {
@@ -462,7 +461,7 @@ pub const Engine = struct {
         }
 
         // Journal a placeholder BEFORE executing: if the process dies
-        // mid-probe (alarm watchdog, crash, power), the restart sees
+        // mid-probe (crash, power), the restart sees
         // this id as executed and replays "interrupted" instead of
         // running the probe a second time. Fail closed if the journal
         // cannot be persisted.
@@ -771,14 +770,8 @@ fn elapsedMs(io: Io, start_ns: i96) u64 {
     return @intCast(@divTrunc(diff, 1_000_000));
 }
 
-const ResolveError = error{
-    InvalidTarget,
-    DnsFailed,
-    NoAddress,
-} || Allocator.Error;
-
-/// Resolve host (domain or IP literal) to the family-filtered address
-/// set, deduplicated, capped at 64. Does not check blocked ranges;
+/// Resolve host (domain or IP literal) to the family-filtered
+/// address set via net.resolve. Does not check blocked ranges;
 /// callers validate the whole set before connecting.
 fn resolveAll(
     io: Io,
@@ -786,75 +779,10 @@ fn resolveAll(
     host_raw: []const u8,
     port: u16,
     family: Family,
-) ResolveError![]IpAddress {
-    var host = std.mem.trim(u8, host_raw, " \t\r\n");
-    if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']')
-        host = host[1 .. host.len - 1];
+) net.ResolveError![]IpAddress {
+    const host = std.mem.trim(u8, host_raw, " \t\r\n");
     if (host.len == 0 or host.len > 254) return error.InvalidTarget;
-
-    if (IpAddress.parse(host, port)) |addr| {
-        const matches = switch (family) {
-            .auto => true,
-            .v4 => addr == .ip4,
-            .v6 => addr == .ip6,
-        };
-        if (!matches) return error.NoAddress;
-        const out = try alloc.alloc(IpAddress, 1);
-        out[0] = addr;
-        return out;
-    } else |_| {}
-
-    const hostname = Io.net.HostName.init(host) catch return error.InvalidTarget;
-    var queue_buffer: [32]Io.net.HostName.LookupResult = undefined;
-    var queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&queue_buffer);
-    var future = io.async(Io.net.HostName.lookup, .{ hostname, io, &queue, .{
-        .port = port,
-        .family = switch (family) {
-            .auto => null,
-            .v4 => .ip4,
-            .v6 => .ip6,
-        },
-    } });
-    var list: std.ArrayList(IpAddress) = .empty;
-    while (queue.getOne(io)) |result| {
-        switch (result) {
-            .address => |addr| {
-                if (list.items.len >= 64) continue;
-                var dup = false;
-                for (list.items) |existing| {
-                    if (sameAddress(existing, addr)) dup = true;
-                }
-                if (!dup) try list.append(alloc, addr);
-            },
-            .canonical_name => continue,
-        }
-    } else |err| switch (err) {
-        error.Closed => {},
-        error.Canceled => return error.DnsFailed,
-    }
-    future.await(io) catch |err| switch (err) {
-        error.UnknownHostName, error.NoAddressReturned => {
-            if (list.items.len == 0) return error.DnsFailed;
-        },
-        else => {
-            if (list.items.len == 0) return error.DnsFailed;
-        },
-    };
-    if (list.items.len == 0) return error.NoAddress;
-    return list.items;
-}
-
-fn sameAddress(a: IpAddress, b: IpAddress) bool {
-    return switch (a) {
-        .ip4 => |x| switch (b) {
-            .ip4 => |y| std.mem.eql(u8, &x.bytes, &y.bytes),
-            .ip6 => false,
-        },
-        .ip6 => |x| switch (b) {
-            .ip6 => |y| std.mem.eql(u8, &x.bytes, &y.bytes),
-            .ip4 => false,
-        },
-    };
+    return net.resolve(io, alloc, host, port, family);
 }
 
 fn formatAddress(alloc: Allocator, addr: IpAddress) Allocator.Error![]u8 {
@@ -931,104 +859,45 @@ extern "c" fn close(fd: c_int) c_int;
 extern "c" fn sendto(fd: c_int, buf: *const anyopaque, len: usize, flags: c_int, addr: *const anyopaque, addr_len: u32) isize;
 extern "c" fn recvfrom(fd: c_int, buf: *anyopaque, len: usize, flags: c_int, addr: ?*anyopaque, addr_len: ?*u32) isize;
 
-fn errnoName(e: std.posix.E) []const u8 {
-    return switch (e) {
-        .CONNREFUSED => "connection_refused",
-        .TIMEDOUT => "timeout",
-        .HOSTUNREACH => "host_unreachable",
-        .NETUNREACH => "network_unreachable",
-        .CONNRESET => "connection_reset",
-        .ACCES, .PERM => "access_denied",
+fn connectErrorName(err: anyerror) []const u8 {
+    return switch (err) {
+        error.ConnectionRefused => "connection_refused",
+        error.Timeout => "timeout",
+        error.HostUnreachable => "host_unreachable",
+        error.NetworkUnreachable => "network_unreachable",
+        error.ConnectionReset => "connection_reset",
+        error.AccessDenied => "access_denied",
         else => "connect_failed",
     };
 }
 
-/// One nonblocking connect attempt bounded by timeout_ms.
-/// Returns null on success, else the error name for the receipt.
-fn connectOne(addr: IpAddress, timeout_ms: i64) ?[]const u8 {
-    const af_inet: c_int = 2;
-    const af_inet6: c_int = 10;
-    const sock_stream_nonblock_cloexec: c_int = 1 | 0o4000 | 0o2000000;
-    const fd = socket(
-        if (addr == .ip4) af_inet else af_inet6,
-        sock_stream_nonblock_cloexec,
-        0,
-    );
-    if (fd < 0) return "connect_failed";
-    defer _ = close(fd);
-
-    var in4: SockaddrIn = undefined;
-    var in6: SockaddrIn6 = undefined;
-    const sockaddr: *const anyopaque = switch (addr) {
-        .ip4 => |a| blk: {
-            in4 = .{ .family = 2, .port = std.mem.nativeToBig(u16, a.port), .addr = a.bytes };
-            break :blk &in4;
-        },
-        .ip6 => |a| blk: {
-            in6 = .{
-                .family = 10,
-                .port = std.mem.nativeToBig(u16, a.port),
-                .addr = a.bytes,
-                .scope_id = a.interface.index,
-            };
-            break :blk &in6;
-        },
-    };
-    const addr_len: u32 = if (addr == .ip4) @sizeOf(SockaddrIn) else @sizeOf(SockaddrIn6);
-    if (connect(fd, sockaddr, addr_len) == 0) return null;
-    const connect_errno = std.posix.errno(-1);
-    if (connect_errno != .INPROGRESS) return errnoName(connect_errno);
-
-    var pfd: PollFd = .{ .fd = fd, .events = 0x4 }; // POLLOUT
-    while (true) {
-        const rc = poll(@ptrCast(&pfd), 1, @intCast(@max(timeout_ms, 0)));
-        if (rc == 0) return "timeout";
-        if (rc < 0) {
-            if (std.posix.errno(-1) == .INTR) continue;
-            return "connect_failed";
-        }
-        break;
-    }
-    var so_error: c_int = 0;
-    var opt_len: u32 = @sizeOf(c_int);
-    // SOL_SOCKET=1, SO_ERROR=4 on Linux.
-    if (getsockopt(fd, 1, 4, &so_error, &opt_len) != 0) return "connect_failed";
-    if (so_error == 0) return null;
-    return errnoName(@fromBackingInt(@intCast(so_error)));
-}
-
-/// Try each address in order within the overall deadline; first success
-/// wins. Returns null on success, else the last error name.
+/// Race the checked addresses dual-stack style within the deadline;
+/// first success wins. Returns null on success, else the error name
+/// for the receipt.
 fn connectAny(
     io: Io,
+    alloc: Allocator,
     addrs: []const IpAddress,
+    family: Family,
     deadline_ns: i96,
 ) ?[]const u8 {
-    var last: []const u8 = "connect_failed";
-    for (addrs) |addr| {
-        const remaining_ns = deadline_ns - Io.Clock.awake.now(io).nanoseconds;
-        if (remaining_ns <= 0) return "timeout";
-        const remaining_ms: i64 = @intCast(@max(@divTrunc(remaining_ns, 1_000_000), 1));
-        if (connectOne(addr, remaining_ms)) |err_name| {
-            last = err_name;
-            continue;
-        }
-        return null;
-    }
-    return last;
+    const remaining_ns = deadline_ns - Io.Clock.awake.now(io).nanoseconds;
+    if (remaining_ns <= 0) return "timeout";
+    const remaining_ms: u64 = @intCast(@max(@divTrunc(remaining_ns, 1_000_000), 1));
+    const conn = net.connectRace(io, alloc, addrs, family, remaining_ms) catch |err|
+        return connectErrorName(err);
+    conn.close();
+    return null;
 }
 
 fn execute(engine: *Engine, alloc: Allocator, payload: Payload, family: Family) Outcome {
     const io = engine.io;
     const timeout_ms = clampTimeoutMs(payload.timeout_ms);
-    // std.http.Client and DNS lookup have no caller timeout. The alarm
-    // watchdog is the backstop: timeout budget + 15s for DNS/TLS/read
-    // slack. If it fires the process exits, the service manager
-    // respawns it, the journal placeholder already recorded makes the
-    // redelivered command replay "interrupted", and only this receipt
-    // is lost. TCP connects use a poll deadline (see connectOne).
-    _ = alarm(@intCast(timeout_ms / 1000 + 15));
-    defer _ = alarm(0);
+    // Connect, TLS and HTTP phases all carry poll/socket deadlines
+    // from net.zig, so no watchdog is needed. DNS lookup is the one
+    // phase without a caller timeout (std resolver); a hung lookup
+    // delays this probe but cannot wedge reporting, which shares
+    // the same resolver only for the panel host.
 
     const start_ns = Io.Clock.awake.now(io).nanoseconds;
     const deadline_ns = start_ns + @as(i96, @intCast(timeout_ms)) * 1_000_000;
@@ -1062,7 +931,7 @@ fn execute(engine: *Engine, alloc: Allocator, payload: Payload, family: Family) 
             .ok => |a| a,
             .failed => |o| return o,
         };
-        if (connectAny(io, addrs, deadline_ns)) |err_name| {
+        if (connectAny(io, alloc, addrs, family, deadline_ns)) |err_name| {
             return .{
                 .ok = false,
                 .latency_ms = elapsedMs(io, start_ns),
@@ -1102,28 +971,13 @@ fn execute(engine: *Engine, alloc: Allocator, payload: Payload, family: Family) 
         return .{ .ok = false, .@"error" = "invalid_target" };
     const port: u16 = uri.port orelse if (is_https) 443 else 80;
 
-    // Pre-validate and pre-connect against the checked address set.
-    // std.http then re-resolves on its own (it cannot pin a validated
-    // IP while keeping SNI/Host), so a rebinding answer between the
-    // check and the fetch is a known residual risk; not following
-    // redirects removes the redirect-to-private variant of it.
+    // Connect only to the checked address set: net.httpFetch pins
+    // these addresses while SNI/Host keep the URL host, so there is
+    // no second resolution to rebind. Redirects are not followed.
     const addrs = switch (resolveChecked(io, alloc, host, port, family, start_ns)) {
         .ok => |a| a,
         .failed => |o| return o,
     };
-    if (connectAny(io, addrs, deadline_ns)) |err_name| {
-        return .{
-            .ok = false,
-            .latency_ms = elapsedMs(io, start_ns),
-            .@"error" = err_name,
-        };
-    }
-
-    // std.http.Client has no timeout, so race the fetch against a
-    // sleep for the remaining budget with Io.Select and cancel the
-    // loser. Cancellation interrupts the socket waits; the alarm
-    // watchdog in execute() remains the backstop if a fetch ever
-    // ignores cancellation.
     const remaining_ms: i64 = @intCast(@divTrunc(deadline_ns - Io.Clock.awake.now(io).nanoseconds, 1_000_000));
     if (remaining_ms <= 0) {
         return .{
@@ -1132,71 +986,20 @@ fn execute(engine: *Engine, alloc: Allocator, payload: Payload, family: Family) 
             .@"error" = "timeout",
         };
     }
-    const FetchRace = union(enum) {
-        fetch: ?u16, // status code, null on fetch failure
-        timeout: void,
+    const resp = net.httpFetch(io, alloc, .{
+        .url = target,
+        .headers = &.{.{ .name = "user-agent", .value = engine.user_agent }},
+        .timeout_ms = @intCast(remaining_ms),
+        .max_redirects = 0,
+        .discard_body = true,
+        .family = family,
+        .pinned_addrs = addrs,
+    }) catch |err| return .{
+        .ok = false,
+        .latency_ms = elapsedMs(io, start_ns),
+        .@"error" = if (err == error.Timeout) "timeout" else "http_failed",
     };
-    const race = struct {
-        fn fetchTask(
-            task_io: Io,
-            gpa: Allocator,
-            url: []const u8,
-            user_agent: []const u8,
-        ) ?u16 {
-            var client: std.http.Client = .{ .allocator = gpa, .io = task_io };
-            defer client.deinit();
-            var discard_buf: [4096]u8 = undefined;
-            var discarding: Io.Writer.Discarding = .init(&discard_buf);
-            const result = client.fetch(.{
-                .location = .{ .url = url },
-                .method = .GET,
-                .extra_headers = &.{
-                    .{ .name = "user-agent", .value = user_agent },
-                },
-                .headers = .{ .user_agent = .omit },
-                .response_writer = &discarding.writer,
-                .keep_alive = false,
-                .redirect_behavior = .unhandled,
-            }) catch return null;
-            return @backingInt(result.status);
-        }
-        fn sleepTask(task_io: Io, ms: i64) void {
-            Io.sleep(task_io, .fromMilliseconds(ms), .awake) catch {};
-        }
-    };
-    var race_buffer: [2]FetchRace = undefined;
-    var select: Io.Select(FetchRace) = .init(io, &race_buffer);
-    select.concurrent(.fetch, race.fetchTask, .{
-        io, engine.gpa, target, engine.user_agent,
-    }) catch {
-        return .{
-            .ok = false,
-            .latency_ms = elapsedMs(io, start_ns),
-            .@"error" = "http_failed",
-        };
-    };
-    select.async(.timeout, race.sleepTask, .{ io, remaining_ms });
-    const winner = select.await() catch {
-        select.cancelDiscard();
-        return .{
-            .ok = false,
-            .latency_ms = elapsedMs(io, start_ns),
-            .@"error" = "http_failed",
-        };
-    };
-    select.cancelDiscard();
-    const status_code = switch (winner) {
-        .timeout => return .{
-            .ok = false,
-            .latency_ms = elapsedMs(io, start_ns),
-            .@"error" = "timeout",
-        },
-        .fetch => |maybe_status| maybe_status orelse return .{
-            .ok = false,
-            .latency_ms = elapsedMs(io, start_ns),
-            .@"error" = "http_failed",
-        },
-    };
+    const status_code = resp.status;
     // Any HTTP response (including 3xx, which is not followed, and
     // 4xx/5xx) means the target answered; the panel judges the code.
     return .{
@@ -1807,20 +1610,22 @@ test "probe rate limit and pending/journal caps" {
     try std.testing.expectEqualStrings("p0-26", engine.pending.items[0].id);
 }
 
-test "connectOne loopback success and refused" {
+test "connectAny loopback success and refused" {
     const io = std.testing.io;
     var addr = try IpAddress.parse("127.0.0.1", 0);
     var server = try addr.listen(io, .{});
     const bound_port = server.socket.address.getPort();
     try std.testing.expect(bound_port != 0);
-    // Direct connectOne call: the blocked-range check lives in
-    // resolveChecked, this only exercises the poll-deadline connect.
+    // Direct connectAny call: the blocked-range check lives in
+    // resolveChecked, this only exercises the racing connect.
+    const addrs = [_]IpAddress{try IpAddress.parse("127.0.0.1", bound_port)};
+    const deadline = Io.Clock.awake.now(io).nanoseconds + 2_000_000_000;
     try std.testing.expectEqual(
         @as(?[]const u8, null),
-        connectOne(try IpAddress.parse("127.0.0.1", bound_port), 2000),
+        connectAny(io, std.testing.allocator, &addrs, .auto, deadline),
     );
     server.deinit(io);
-    const refused = connectOne(try IpAddress.parse("127.0.0.1", bound_port), 2000);
+    const refused = connectAny(io, std.testing.allocator, &addrs, .auto, deadline);
     try std.testing.expectEqualStrings("connection_refused", refused.?);
 }
 

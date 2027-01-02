@@ -11,7 +11,7 @@ sub-agent 是服务器探针与节点控制面板的第一期开发分支实现�
 
 第一期包含：
 
-- Zig Agent 探针采集（零第三方依赖、同步阻塞、单线程，`std.http` + `std.crypto.tls` 上报，Zig 版本锁定 0.17.1）；
+- Zig Agent 探针采集（零第三方依赖、同步阻塞、单线程，自管非阻塞 connect + 双栈竞速连接层、最小 HTTP/1.1 + `std.crypto.tls` 上报，Zig 版本锁定 0.17.1）；
 - `probe` / `node` 双变体构建；
 - 面板优先添加节点、代理开关、协议参数占位设置和安装命令；
 - 一次性注册码换长期节点 token；
@@ -127,3 +127,7 @@ PATCH /api/admin/settings
 - Admin 路径未通过 Cloudflare Access 时不可用，生产环境不能启用 dev bypass；
 - 面板建节点到数据可见小于 2 分钟；
 - 记录 Agent 二进制体积、RSS 增量和上报处理 CPU，核对第一期预算。
+
+## node 地基（v0.7.0-dev）
+
+连接层与证书编码为后续 node 期望配置打地基，均为适配成熟开源实现、不引入依赖：非阻塞 connect 与双栈竞速适配 luodaoyi/komari-zig-agent（MIT），只保留 Linux 路径；HTTP 仍走标准库 TLS（`std.crypto.tls` + 系统 CA 包，SNI/主机名校验常开），因 Zig 0.17.1 的 `std.http.Client` 无法注入自管连接，HTTP/1.1 为最小自实现（POST JSON/GET、Content-Length/chunked、最多 5 次重定向）。自签名 x509 编码器适配 baskingspot/crypto（Apache-2.0），只保留 P-256 叶子/CA 两种形状，签名用标准库 ECDSA，输出 CERTIFICATE + PKCS#8 PRIVATE KEY PEM。两处适配均在源码文件头保留许可证声明并注明改动。

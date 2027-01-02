@@ -3,12 +3,14 @@ const build_options = @import("build_options");
 const collect = @import("collect.zig");
 const probe = @import("probe.zig");
 const power = @import("power.zig");
+const net = @import("net.zig");
+const x509 = @import("x509.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const variant: []const u8 = build_options.variant;
 const proxy_capable: bool = build_options.proxy_capable;
-const version = "v0.6.0-dev";
+const version = "v0.7.0-dev";
 const default_state_dir = "/etc/sub-agent";
 const sample_interval_ns: i96 = 3_000_000_000;
 const max_pending: usize = 28800;
@@ -63,18 +65,15 @@ const Ctx = struct {
 };
 
 pub fn main(init: std.process.Init) void {
-    // Own Io instance with a real async limit: the default is cpu_count-1,
-    // which is 0 on single-core containers, and then std.http's
-    // happy-eyeballs connect cannot race IPv6 against IPv4, so a domain
-    // resolving to AAAA on a host without IPv6 route hangs forever.
-    // Worker stack must stay >= 512KiB: with link_libc on glibc,
-    // pthread_create returns EINVAL for a 256KiB stack (TLS + guard),
-    // and std.Thread.spawn treats EINVAL as unreachable, so the first
-    // async task (any http fetch) panics the process. 1MiB is virtual
-    // reservation; only touched pages count against RAM.
+    // Connections are self-managed in net.zig (non-blocking connect
+    // + dual-stack race with poll deadlines), so no Io async quota
+    // workaround is needed for single-core containers anymore.
+    // Worker stack stays 1MiB: DNS lookup still runs as an Io async
+    // task, and with link_libc on glibc pthread_create returns
+    // EINVAL for a 256KiB stack (TLS + guard), which std.Thread
+    // treats as unreachable. 1MiB is virtual reservation; only
+    // touched pages count against RAM.
     var threaded: Io.Threaded = .init(init.gpa, .{
-        .async_limit = .limited(16),
-        .concurrent_limit = .limited(16),
         .stack_size = 1024 * 1024,
     });
     defer threaded.deinit();
@@ -280,15 +279,6 @@ fn onStopSignal(_: std.posix.SIG) callconv(.c) void {
     stop_flag.store(true, .seq_cst);
 }
 
-extern "c" fn alarm(seconds: c_uint) c_uint;
-extern "c" fn _exit(status: c_int) noreturn;
-
-fn onAlarmSignal(_: std.posix.SIG) callconv(.c) void {
-    // std.http.Client has no timeout; a hung report kills the process and
-    // the service manager respawns it.
-    _exit(1);
-}
-
 fn installSignal(sig: std.posix.SIG, handler: std.posix.Sigaction.handler_fn) void {
     const act: std.posix.Sigaction = .{
         .handler = .{ .handler = handler },
@@ -306,7 +296,6 @@ fn cmdDaemon(ctx: Ctx, args: []const [:0]const u8) !void {
     }
     installSignal(.INT, onStopSignal);
     installSignal(.TERM, onStopSignal);
-    installSignal(.ALRM, onAlarmSignal);
 
     var client = PanelClient.init(ctx, state.panel_url);
     defer client.deinit();
@@ -373,9 +362,7 @@ fn runDaemon(ctx: Ctx, state: *const PanelState, state_dir: []const u8, col: *co
                 .monitor_results = if (sent_monitor_results > 0) monitor_views else null,
                 .capabilities = engine.capabilities,
             };
-            _ = alarm(25);
             const result = client.report(scratch.allocator(), state.token, req, &msg);
-            _ = alarm(0);
             if (result) |resp| {
                 first_report = false;
                 pending.clearRetainingCapacity();
@@ -392,8 +379,8 @@ fn runDaemon(ctx: Ctx, state: *const PanelState, state_dir: []const u8, col: *co
                     Io.sleep(ctx.io, .fromMilliseconds(2000), .awake) catch {};
                     engine.executePendingPower();
                 }
-                // Execute commands after the report alarm is cleared
-                // and before the next sample; receipts ride the next
+                // Execute commands after the report and before the
+                // next sample; receipts ride the next
                 // report. resp lives in scratch, engine clones what
                 // it keeps.
                 if (resp.commands.len > 0) {
@@ -549,18 +536,16 @@ fn loadState(ctx: Ctx, dir: []const u8) !PanelState {
 const PanelClient = struct {
     io: Io,
     base: []const u8,
-    http: std.http.Client,
 
     fn init(ctx: Ctx, base: []const u8) PanelClient {
         return .{
             .io = ctx.io,
             .base = std.mem.trimEnd(u8, base, "/"),
-            .http = .{ .allocator = ctx.gpa, .io = ctx.io },
         };
     }
 
     fn deinit(self: *PanelClient) void {
-        self.http.deinit();
+        _ = self;
     }
 
     fn enroll(
@@ -604,7 +589,7 @@ const PanelClient = struct {
         };
 
         const user_agent = "sub-agent/" ++ version ++ " (" ++ variant ++ ")";
-        var headers_buf: [3]std.http.Header = undefined;
+        var headers_buf: [3]net.Header = undefined;
         var headers_len: usize = 0;
         headers_buf[headers_len] = .{ .name = "content-type", .value = "application/json" };
         headers_len += 1;
@@ -618,37 +603,32 @@ const PanelClient = struct {
             headers_len += 1;
         }
 
-        const response_buf = try alloc.alloc(u8, max_response_bytes);
-        var response_writer = Io.Writer.fixed(response_buf);
-        const result = self.http.fetch(.{
-            .location = .{ .url = url },
+        const resp = net.httpFetch(self.io, alloc, .{
             .method = .POST,
-            .payload = body_out.written(),
-            .extra_headers = headers_buf[0..headers_len],
-            .headers = .{ .user_agent = .omit },
-            .response_writer = &response_writer,
-            .keep_alive = false,
-            .redirect_behavior = .unhandled,
+            .url = url,
+            .headers = headers_buf[0..headers_len],
+            .body = body_out.written(),
+            .timeout_ms = 25_000,
+            .max_redirects = 0,
+            .max_response_bytes = max_response_bytes,
         }) catch |err| {
-            msg.* = if (err == error.WriteFailed)
+            msg.* = if (err == error.ResponseTooLarge)
                 "panel response exceeds 1MiB limit"
             else
                 @errorName(err);
             return err;
         };
-        const data = response_buf[0..response_writer.end];
-        const status: u16 = @backingInt(result.status);
-        if (status < 200 or status >= 300) {
+        if (resp.status < 200 or resp.status >= 300) {
             msg.* = try std.fmt.allocPrint(alloc, "panel returned {d}: {s}", .{
-                status, std.mem.trim(u8, data, " \t\r\n"),
+                resp.status, std.mem.trim(u8, resp.body, " \t\r\n"),
             });
             return error.PanelError;
         }
-        if (data.len == 0) {
+        if (resp.body.len == 0) {
             msg.* = "panel returned empty response";
             return error.PanelError;
         }
-        return std.json.parseFromSliceLeaky(Resp, alloc, data, .{
+        return std.json.parseFromSliceLeaky(Resp, alloc, resp.body, .{
             .ignore_unknown_fields = true,
         }) catch |err| {
             msg.* = @errorName(err);
@@ -734,4 +714,6 @@ test {
     _ = collect;
     _ = probe;
     _ = power;
+    _ = net;
+    _ = x509;
 }
