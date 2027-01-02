@@ -92,6 +92,9 @@ function renderNodes() {
   $("#empty").hidden = state.nodes.length !== 0;
   $("#nodes").innerHTML = state.nodes.map((node) => {
     const latest = node.latest || {};
+    const info = node.static || {};
+    const pct = (used, total) => formatPercent(total ? used * 100 / total : NaN);
+    const uptime = latest.uptime_seconds ? `${Math.floor(latest.uptime_seconds / 86400)}天${Math.floor(latest.uptime_seconds % 86400 / 3600)}小时` : "—";
     const statusText = node.status === "online" ? "在线" : node.status === "offline" ? "离线" : "待安装";
     return `
       <article class="node" data-node-id="${escapeHTML(node.id)}">
@@ -102,14 +105,23 @@ function renderNodes() {
         <div class="muted">${escapeHTML(node.variant)} · ${node.proxy_enabled ? "代理开启" : "纯探针"}${node.remark ? ` · ${escapeHTML(node.remark)}` : ""}</div>
         <div class="metrics">
           <span>CPU ${formatPercent(latest.cpu_percent)}</span>
-          <span>内存 ${formatPercent(latest.memory_total ? latest.memory_used * 100 / latest.memory_total : NaN)}</span>
-          <span>磁盘 ${formatPercent(latest.disk_total ? latest.disk_used * 100 / latest.disk_total : NaN)}</span>
-          <span>负载 ${escapeHTML(latest.load1 ?? "—")}</span>
+          <span>负载 ${escapeHTML(latest.load1 ?? "—")} / ${escapeHTML(latest.load5 ?? "—")} / ${escapeHTML(latest.load15 ?? "—")}</span>
+          <span>内存 ${formatBytes(latest.memory_used)} / ${formatBytes(latest.memory_total)} (${pct(latest.memory_used, latest.memory_total)})</span>
+          <span>Swap ${formatBytes(latest.swap_used)} / ${formatBytes(latest.swap_total)} (${pct(latest.swap_used, latest.swap_total)})</span>
+          <span>磁盘 ${formatBytes(latest.disk_used)} / ${formatBytes(latest.disk_total)} (${pct(latest.disk_used, latest.disk_total)})</span>
+          <span>磁盘IO 读 ${formatBytes(latest.disk_read_rate)}/s · 写 ${formatBytes(latest.disk_write_rate)}/s</span>
           <span>下行 ${formatBytes(latest.net_rx_rate)}/s</span>
           <span>上行 ${formatBytes(latest.net_tx_rate)}/s</span>
-          <span>连接 v4 ${escapeHTML(latest.tcp4 ?? "—")}</span>
-          <span>连接 v6 ${escapeHTML(latest.tcp6 ?? "—")}</span>
+          <span>累计下行 ${formatBytes(latest.net_rx_bytes)}</span>
+          <span>累计上行 ${formatBytes(latest.net_tx_bytes)}</span>
+          <span>TCP v4/v6 ${escapeHTML(latest.tcp4 ?? "—")} / ${escapeHTML(latest.tcp6 ?? "—")}</span>
+          <span>UDP v4/v6 ${escapeHTML(latest.udp4 ?? "—")} / ${escapeHTML(latest.udp6 ?? "—")}</span>
+          <span>运行 ${uptime}</span>
+          <span>进程 ${escapeHTML(latest.processes ?? "—")}</span>
         </div>
+        <div class="muted">${escapeHTML(info.hostname || "")} · ${escapeHTML(info.os || "")} · 内核 ${escapeHTML(info.kernel || "—")} · ${escapeHTML(info.arch || "")}</div>
+        <div class="muted">${escapeHTML(info.cpu_model || "")} · ${escapeHTML(info.cpu_cores ?? "—")} 核 · Agent ${escapeHTML(info.agent_version || "—")}</div>
+        <div class="muted">IPv4 ${escapeHTML((info.ipv4 || []).join(", ") || "无")} · IPv6 ${escapeHTML((info.ipv6 || []).join(", ") || "无")}</div>
         <div class="muted">最后上报：${escapeHTML(node.last_report_at || "尚未上报")}</div>
         <button type="button" class="view-node" data-id="${escapeHTML(node.id)}">查看并加速到 3 秒</button>
       </article>`;

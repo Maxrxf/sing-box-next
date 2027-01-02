@@ -30,39 +30,45 @@ type StaticInfo struct {
 }
 
 type Sample struct {
-	TS            int64   `json:"ts"`
-	CPUPercent    float64 `json:"cpu_percent"`
-	Load1         float64 `json:"load1"`
-	Load5         float64 `json:"load5"`
-	Load15        float64 `json:"load15"`
-	MemoryUsed    uint64  `json:"memory_used"`
-	MemoryTotal   uint64  `json:"memory_total"`
-	SwapUsed      uint64  `json:"swap_used"`
-	SwapTotal     uint64  `json:"swap_total"`
-	DiskUsed      uint64  `json:"disk_used"`
-	DiskTotal     uint64  `json:"disk_total"`
-	NetRXBytes    uint64  `json:"net_rx_bytes"`
-	NetTXBytes    uint64  `json:"net_tx_bytes"`
-	NetRXRate     float64 `json:"net_rx_rate"`
-	NetTXRate     float64 `json:"net_tx_rate"`
-	TCP4          int     `json:"tcp4"`
-	TCP6          int     `json:"tcp6"`
-	UDP4          int     `json:"udp4"`
-	UDP6          int     `json:"udp6"`
-	UptimeSeconds uint64  `json:"uptime_seconds"`
-	Processes     int     `json:"processes"`
+	TS             int64   `json:"ts"`
+	CPUPercent     float64 `json:"cpu_percent"`
+	Load1          float64 `json:"load1"`
+	Load5          float64 `json:"load5"`
+	Load15         float64 `json:"load15"`
+	MemoryUsed     uint64  `json:"memory_used"`
+	MemoryTotal    uint64  `json:"memory_total"`
+	SwapUsed       uint64  `json:"swap_used"`
+	SwapTotal      uint64  `json:"swap_total"`
+	DiskUsed       uint64  `json:"disk_used"`
+	DiskTotal      uint64  `json:"disk_total"`
+	DiskReadBytes  uint64  `json:"disk_read_bytes"`
+	DiskWriteBytes uint64  `json:"disk_write_bytes"`
+	DiskReadRate   float64 `json:"disk_read_rate"`
+	DiskWriteRate  float64 `json:"disk_write_rate"`
+	NetRXBytes     uint64  `json:"net_rx_bytes"`
+	NetTXBytes     uint64  `json:"net_tx_bytes"`
+	NetRXRate      float64 `json:"net_rx_rate"`
+	NetTXRate      float64 `json:"net_tx_rate"`
+	TCP4           int     `json:"tcp4"`
+	TCP6           int     `json:"tcp6"`
+	UDP4           int     `json:"udp4"`
+	UDP6           int     `json:"udp6"`
+	UptimeSeconds  uint64  `json:"uptime_seconds"`
+	Processes      int     `json:"processes"`
 }
 
 type collector struct {
 	root     string
 	prevCPU  cpuTimes
 	prevNet  netTotals
+	prevDisk diskTotals
 	prevTime time.Time
 	hasPrev  bool
 }
 
 type cpuTimes struct{ total, idle uint64 }
 type netTotals struct{ rx, tx uint64 }
+type diskTotals struct{ read, write uint64 }
 
 func newCollector(root string) *collector {
 	if root == "" {
@@ -107,6 +113,7 @@ func (c *collector) sample(now time.Time) Sample {
 	s := Sample{TS: now.Unix()}
 	cpu := parseCPUTimes(c.path("proc", "stat"))
 	netNow := parseNetDev(c.path("proc", "net", "dev"))
+	diskNow := parseDiskStats(c.path("proc", "diskstats"))
 	if c.hasPrev {
 		if cpu.total > c.prevCPU.total {
 			total := cpu.total - c.prevCPU.total
@@ -126,9 +133,15 @@ func (c *collector) sample(now time.Time) Sample {
 			if netNow.tx >= c.prevNet.tx {
 				s.NetTXRate = float64(netNow.tx-c.prevNet.tx) / seconds
 			}
+			if diskNow.read >= c.prevDisk.read {
+				s.DiskReadRate = float64(diskNow.read-c.prevDisk.read) / seconds
+			}
+			if diskNow.write >= c.prevDisk.write {
+				s.DiskWriteRate = float64(diskNow.write-c.prevDisk.write) / seconds
+			}
 		}
 	}
-	c.prevCPU, c.prevNet, c.prevTime, c.hasPrev = cpu, netNow, now, true
+	c.prevCPU, c.prevNet, c.prevDisk, c.prevTime, c.hasPrev = cpu, netNow, diskNow, now, true
 	s.Load1, s.Load5, s.Load15 = parseLoad(c.path("proc", "loadavg"))
 	mem := parseMeminfo(c.path("proc", "meminfo"))
 	s.MemoryTotal = mem["MemTotal"]
@@ -146,6 +159,7 @@ func (c *collector) sample(now time.Time) Sample {
 	}
 	s.DiskUsed, s.DiskTotal = diskUsage(c.root)
 	s.NetRXBytes, s.NetTXBytes = netNow.rx, netNow.tx
+	s.DiskReadBytes, s.DiskWriteBytes = diskNow.read, diskNow.write
 	s.TCP4 = countLines(c.path("proc", "net", "tcp"))
 	s.TCP6 = countLines(c.path("proc", "net", "tcp6"))
 	s.UDP4 = countLines(c.path("proc", "net", "udp"))
@@ -382,4 +396,35 @@ func minUint64(a, b uint64) uint64 {
 		return a
 	}
 	return b
+}
+
+func parseDiskStats(path string) diskTotals {
+	f, err := os.Open(path)
+	if err != nil {
+		return diskTotals{}
+	}
+	defer f.Close()
+	var out diskTotals
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 14 {
+			continue
+		}
+		name := fields[2]
+		if strings.HasPrefix(name, "loop") || strings.HasPrefix(name, "ram") {
+			continue
+		}
+		// Skip partitions when the whole-disk entry is also present is hard to
+		// know portably; count only common whole-disk names.
+		whole := strings.HasPrefix(name, "sd") && len(name) == 3 || strings.HasPrefix(name, "vd") && len(name) == 3 || strings.HasPrefix(name, "xvd") && len(name) == 4 || strings.HasPrefix(name, "nvme") && strings.Contains(name, "n") && !strings.Contains(name, "p") || strings.HasPrefix(name, "mmcblk") && !strings.Contains(name, "p")
+		if !whole {
+			continue
+		}
+		readSectors, _ := strconv.ParseUint(fields[5], 10, 64)
+		writeSectors, _ := strconv.ParseUint(fields[9], 10, 64)
+		out.read += readSectors * 512
+		out.write += writeSectors * 512
+	}
+	return out
 }
