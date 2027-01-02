@@ -65,8 +65,8 @@ func (g *genOut) assembleServerConfig() error {
 	if len(exp) > 0 {
 		root = append(root, jPair{"experimental", exp})
 	}
-	if !lintConfigSemantics(root, false) {
-		return fmt.Errorf("服务端配置语义 lint 失败（重复 tag 或 detour 引用非法）")
+	if reason := lintConfigSemantics(root, false); reason != "" {
+		return fmt.Errorf("服务端配置语义 lint 失败：%s", reason)
 	}
 	return writeFileAtomicSys(filepath.Join(g.dir, "config.json"), marshalOrdered(root), 0o600)
 }
@@ -248,7 +248,7 @@ func parseValidTemplate(data []byte) jObj {
 	if !hasOutbound || !hasNode {
 		return nil
 	}
-	if !lintConfigSemantics(obj, true) {
+	if lintConfigSemantics(obj, true) != "" {
 		return nil
 	}
 	return obj
@@ -261,7 +261,25 @@ func parseValidTemplate(data []byte) jObj {
 // 指向待注入节点（tag=节点名-协议后缀，合并后精确复检）；
 // http_clients/dns 等集合 tag 与 outbound 同名合法（不同命名空间，
 // 内嵌模板 http_clients "Manual" 即与 selector 同名），只查集合内。
-func lintConfigSemantics(obj jObj, template bool) bool {
+type lintFail struct{ reason string }
+
+// lintConfigSemantics 返回失败原因（空串=通过）：排查模板不用
+// 二分。内部闭包以 lintFail panic 短路，入口 recover 转原因；
+// 非 lintFail panic 原样上抛。
+func lintConfigSemantics(obj jObj, template bool) (reason string) {
+	defer func() {
+		if r := recover(); r != nil {
+			if f, ok := r.(lintFail); ok {
+				reason = f.reason
+				return
+			}
+			panic(r)
+		}
+	}()
+	fail := func(format string, args ...any) {
+		panic(lintFail{fmt.Sprintf(format, args...)})
+	}
+	_ = fail
 	arrOf := func(o jObj, key string) ([]any, bool) {
 		v, ok := o.get(key)
 		if !ok {
@@ -277,11 +295,11 @@ func lintConfigSemantics(obj jObj, template bool) bool {
 				if template && s == "<OUTBOUND_REPLACE>" {
 					continue
 				}
-				return false
+				fail("配置语义非法（引用/结构）")
 			}
 			o, ok := e.(jObj)
 			if !ok {
-				return false
+				fail("配置语义非法（引用/结构）")
 			}
 			tag, _ := o.get("tag")
 			name, _ := tag.(string)
@@ -289,12 +307,12 @@ func lintConfigSemantics(obj jObj, template bool) bool {
 				continue // 无 tag 条目不参与引用/去重
 			}
 			if seen[name] {
-				return false
+				fail("tag 重复：%s", name)
 			}
 			seen[name] = true
 			if isTarget {
 				if d, ok := o.get("detour"); ok && d == name {
-					return false // 自引用 detour
+					fail("tag 重复：%s", name) // 自引用 detour
 				}
 				targets[name] = o
 			}
@@ -305,7 +323,7 @@ func lintConfigSemantics(obj jObj, template bool) bool {
 	for _, key := range []string{"outbounds", "endpoints"} {
 		arr, ok := arrOf(obj, key)
 		if !ok || !collect(arr, targetSeen, true) {
-			return false
+			fail("集合条目非法或 tag 重复")
 		}
 	}
 	inboundTags, httpTags, dnsTags := map[string]bool{}, map[string]bool{}, map[string]bool{}
@@ -315,7 +333,7 @@ func lintConfigSemantics(obj jObj, template bool) bool {
 	}{{"inbounds", inboundTags}, {"http_clients", httpTags}} {
 		arr, ok := arrOf(obj, kv.key)
 		if !ok || !collect(arr, kv.seen, false) {
-			return false
+			fail("集合条目非法或 tag 重复")
 		}
 	}
 	var dnsObj jObj
@@ -323,7 +341,7 @@ func lintConfigSemantics(obj jObj, template bool) bool {
 		if dnsObj, ok = dns.(jObj); ok {
 			arr, ok := arrOf(dnsObj, "servers")
 			if !ok || !collect(arr, dnsTags, false) {
-				return false
+				fail("集合条目非法或 tag 重复")
 			}
 		}
 	}
@@ -333,13 +351,13 @@ func lintConfigSemantics(obj jObj, template bool) bool {
 		if routeObj, ok = route.(jObj); ok {
 			arr, ok := arrOf(routeObj, "rule_set")
 			if !ok {
-				return false
+				fail("集合字段不是数组")
 			}
 			seen := ruleSetTags
 			for _, e := range arr {
 				o, ok := e.(jObj)
 				if !ok {
-					return false
+					fail("配置语义非法（引用/结构）")
 				}
 				tag, _ := o.get("tag")
 				var names []string
@@ -350,14 +368,14 @@ func lintConfigSemantics(obj jObj, template bool) bool {
 					for _, v := range t {
 						s, ok := v.(string)
 						if !ok {
-							return false
+							fail("配置语义非法（引用/结构）")
 						}
 						names = append(names, s)
 					}
 				}
 				for _, name := range names {
 					if name == "" || seen[name] {
-						return false
+						fail("tag 重复：%s", name)
 					}
 					seen[name] = true
 				}
@@ -383,12 +401,12 @@ func lintConfigSemantics(obj jObj, template bool) bool {
 	// route.final/dns.final/dns 规则 server：命名空间不同，单独查
 	if routeObj != nil {
 		if fin, ok := routeObj.get("final"); ok && !targetRef(fin, false) {
-			return false
+			fail("route.final 引用不存在的 tag：%v", fin)
 		}
 	}
 	if dnsObj != nil {
 		if fin, ok := dnsObj.get("final"); ok && !tagRef(fin, dnsTags) {
-			return false
+			fail("dns.final 引用不存在的 DNS server：%v", fin)
 		}
 		var dnsRules func(v any) bool
 		dnsRules = func(v any) bool {
@@ -396,78 +414,85 @@ func lintConfigSemantics(obj jObj, template bool) bool {
 			case []any:
 				for _, e := range t {
 					if !dnsRules(e) {
-						return false
+						fail("配置语义非法（引用/结构）")
 					}
 				}
 			case jObj:
 				if srv, ok := t.get("server"); ok && !tagRef(srv, dnsTags) {
-					return false
+					fail("DNS 规则 server 引用不存在：%v", srv)
 				}
 				if sub, ok := t.get("rules"); ok && !dnsRules(sub) {
-					return false
+					fail("DNS 规则结构非法")
 				}
 			}
 			return true
 		}
 		if rules, ok := dnsObj.get("rules"); ok && !dnsRules(rules) {
-			return false
+			fail("配置语义非法（引用/结构）")
 		}
 	}
 	var walk func(v any) bool
 	walk = func(v any) bool {
 		switch t := v.(type) {
 		case jObj:
+			for i := range t { // 构造侧重复键（parse 侧已拒）：lint 与客户端看到的须是同一份
+				for j := i + 1; j < len(t); j++ {
+					if t[i].k == t[j].k {
+						fail("对象重复键 %q", t[i].k)
+					}
+				}
+			}
 			typ, _ := t.get("type")
 			for _, p := range t {
 				switch p.k {
 				case "detour", "download_detour":
 					s, ok := p.v.(string)
 					if !ok || s == "" {
-						return false
+						fail("detour 值非法（须非空字符串）")
 					}
 					tgt, ok := targets[s]
 					if !ok {
 						if template && isNodeTagCandidate(s) {
 							continue
 						}
-						return false
+						fail("detour 引用不存在的 tag：%s", s)
 					}
 					if typ, _ := tgt.get("type"); typ == "direct" && len(tgt) <= 2 {
-						return false // detour 到空 direct：启动 FATAL
+						fail("detour 指向空 direct 出站：%s", s) // detour 到空 direct：启动 FATAL
 					}
 					continue
 				case "outbound":
 					if !targetRef(p.v, false) {
-						return false
+						fail("%s 引用不存在的 tag：%v", p.k, p.v)
 					}
 				case "outbounds":
 					if typ == "selector" || typ == "urltest" {
 						arr, ok := p.v.([]any)
 						if !ok {
-							return false
+							fail("配置语义非法（引用/结构）")
 						}
 						for _, e := range arr {
 							if !targetRef(e, true) {
-								return false
+								fail("selector/urltest 成员引用不存在：%v", e)
 							}
 						}
 					}
 				case "default":
 					if typ == "selector" && !targetRef(p.v, false) {
-						return false
+						fail("%s 引用不存在的 tag：%v", p.k, p.v)
 					}
 				case "domain_resolver", "default_domain_resolver":
 					if o, ok := p.v.(jObj); ok { // 对象形 {server: tag}
 						srv, _ := o.get("server")
 						if !tagRef(srv, dnsTags) {
-							return false
+							fail("DNS 规则 server 引用不存在：%v", srv)
 						}
 					} else if !tagRef(p.v, dnsTags) {
-						return false
+						fail("%s 引用不存在的 DNS server：%v", p.k, p.v)
 					}
 				case "default_http_client":
 					if !tagRef(p.v, httpTags) {
-						return false
+						fail("default_http_client 引用不存在：%v", p.v)
 					}
 				case "rule_set":
 					// 规则里的引用是字符串/字符串数组；route 顶层
@@ -475,7 +500,7 @@ func lintConfigSemantics(obj jObj, template bool) bool {
 					switch rv := p.v.(type) {
 					case string:
 						if !ruleSetTags[rv] {
-							return false
+							fail("rule_set 引用不存在：%s", rv)
 						}
 					case []any:
 						for _, e := range rv {
@@ -483,40 +508,43 @@ func lintConfigSemantics(obj jObj, template bool) bool {
 								continue
 							}
 							if !tagRef(e, ruleSetTags) {
-								return false
+								fail("rule_set 引用不存在：%v", e)
 							}
 						}
 					default:
-						return false
+						fail("配置语义非法（引用/结构）")
 					}
 				case "inbound":
 					switch rv := p.v.(type) {
 					case string:
 						if !inboundTags[rv] {
-							return false
+							fail("inbound 引用不存在：%s", rv)
 						}
 					case []any:
 						for _, e := range rv {
 							if !tagRef(e, inboundTags) {
-								return false
+								fail("inbound 引用不存在：%v", e)
 							}
 						}
 					}
 				}
 				if !walk(p.v) {
-					return false
+					fail("配置语义非法（引用/结构）")
 				}
 			}
 		case []any:
 			for _, e := range t {
 				if !walk(e) {
-					return false
+					fail("配置语义非法（引用/结构）")
 				}
 			}
 		}
 		return true
 	}
-	return walk(obj)
+	if !walk(obj) {
+		fail("配置语义非法（引用/结构）")
+	}
+	return ""
 }
 
 // isNodeTagCandidate 模板 detour 指向待注入节点 tag 的形态
@@ -682,8 +710,8 @@ func (g *genOut) mergeClientConfig() error {
 	}
 	// 合并后精确复检：模板 tag 与注入节点同名、detour 指向
 	// 不存在的节点 tag 都在此拦下，不分发启动即 FATAL 的配置。
-	if !lintConfigSemantics(obj, false) {
-		return fmt.Errorf("客户端配置语义 lint 失败（重复 tag 或 detour 引用不存在）")
+	if reason := lintConfigSemantics(obj, false); reason != "" {
+		return fmt.Errorf("客户端配置语义 lint 失败：%s", reason)
 	}
 	return writeFileAtomicSys(filepath.Join(g.dir, "sing-box.json"), marshalOrdered(obj), 0o600)
 }
@@ -827,6 +855,13 @@ func writeOrdered(b *strings.Builder, v any, depth int) {
 	ind1 := strings.Repeat("  ", depth+1)
 	switch t := v.(type) {
 	case jObj:
+		for i := range t { // 构造侧重复键 fail-loud，不产出 lint/客户端不一致的 JSON
+			for j := i + 1; j < len(t); j++ {
+				if t[i].k == t[j].k {
+					panic(fmt.Sprintf("marshalOrdered: 对象重复键 %q", t[i].k))
+				}
+			}
+		}
 		if len(t) == 0 {
 			b.WriteString("{}")
 			return
@@ -877,9 +912,16 @@ func writeOrdered(b *strings.Builder, v any, depth int) {
 		}
 	case nil:
 		b.WriteString("null")
+	case int:
+		b.WriteString(strconv.Itoa(t))
+	case int64:
+		b.WriteString(strconv.FormatInt(t, 10))
+	case float64:
+		b.WriteString(strconv.FormatFloat(t, 'g', -1, 64))
 	default:
-		raw, _ := json.Marshal(t)
-		b.Write(raw)
+		// 未知形态 fail-loud：旧 json.Marshal 静默降级会绕过
+		// 语义 lint（lint 看的与客户端跑的不是一份）。
+		panic(fmt.Sprintf("marshalOrdered: 未知类型 %T", v))
 	}
 }
 
@@ -922,7 +964,9 @@ func toOrderedDepth(v any, depth int) any {
 			arr[i] = e
 		}
 		return arr
-	default:
+	case string, bool, nil, int, int64, float64, json.Number, jObj:
 		return v
+	default:
+		panic(fmt.Sprintf("toOrdered: 未知类型 %T", v))
 	}
 }
