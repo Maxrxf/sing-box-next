@@ -5,10 +5,10 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -386,15 +386,15 @@ func (g *genOut) ws() error {
 // 不激进放大流量），stop 与 checkpoint 结构保持默认倾向；每台新装
 // 方案不同，避免全网同一公开分布。存量方案由 derive 读回复用，不轮换。
 
-func randInt(lo, hi int) int { // 闭区间 [lo,hi]，crypto/rand
+func randInt(lo, hi int) int { // 闭区间 [lo,hi]，crypto/rand.Int 无取模偏差
 	if hi <= lo {
 		return lo
 	}
-	var b [4]byte
-	if _, err := rand.Read(b[:]); err != nil {
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(hi-lo+1)))
+	if err != nil {
 		return (lo + hi) / 2
 	}
-	return lo + int(binary.BigEndian.Uint32(b[:])%uint32(hi-lo+1))
+	return lo + int(n.Int64())
 }
 
 // padRange 以默认 [defLo,defHi] 为中心温和扰动：边界各 ±pct%，且保证 lo<hi、
