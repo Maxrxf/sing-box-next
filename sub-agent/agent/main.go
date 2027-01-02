@@ -202,6 +202,7 @@ func runDaemon(ctx context.Context, state panelState, col *collector, client *pa
 			resp, err := client.report(reportCtx, state.Token, req)
 			cancel()
 			if err == nil {
+				firstReport = false
 				pending = pending[:0]
 				events = nil
 				failures = 0
