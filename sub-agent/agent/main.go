@@ -13,9 +13,9 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -184,7 +184,8 @@ func runDaemon(ctx context.Context, state panelState, col *collector, client *pa
 	pending := []Sample{col.sample(time.Now())}
 	events := []event{{Type: "boot", TS: time.Now().Unix()}}
 	interval := 30 * time.Second
-	var seq uint64
+	seq := uint64(time.Now().Unix())
+	firstReport := true
 	failures := 0
 	nextReport := time.Now()
 	ticker := time.NewTicker(sampleInterval)
@@ -194,7 +195,7 @@ func runDaemon(ctx context.Context, state panelState, col *collector, client *pa
 		if !time.Now().Before(nextReport) {
 			seq++
 			req := reportRequest{Seq: seq, Samples: pending, Events: events}
-			if seq == 1 {
+			if firstReport {
 				req.Static = &static
 			}
 			reportCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
