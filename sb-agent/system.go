@@ -40,11 +40,20 @@ var (
 	osReleasePath = "/etc/os-release"
 )
 
+// runCmd 的 stdio 注入缝（生产恒为进程 stdio）：包管理/check
+// 输出直达终端是交互语义，测试时换 buffer 才能断言输出且不
+// 污染测试日志。只许测试改写，生产不赋值。
+var (
+	cmdStdin  io.Reader = os.Stdin
+	cmdStdout io.Writer = os.Stdout
+	cmdStderr io.Writer = os.Stderr
+)
+
 func runCmd(name string, args ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	c := exec.CommandContext(ctx, name, args...)
-	c.Stdout, c.Stderr, c.Stdin = os.Stdout, os.Stderr, os.Stdin
+	c.Stdout, c.Stderr, c.Stdin = cmdStdout, cmdStderr, cmdStdin
 	c.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
 	c.WaitDelay = 5 * time.Second
 	return c.Run()
@@ -977,7 +986,7 @@ func (a *app) ensureCert() (string, string) {
 			a.certFatal("证书落盘失败", err)
 		}
 		syncDir(filepath.Dir(cert))
-		fmt.Fprintf(a.errOut, "%s[INFO] 已生成自签证书 %s（CN=%s，客户端需 allow insecure / 跳过验证）%s\n", blue, cert, sni, nc)
+		fmt.Fprintf(a.errW(), "%s[INFO] 已生成自签证书 %s（CN=%s，客户端需 allow insecure / 跳过验证）%s\n", blue, cert, sni, nc)
 	}
 	// 存量证书也做最终配对校验，不配对不放行
 	if _, err := tls.LoadX509KeyPair(cert, key); err != nil {
@@ -1056,7 +1065,7 @@ func ensureCert200At(p paths, sni string, errOut io.Writer) (string, error) {
 }
 
 func (a *app) ensureCert200() string {
-	cert200, err := ensureCert200At(a.paths, a.sni, a.errOut)
+	cert200, err := ensureCert200At(a.paths, a.sni, a.errW())
 	if err != nil {
 		if ce, ok := err.(*certError); ok {
 			a.certFatal(ce.what, ce.err)
