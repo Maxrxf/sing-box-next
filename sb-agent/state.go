@@ -64,6 +64,7 @@ func (a *app) resetLastArgState() {
 	a.genBackup, a.genSnaps = "", nil // 新一轮 load=上次 generate 已结算，释放回滚快照
 	a.nodeManual, a.nodeForceAuto, a.warpForce, a.cliPortsSet = false, false, false, false
 	a.serverIPOver = fresh.serverIPOver
+	a.ports = fresh.ports // 菜单残留端口清回 PORTS env/默认，CLI --ports 在 load 后应用
 	a.protocols, a.savedProtocols = defaultProtocols(), ""
 	a.portMapCanon, a.portMapAligned, a.loadedPortMap = false, "", ""
 	a.argoEnabled, a.argoTunnel, a.subscribeEnabled = false, false, false
@@ -82,7 +83,8 @@ func (a *app) clearDerivedState() {
 			d.set(a, d.get(fresh))
 		}
 	}
-	a.protocols, a.savedProtocols, a.ports = defaultProtocols(), "", ""
+	a.protocols, a.savedProtocols = defaultProtocols(), ""
+	a.ports = fresh.ports // PORTS env（第 4 通道）：无 config 首装生效，有 config 时 derive 覆盖
 }
 
 // enforceRealmIDNotUUID realm_id 等于节点 UUID 时强制轮换为独立随机：
