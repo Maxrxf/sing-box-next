@@ -1061,8 +1061,23 @@ func (a *app) parseArgs(args []string) (string, string) {
 	}
 	strFlagDefs := strFlags()
 	boolFlagDefs := boolFlags()
+	// setting flag 只在 install/generate-config/fast 生效；其余命令
+	// （sb -d/-r/菜单/update-agent 等）随后 loadLastArgs/derive 会
+	// 覆盖回去，静默吞掉比报错更误导——明确拒绝并指路。
+	settingCmd := cmd == "install" || cmd == "generate-config" || cmd == "fast"
 	for i := 0; i < len(rest); i++ {
 		arg := rest[i]
+		if !settingCmd && arg != "--full" && arg != "-h" && arg != "--help" && arg != "--cdn-list" {
+			if _, ok := strFlagDefs[arg]; ok {
+				a.fatalf("改参数用 sb -d 对应项，或 install/generate-config 带此参数重跑", "%s 只对 install/generate-config 生效，%s 命令不接受，已中止，未改动任何配置", arg, cmd)
+			}
+			if _, ok := boolFlagDefs[arg]; ok {
+				a.fatalf("改参数用 sb -d 对应项，或 install/generate-config 带此参数重跑", "%s 只对 install/generate-config 生效，%s 命令不接受，已中止，未改动任何配置", arg, cmd)
+			}
+			if slices.Contains(specialFlags, arg) {
+				a.fatalf("改参数用 sb -d 对应项，或 install/generate-config 带此参数重跑", "%s 只对 install/generate-config 生效，%s 命令不接受，已中止，未改动任何配置", arg, cmd)
+			}
+		}
 		if d, ok := strFlagDefs[arg]; ok {
 			d.set(a, need(arg, i))
 			i++
