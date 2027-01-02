@@ -840,8 +840,24 @@ func randUUID() string {
 
 // 命令行参数：usage 文案、flag 表与 parseArgs 解析。
 
+// printUsage 散文说明手写保可读性，机械清单（协议字母、
+// 全部 flag）从 protoDefs/settingDefs/specialFlags 派生：新增
+// 协议/设置自动进 usage，不再靠人记得同步（守卫测试断言
+// 每个 flag 与协议字母都在输出里）。
 func (a *app) printUsage() {
-	fmt.Fprintf(a.out, `sing-box 安装脚本 %s（7 协议）
+	letters := make([]string, 0, len(protoDefs)+1)
+	letters = append(letters, "a=全选")
+	for _, d := range protoDefs {
+		letters = append(letters, d.letter+"="+d.name)
+	}
+	flags := make([]string, 0, len(settingDefs)+len(specialFlags))
+	for _, d := range settingDefs {
+		if d.flag != "" {
+			flags = append(flags, d.flag)
+		}
+	}
+	flags = append(flags, specialFlags...)
+	fmt.Fprintf(a.outW(), `sing-box 安装脚本 %s（%d 协议）
 用法：
   bash %s                 主菜单
   bash %s -l              极速安装（全选 + CF443系端口 + Argo 默认临时隧道）
@@ -863,8 +879,10 @@ WARP 出站默认关（--warp true 或 sb -d 第 15 项开启；agent 内置注�
   二进制放脚本同目录（sb-agent 或 sb-agent-linux-amd64/arm64）、--agent-bin <路径> 或 --agent-url <URL，{arch} 占位符>；
   无二进制时订阅/统计/Argo 分流报错退出（必需组件）。临时隧道 ws 与订阅共用同一域名
 二进制下载（sing-box/cloudflared/sb-agent）GitHub 直连失败自动试镜像前缀（默认 https://gh-proxy.com/，SB_GH_MIRROR 可覆盖、设空/none/off 禁用）
-协议字母：a=全选 b=xtls-reality c=hysteria2 d=anytls-reality e=tuic f=naive g=snell h=vless-ws-tls
-`, scriptVersion, a.prog, a.prog, a.prog, a.prog, a.prog, a.configDir, a.configDir)
+协议字母：%s
+全部参数：%s
+`, scriptVersion, len(protoDefs), a.prog, a.prog, a.prog, a.prog, a.prog, a.configDir, a.configDir,
+		strings.Join(letters, " "), strings.Join(flags, " "))
 }
 
 func (a *app) setArgoTemp() { a.argo, a.argoDomain, a.argoAuth = triTrue, "", "" }
