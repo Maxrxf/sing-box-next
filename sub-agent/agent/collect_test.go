@@ -33,10 +33,11 @@ func TestCollectorParsers(t *testing.T) {
 	writeFixture(t, root, "proc/2/status", "Name: worker\n")
 	writeFixture(t, root, "sys/fs/cgroup/memory.max", "524288\n")
 	writeFixture(t, root, "sys/fs/cgroup/memory.current", "262144\n")
+	writeFixture(t, root, "sys/fs/cgroup/memory.stat", "anon 100000\ninactive_file 65536\n")
 
 	col := newCollector(root)
 	first := col.sample(time.Unix(100, 0))
-	if first.MemoryTotal != 524288 || first.MemoryUsed != 262144 {
+	if first.MemoryTotal != 524288 || first.MemoryUsed != 196608 {
 		t.Fatalf("cgroup memory = %d/%d", first.MemoryUsed, first.MemoryTotal)
 	}
 	if first.TCP4 != 2 || first.TCP6 != 1 || first.UDP4 != 0 || first.UDP6 != 3 {

@@ -146,14 +146,16 @@ func (c *collector) sample(now time.Time) Sample {
 	s.Load1, s.Load5, s.Load15 = parseLoad(c.path("proc", "loadavg"))
 	mem := parseMeminfo(c.path("proc", "meminfo"))
 	s.MemoryTotal = mem["MemTotal"]
-	if limit := cgroupMemoryLimit(c.root); limit > 0 && (s.MemoryTotal == 0 || limit < s.MemoryTotal) {
+	meminfoTotal := s.MemoryTotal
+	limit := cgroupMemoryLimit(c.root)
+	if limit > 0 && (s.MemoryTotal == 0 || limit < s.MemoryTotal) {
 		s.MemoryTotal = limit
 	}
 	// Match the usual probe口径 (Nezha/gopsutil): used = total - available.
 	// cgroup memory.current includes reclaimable page cache and overstates
 	// usage by roughly the cache size, so only use the cgroup working set
 	// when /proc/meminfo is host-wide and larger than the cgroup limit.
-	if avail := mem["MemAvailable"]; avail > 0 && avail <= s.MemoryTotal {
+	if avail := mem["MemAvailable"]; avail > 0 && avail <= s.MemoryTotal && (limit == 0 || meminfoTotal <= limit) {
 		s.MemoryUsed = s.MemoryTotal - avail
 	} else if used := cgroupMemoryWorkingSet(c.root); used > 0 && s.MemoryTotal > 0 {
 		s.MemoryUsed = minUint64(used, s.MemoryTotal)
