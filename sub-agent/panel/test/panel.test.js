@@ -158,6 +158,14 @@ test("admin routes fail closed in production without Access configuration", asyn
   assert.equal(result.body.error.code, "access_not_configured");
 });
 
+test("admin token provides the simple deployment login", async () => {
+  const env = makeEnv({ ENVIRONMENT: "production", ADMIN_DEV_BYPASS: "false", ADMIN_TOKEN: "test-admin-token" });
+  const denied = await call(env, "/api/admin/nodes");
+  assert.equal(denied.status, 401);
+  const allowed = await call(env, "/api/admin/nodes", { headers: { "x-admin-token": "test-admin-token" } });
+  assert.equal(allowed.status, 200);
+});
+
 test("enrollment code is hashed, single-use, and variant-bound", async () => {
   const env = makeEnv();
   const created = await call(env, "/api/admin/nodes", post({

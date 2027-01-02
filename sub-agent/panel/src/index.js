@@ -185,10 +185,16 @@ async function verifyAccessJWT(request, env) {
   if (env.ENVIRONMENT === "development" && env.ADMIN_DEV_BYPASS === "true") {
     return { email: "dev@localhost", dev_bypass: true };
   }
+  const adminToken = String(env.ADMIN_TOKEN || "");
+  const suppliedToken = request.headers.get("x-admin-token") || "";
+  if (adminToken && suppliedToken && timingSafeEqual(adminToken, suppliedToken)) {
+    return { email: "admin-token", admin_token: true };
+  }
   const teamDomain = String(env.ACCESS_TEAM_DOMAIN || "").replace(/\/$/, "");
   const audience = String(env.ACCESS_AUD || "");
   if (!teamDomain || !audience) {
-    throw new HttpError(503, "Cloudflare Access is not configured for admin routes", "access_not_configured");
+    if (adminToken) throw new HttpError(401, "admin token required", "admin_token_required");
+    throw new HttpError(503, "admin authentication is not configured", "access_not_configured");
   }
   const token = request.headers.get("cf-access-jwt-assertion");
   if (!token) throw new HttpError(401, "Cloudflare Access authentication required", "access_required");

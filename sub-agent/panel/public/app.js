@@ -15,12 +15,24 @@ function showError(message = "") {
   $("#error").textContent = message;
 }
 
-async function api(path, options = {}) {
+async function api(path, options = {}, retried = false) {
+  const token = sessionStorage.getItem("sub-agent-admin-token") || "";
   const response = await fetch(path, {
     ...options,
-    headers: { "content-type": "application/json", ...(options.headers || {}) },
+    headers: {
+      "content-type": "application/json",
+      ...(token ? { "x-admin-token": token } : {}),
+      ...(options.headers || {}),
+    },
   });
   const body = await response.json().catch(() => ({}));
+  if (response.status === 401 && !retried) {
+    const supplied = window.prompt("请输入面板管理员令牌");
+    if (supplied) {
+      sessionStorage.setItem("sub-agent-admin-token", supplied.trim());
+      return api(path, options, true);
+    }
+  }
   if (!response.ok) throw new Error(body?.error?.message || `请求失败：${response.status}`);
   return body;
 }

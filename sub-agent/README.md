@@ -70,25 +70,15 @@ npx wrangler dev
 
 ## Workers 部署
 
-部署前完成以下步骤：
-
-1. 创建 D1 数据库，把 `database_id` 填入 `panel/wrangler.toml`，替换 `REPLACE_WITH_D1_DATABASE_ID`。
-2. 执行远程 D1 migration。
-3. 在部署时绑定面板域名；不要在开发期把域名写死进代码。
-4. 为面板域名和 `/api/admin/*` 配置 Cloudflare Access 应用，只允许 Henderson 的账号。
-5. 把 Access team domain 与 AUD 配置为 Worker 变量 `ACCESS_TEAM_DOMAIN`、`ACCESS_AUD`。AUD 不是登录密码，但仍按部署配置管理，不写进前端。
-6. 确认 `workers_dev = false`、`preview_urls = false`，避免未被 Access 覆盖的入口绕过面板域名。
-7. `/api/v1/enroll` 与 `/api/v1/report` 不放进 Access 登录策略，分别用一次性注册码和节点 Bearer token 鉴权。
-8. 部署 Worker 后，在面板添加节点并复制安装命令。
-
-示例命令：
+最简部署只需要一条命令。脚本会自动登录 Cloudflare、创建或查找 D1、写入 database_id、执行远程 migration、生成管理员令牌并部署到 `workers.dev`：
 
 ```bash
-cd sub-agent/panel
-npx wrangler d1 create sub-agent-panel
-npx wrangler d1 migrations apply sub-agent-panel --remote
-npx wrangler deploy
+./sub-agent/deploy-panel.sh
 ```
+
+首次打开面板时粘贴 `sub-agent/panel/.admin-token` 中的令牌。自定义域名不是前置条件，以后在 Cloudflare Workers 设置里绑定即可；正式注册节点前再确定稳定域名。
+
+Cloudflare Access 是可选的加强方式，不是第一期部署前置条件。配置 Access 后，面板同时接受 Access JWT 和管理员令牌；`/api/v1/enroll` 与 `/api/v1/report` 始终分别使用一次性注册码和节点 Bearer token，不放进 Access 登录策略。
 
 第一期 dev 二进制尚未作为正式 Release 资产发布。安装 bootstrap 需要可下载的对应变体二进制地址和可选 SHA256；正式发布前不要把 dev 安装命令当作生产安装入口。注册码 15 分钟过期、只能使用一次，面板和 D1 只保存哈希；节点 token 同样只保存哈希。
 
