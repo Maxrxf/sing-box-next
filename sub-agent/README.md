@@ -70,7 +70,9 @@ npx wrangler dev
 
 ## Workers 部署
 
-最简部署只需要一条命令。脚本会自动登录 Cloudflare、创建或查找 D1、写入 database_id、执行远程 migration、生成管理员令牌并部署到 `workers.dev`：
+测试阶段也可以完全在 Cloudflare 控制台手动部署：下载 `panel/dashboard/worker.js` 并粘贴到 Worker，再按 `panel/dashboard/README.md` 创建 D1、执行 `schema.sql`、添加 `DB`/`NODE_STATE` 绑定和 `ADMIN_TOKEN`。前端已经内嵌在单个 `worker.js` 里，不需要单独上传静态文件。
+
+命令行最简部署只需要一条命令。脚本会自动登录 Cloudflare、创建或查找 D1、写入 database_id、执行远程 migration、生成管理员令牌并部署到 `workers.dev`：
 
 ```bash
 ./sub-agent/deploy-panel.sh
