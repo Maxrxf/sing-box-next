@@ -65,13 +65,26 @@ jobs:
           CGO_ENABLED: "1"
         run: go test -race -tags nethttpomithttp2 -gcflags=-l -count=1 .
 
-      - name: fuzz 短跑（每目标 30s）
+      # 自动枚举全部 Fuzz 目标逐个短跑：新增目标自动纳入，
+      # 不靠硬编码清单（曾漏跑新目标的风险）；枚举为空 fail-closed，
+      # 防目标改名/删除后静默跳过整步。
+      - name: fuzz 短跑（自动枚举，每目标 30s）
         working-directory: sb-agent
         env:
           CGO_ENABLED: "0"
         run: |
-          go test -tags nethttpomithttp2 -gcflags=-l -run '^$' -fuzz '^FuzzVArgoJSON$' -fuzztime=30s .
-          go test -tags nethttpomithttp2 -gcflags=-l -run '^$' -fuzz '^FuzzConfigDirSafe$' -fuzztime=30s .
+          targets=$(go test -tags nethttpomithttp2 -gcflags=-l -list '^Fuzz' . | grep '^Fuzz' || true)
+          if [ -z "$targets" ]; then
+            echo "::error::未枚举到任何 Fuzz 目标，检查 sb-agent/*_test.go 的 Fuzz* 函数"
+            exit 1
+          fi
+          echo "Fuzz 目标："
+          echo "$targets"
+          for target in $targets; do
+            echo "::group::fuzz $target（30s）"
+            go test -tags nethttpomithttp2 -gcflags=-l -run '^$' -fuzz "^${target}$" -fuzztime=30s .
+            echo "::endgroup::"
+          done
 
       - name: staticcheck
         working-directory: sb-agent
@@ -122,6 +135,24 @@ jobs:
           case "$got" in
             *"sb-agent $AGENT_VER"*) ;;
             *) echo "::error::产物版本不符：期望 sb-agent $AGENT_VER，实际 $got"; exit 1 ;;
+          esac
+
+      # arm64 产物此前只构建不执行：qemu-user 模拟跑 --version，
+      # 抓架构/指令集/静态链接类问题（纯 run 步骤，不引新 action；
+      # 显式 qemu 调用不依赖 runner 的 binfmt 注册是否可用）。
+      - name: 冒烟 arm64 --version（qemu-user）
+        run: |
+          if ! command -v qemu-aarch64-static >/dev/null 2>&1 && ! command -v qemu-aarch64 >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq qemu-user-static
+          fi
+          qemu=$(command -v qemu-aarch64-static || command -v qemu-aarch64)
+          echo "qemu: $qemu"
+          got=$("$qemu" ./sb-agent-linux-arm64 --version)
+          echo "$got"
+          case "$got" in
+            *"sb-agent $AGENT_VER"*) ;;
+            *) echo "::error::arm64 产物版本不符：期望 sb-agent $AGENT_VER，实际 $got"; exit 1 ;;
           esac
 
   release:
