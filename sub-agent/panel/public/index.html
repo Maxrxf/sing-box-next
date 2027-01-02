@@ -26,6 +26,41 @@
     </section>
 
     <section class="card">
+      <div class="section-title">
+        <h2>服务监控</h2>
+        <span id="monitors-updated"></span>
+      </div>
+      <div id="monitors" class="monitors"></div>
+      <p id="monitors-empty" class="muted" hidden>还没有服务监控。在下方新建，由所选执行节点周期探测。</p>
+      <form id="monitor-form">
+        <div class="monitor-form-grid">
+          <label>名称 <input name="name" required maxlength="80" placeholder="例如 面板域名"></label>
+          <label>类型
+            <select name="kind">
+              <option value="tcp">TCP</option>
+              <option value="http">HTTP</option>
+              <option value="dns">DNS</option>
+              <option value="icmp">ICMP</option>
+            </select>
+          </label>
+          <label>目标 <input name="target" required maxlength="253" placeholder="example.com 或 https://example.com/"></label>
+          <label>端口 <input name="port" type="number" min="1" max="65535" placeholder="443"></label>
+          <label>地址族
+            <select name="family">
+              <option value="auto">双栈</option>
+              <option value="v4">IPv4</option>
+              <option value="v6">IPv6</option>
+            </select>
+          </label>
+          <label>间隔（秒） <input name="interval_seconds" type="number" min="30" max="3600" value="60"></label>
+          <label>失败阈值 <input name="failure_threshold" type="number" min="1" max="20" value="3"></label>
+          <label>执行节点 <select name="executor_node_id" id="monitor-executor" required></select></label>
+        </div>
+        <button type="submit">新建监控</button>
+      </form>
+    </section>
+
+    <section class="card">
       <h2>添加节点</h2>
       <form id="create-form">
         <label>名称 <input name="name" required maxlength="80" placeholder="例如 hk-1"></label>

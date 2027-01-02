@@ -14,7 +14,8 @@ const ENROLL_TTL_MS = 15 * 60 * 1000;
 const VIEW_TTL_MS = 15 * 1000;
 const MAX_BODY_BYTES = 64 * 1024;
 const COMMAND_TTL_MS = 10 * 60 * 1000;
-const PROBE_KINDS = ["tcp", "http", "dns"];
+const PROBE_KINDS = ["tcp", "http", "dns", "icmp"];
+const MONITOR_RESULT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 let quotaCache = null;
 let accessKeysCache = null;
@@ -362,7 +363,7 @@ async function createEnrollCode(env, nodeId) {
 
 function normalizeProbePayload(input = {}) {
   const kind = cleanString(input.kind, "kind", 20, true);
-  if (!PROBE_KINDS.includes(kind)) throw new HttpError(400, "kind must be tcp, http or dns");
+  if (!PROBE_KINDS.includes(kind)) throw new HttpError(400, "kind must be tcp, http, dns or icmp");
   const target = cleanString(input.target, "target", 253, true);
   const family = input.family === undefined ? "auto" : cleanString(input.family, "family", 10, true);
   if (!["auto", "v4", "v6"].includes(family)) throw new HttpError(400, "family must be auto, v4 or v6");
@@ -495,6 +496,223 @@ async function pendingCommandsForReport(env, nodeId) {
   }));
 }
 
+
+function clampInt(value, field, fallback, min, max) {
+  if (value === undefined) return fallback;
+  const number = Number(value);
+  if (!Number.isFinite(number)) throw new HttpError(400, `${field} must be a number`);
+  return Math.round(Math.min(max, Math.max(min, number)));
+}
+
+function cleanMaintenanceUntil(value) {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value !== "string" || Number.isNaN(Date.parse(value))) {
+    throw new HttpError(400, "maintenance_until must be an ISO 8601 timestamp or null");
+  }
+  return new Date(value).toISOString();
+}
+
+function normalizeMonitorInput(input = {}, existing = null) {
+  const merged = existing ? {
+    name: existing.name, kind: existing.kind, target: existing.target,
+    port: existing.port ?? undefined, family: existing.family,
+    interval_seconds: existing.interval_seconds, timeout_ms: existing.timeout_ms,
+    failure_threshold: existing.failure_threshold,
+    executor_node_id: existing.executor_node_id,
+    enabled: Boolean(existing.enabled),
+    maintenance_until: existing.maintenance_until,
+    ...input,
+  } : input;
+  const probe = normalizeProbePayload(merged);
+  return {
+    name: cleanString(merged.name, "name", 80, true),
+    kind: probe.kind,
+    target: probe.target,
+    port: probe.port ?? null,
+    family: probe.family,
+    interval_seconds: clampInt(merged.interval_seconds, "interval_seconds", 60, 30, 3600),
+    timeout_ms: probe.timeout_ms,
+    failure_threshold: clampInt(merged.failure_threshold, "failure_threshold", 3, 1, 20),
+    executor_node_id: cleanString(merged.executor_node_id, "executor_node_id", 80, true),
+    enabled: cleanBool(merged.enabled, "enabled", true),
+    maintenance_until: cleanMaintenanceUntil(merged.maintenance_until),
+  };
+}
+
+function monitorView(row) {
+  const maintenance = Boolean(row.maintenance_until && Date.parse(row.maintenance_until) > Date.now());
+  const total = Number(row.total_checks || 0);
+  const failures = Number(row.total_failures || 0);
+  return {
+    id: row.id,
+    name: row.name,
+    kind: row.kind,
+    target: row.target,
+    port: row.port,
+    family: row.family,
+    interval_seconds: row.interval_seconds,
+    timeout_ms: row.timeout_ms,
+    failure_threshold: row.failure_threshold,
+    executor_node_id: row.executor_node_id,
+    enabled: Boolean(row.enabled),
+    maintenance_until: row.maintenance_until,
+    status: maintenance ? "maintenance" : row.status,
+    consecutive_failures: row.consecutive_failures,
+    last_checked_at: row.last_checked_at,
+    last_latency_ms: row.last_latency_ms,
+    last_error: row.last_error,
+    total_checks: total,
+    total_failures: failures,
+    availability_percent: total > 0 ? Math.round((total - failures) * 10000 / total) / 100 : null,
+    last_status_change_at: row.last_status_change_at,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+async function getMonitorRow(env, id) {
+  return env.DB.prepare("SELECT * FROM service_monitors WHERE id = ?").bind(id).first();
+}
+
+async function handleListMonitors(env) {
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM service_monitors ORDER BY created_at ASC",
+  ).all();
+  return json({ monitors: results.map(monitorView) });
+}
+
+async function handleCreateMonitor(request, env) {
+  const body = await readJSON(request);
+  const input = normalizeMonitorInput(body);
+  const executor = await getNodeRow(env, input.executor_node_id);
+  if (!executor) throw new HttpError(400, "executor node not found", "executor_not_found");
+  const now = new Date().toISOString();
+  const row = {
+    id: crypto.randomUUID(), ...input, enabled: input.enabled ? 1 : 0,
+    status: "unknown", consecutive_failures: 0, last_checked_at: null,
+    last_latency_ms: null, last_error: null, total_checks: 0, total_failures: 0,
+    last_status_change_at: null, created_at: now, updated_at: now,
+  };
+  await env.DB.prepare(
+    `INSERT INTO service_monitors
+      (id, name, kind, target, port, family, interval_seconds, timeout_ms,
+       failure_threshold, executor_node_id, enabled, maintenance_until, status,
+       consecutive_failures, last_checked_at, last_latency_ms, last_error,
+       total_checks, total_failures, last_status_change_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(row.id, row.name, row.kind, row.target, row.port, row.family,
+    row.interval_seconds, row.timeout_ms, row.failure_threshold,
+    row.executor_node_id, row.enabled, row.maintenance_until, row.status,
+    row.consecutive_failures, row.last_checked_at, row.last_latency_ms,
+    row.last_error, row.total_checks, row.total_failures,
+    row.last_status_change_at, row.created_at, row.updated_at).run();
+  return json({ monitor: monitorView(row) }, 201);
+}
+
+async function handlePatchMonitor(request, env, id) {
+  const row = await getMonitorRow(env, id);
+  if (!row) throw new HttpError(404, "monitor not found", "monitor_not_found");
+  const body = await readJSON(request);
+  const input = normalizeMonitorInput(body, row);
+  const executor = await getNodeRow(env, input.executor_node_id);
+  if (!executor) throw new HttpError(400, "executor node not found", "executor_not_found");
+  const now = new Date().toISOString();
+  await env.DB.prepare(
+    `UPDATE service_monitors SET name = ?, kind = ?, target = ?, port = ?,
+       family = ?, interval_seconds = ?, timeout_ms = ?, failure_threshold = ?,
+       executor_node_id = ?, enabled = ?, maintenance_until = ?, updated_at = ?
+     WHERE id = ?`,
+  ).bind(input.name, input.kind, input.target, input.port, input.family,
+    input.interval_seconds, input.timeout_ms, input.failure_threshold,
+    input.executor_node_id, input.enabled ? 1 : 0, input.maintenance_until,
+    now, id).run();
+  return json({ monitor: monitorView(await getMonitorRow(env, id)) });
+}
+
+async function handleDeleteMonitor(env, id) {
+  const row = await getMonitorRow(env, id);
+  if (!row) throw new HttpError(404, "monitor not found", "monitor_not_found");
+  await env.DB.prepare("DELETE FROM service_results WHERE monitor_id = ?").bind(id).run();
+  await env.DB.prepare("DELETE FROM service_monitors WHERE id = ?").bind(id).run();
+  return json({ ok: true });
+}
+
+async function monitorsForReport(env, nodeId) {
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM service_monitors WHERE executor_node_id = ? AND enabled = 1 ORDER BY created_at ASC LIMIT 64",
+  ).bind(nodeId).all();
+  return results.map((row) => ({
+    id: row.id,
+    name: row.name,
+    kind: row.kind,
+    target: row.target,
+    ...(row.port !== null && row.port !== undefined ? { port: row.port } : {}),
+    family: row.family,
+    interval_seconds: row.interval_seconds,
+    timeout_ms: row.timeout_ms,
+    version: row.updated_at,
+  }));
+}
+
+// State machine: success -> up and resets the failure streak; failure
+// increments the streak and only flips to down at failure_threshold.
+// During maintenance results are recorded (and last_* refreshed) but
+// status, streak and availability totals are left untouched.
+async function applyMonitorResults(env, nodeId, results) {
+  const now = new Date();
+  const nowIso = now.toISOString();
+  for (const item of results) {
+    if (!item || typeof item !== "object" || typeof item.monitor_id !== "string") continue;
+    const row = await getMonitorRow(env, item.monitor_id);
+    if (!row || row.executor_node_id !== nodeId) continue;
+    const ok = item.ok === true;
+    const tsMs = Number(item.ts) > 0 ? Number(item.ts) * 1000 : now.getTime();
+    const ts = new Date(Math.min(Math.max(tsMs, now.getTime() - MONITOR_RESULT_RETENTION_MS), now.getTime() + 60000)).toISOString();
+    const latency = item.latency_ms !== undefined && Number.isFinite(Number(item.latency_ms))
+      ? Number(item.latency_ms) : null;
+    const statusCode = Number.isInteger(item.status_code) ? item.status_code : null;
+    const errorText = typeof item.error === "string" && item.error ? item.error.slice(0, 200) : null;
+    await env.DB.prepare(
+      `INSERT INTO service_results (id, monitor_id, node_id, ts, ok, latency_ms, status_code, error)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(crypto.randomUUID(), row.id, nodeId, ts, ok ? 1 : 0, latency, statusCode, errorText).run();
+
+    const maintenance = Boolean(row.maintenance_until && Date.parse(row.maintenance_until) > now.getTime());
+    let status = row.status;
+    let streak = Number(row.consecutive_failures || 0);
+    let total = Number(row.total_checks || 0);
+    let failures = Number(row.total_failures || 0);
+    let changedAt = row.last_status_change_at;
+    if (!maintenance) {
+      total += 1;
+      if (ok) {
+        streak = 0;
+        if (status !== "up") { status = "up"; changedAt = nowIso; }
+      } else {
+        failures += 1;
+        streak += 1;
+        if (streak >= Number(row.failure_threshold || 3) && status !== "down") {
+          status = "down";
+          changedAt = nowIso;
+        }
+      }
+    }
+    await env.DB.prepare(
+      `UPDATE service_monitors SET status = ?, consecutive_failures = ?,
+         last_checked_at = ?, last_latency_ms = ?, last_error = ?,
+         total_checks = ?, total_failures = ?, last_status_change_at = ?
+       WHERE id = ?`,
+    ).bind(status, streak, ts, latency, ok ? null : errorText,
+      total, failures, changedAt, row.id).run();
+  }
+  if (results.length) {
+    const cutoff = new Date(now.getTime() - MONITOR_RESULT_RETENTION_MS).toISOString();
+    await env.DB.prepare(
+      "DELETE FROM service_results WHERE id IN (SELECT id FROM service_results WHERE ts < ? LIMIT 200)",
+    ).bind(cutoff).run();
+  }
+}
+
 async function handleEnroll(request, env) {
   const body = await readJSON(request);
   const code = cleanString(body.code, "code", 200, true);
@@ -556,6 +774,10 @@ async function handleReport(request, env) {
   if (!Array.isArray(commandResults) || commandResults.length > 64) {
     throw new HttpError(400, "command_results must be an array of at most 64 items");
   }
+  const monitorResults = body.monitor_results === undefined ? [] : body.monitor_results;
+  if (!Array.isArray(monitorResults) || monitorResults.length > 128) {
+    throw new HttpError(400, "monitor_results must be an array of at most 128 items");
+  }
   const cleanSamples = samples.map((sample) => sanitizeJSON(sample));
   const cleanEvents = events.map((event) => sanitizeJSON(event));
   const staticInfo = body.static === undefined ? undefined : sanitizeJSON(body.static);
@@ -574,7 +796,9 @@ async function handleReport(request, env) {
     });
   }
   await applyCommandResults(env, row.id, commandResults);
+  await applyMonitorResults(env, row.id, monitorResults);
   const commands = await pendingCommandsForReport(env, row.id);
+  const monitors = await monitorsForReport(env, row.id);
   const state = { duplicate, viewing };
   const quota = await currentQuota(env);
   return json({
@@ -582,6 +806,7 @@ async function handleReport(request, env) {
     duplicate: Boolean(state.duplicate),
     next_interval_seconds: state.viewing ? 3 : quota.base_interval_seconds,
     commands,
+    monitors,
   });
 }
 
@@ -722,6 +947,15 @@ async function route(request, env) {
     await verifyAccessJWT(request, env);
     if (request.method === "GET" && path === "/api/admin/nodes") return handleAdminNodes(request, env);
     if (request.method === "POST" && path === "/api/admin/nodes") return handleCreateNode(request, env);
+    if (request.method === "GET" && path === "/api/admin/monitors") return handleListMonitors(env);
+    if (request.method === "POST" && path === "/api/admin/monitors") return handleCreateMonitor(request, env);
+    const monitorMatch = path.match(/^\/api\/admin\/monitors\/([^/]+)$/);
+    if (request.method === "PATCH" && monitorMatch) {
+      return handlePatchMonitor(request, env, decodeURIComponent(monitorMatch[1]));
+    }
+    if (request.method === "DELETE" && monitorMatch) {
+      return handleDeleteMonitor(env, decodeURIComponent(monitorMatch[1]));
+    }
     if ((request.method === "GET" || request.method === "PATCH") && path === "/api/admin/settings") {
       return handleSettings(request, env);
     }

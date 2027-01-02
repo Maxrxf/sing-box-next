@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = dirname(fileURLToPath(import.meta.url));
-const [quota, index, html, css, app, schemaInit, schemaCommands] = await Promise.all([
+const [quota, index, html, css, app, schemaInit, schemaCommands, schemaMonitors] = await Promise.all([
   readFile(join(root, "src/quota.js"), "utf8"),
   readFile(join(root, "src/index.js"), "utf8"),
   readFile(join(root, "public/index.html"), "utf8"),
@@ -11,8 +11,9 @@ const [quota, index, html, css, app, schemaInit, schemaCommands] = await Promise
   readFile(join(root, "public/app.js"), "utf8"),
   readFile(join(root, "migrations/0001_init.sql"), "utf8"),
   readFile(join(root, "migrations/0002_commands.sql"), "utf8"),
+  readFile(join(root, "migrations/0003_service_monitors.sql"), "utf8"),
 ]);
-const schema = `${schemaInit.trimEnd()}\n\n${schemaCommands}`;
+const schema = `${schemaInit.trimEnd()}\n\n${schemaCommands.trimEnd()}\n\n${schemaMonitors}`;
 
 const dashboardHTML = html
   .replace(/<link[^>]+styles\.css[^>]*>/, `<style>\n${css}\n</style>`)

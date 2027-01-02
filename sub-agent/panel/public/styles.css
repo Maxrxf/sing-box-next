@@ -34,3 +34,15 @@ button:hover { background: #1d4ed8; }
 .probe-form input, .probe-form select { padding: .5rem; }
 .commands { margin-top: .55rem; display: grid; gap: .3rem; font-size: .88rem; color: #cbd5e1; word-break: break-all; }
 @media (max-width: 640px) { .probe-form { grid-template-columns: 1fr 1fr; } }
+
+.badge.up { background: #14532d; color: #bbf7d0; }
+.badge.down { background: #7f1d1d; color: #fecaca; }
+.badge.maintenance { background: #713f12; color: #fde68a; }
+.badge.unknown { background: #334155; color: #cbd5e1; }
+.monitors { display: grid; gap: .6rem; margin-bottom: .8rem; }
+.monitor { background: #0f1a30; border: 1px solid #2b3d5f; border-radius: 12px; padding: .8rem .9rem; }
+.monitor-head { display: flex; justify-content: space-between; gap: .8rem; align-items: center; }
+.monitor-actions { display: flex; gap: .4rem; flex-wrap: wrap; margin-top: .55rem; }
+.monitor-actions button { padding: .4rem .7rem; font-size: .85rem; background: #334155; }
+.monitor-actions button:hover { background: #475569; }
+.monitor-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: .6rem; }

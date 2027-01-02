@@ -31,6 +31,8 @@ class FakeDB {
     this.nodes = [];
     this.states = new Map();
     this.commands = [];
+    this.monitors = [];
+    this.monitorResults = [];
   }
   prepare(sql) {
     return new FakeStatement(this, sql);
@@ -69,6 +71,13 @@ class FakeDB {
         .sort((a, b) => b.created_at.localeCompare(a.created_at))
         .slice(0, 50);
     }
+    if (sql.includes("FROM service_monitors WHERE executor_node_id")) {
+      return this.monitors.filter((m) => m.executor_node_id === args[0] && m.enabled === 1).slice(0, 64);
+    }
+    if (sql.includes("FROM service_monitors WHERE id")) {
+      return this.monitors.filter((m) => m.id === args[0]);
+    }
+    if (sql.includes("FROM service_monitors ORDER BY")) return [...this.monitors];
     if (sql.includes("FROM node_state")) return [...this.states.values()];
     throw new Error(`unhandled query: ${sql}`);
   }
@@ -101,7 +110,7 @@ class FakeDB {
       node.updated_at = args[3];
       return { meta: { changes: 1 } };
     }
-    if (sql.includes("SET name = ?")) {
+    if (sql.startsWith("UPDATE nodes") && sql.includes("SET name = ?")) {
       const node = this.nodes.find((item) => item.id === args[6]);
       if (!node) return { meta: { changes: 0 } };
       [node.name, node.remark, node.variant, node.proxy_enabled, node.settings_json, node.updated_at] = args;
@@ -137,6 +146,50 @@ class FakeDB {
         && ["pending", "sent"].includes(item.status));
       if (!c) return { meta: { changes: 0 } };
       c.status = args[0]; c.result_json = args[1]; c.finished_at = args[2];
+      return { meta: { changes: 1 } };
+    }
+    if (sql.startsWith("INSERT INTO service_monitors")) {
+      const [id, name, kind, target, port, family, interval_seconds, timeout_ms,
+        failure_threshold, executor_node_id, enabled, maintenance_until, status,
+        consecutive_failures, last_checked_at, last_latency_ms, last_error,
+        total_checks, total_failures, last_status_change_at, created_at, updated_at] = args;
+      this.monitors.push({ id, name, kind, target, port, family, interval_seconds,
+        timeout_ms, failure_threshold, executor_node_id, enabled, maintenance_until,
+        status, consecutive_failures, last_checked_at, last_latency_ms, last_error,
+        total_checks, total_failures, last_status_change_at, created_at, updated_at });
+      return { meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE service_monitors SET name")) {
+      const m = this.monitors.find((item) => item.id === args[12]);
+      if (!m) return { meta: { changes: 0 } };
+      [m.name, m.kind, m.target, m.port, m.family, m.interval_seconds, m.timeout_ms,
+        m.failure_threshold, m.executor_node_id, m.enabled, m.maintenance_until,
+        m.updated_at] = args;
+      return { meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE service_monitors SET status")) {
+      const m = this.monitors.find((item) => item.id === args[8]);
+      if (!m) return { meta: { changes: 0 } };
+      [m.status, m.consecutive_failures, m.last_checked_at, m.last_latency_ms,
+        m.last_error, m.total_checks, m.total_failures, m.last_status_change_at] = args;
+      return { meta: { changes: 1 } };
+    }
+    if (sql.startsWith("INSERT INTO service_results")) {
+      const [id, monitor_id, node_id, ts, ok, latency_ms, status_code, error] = args;
+      this.monitorResults.push({ id, monitor_id, node_id, ts, ok, latency_ms, status_code, error });
+      return { meta: { changes: 1 } };
+    }
+    if (sql.startsWith("DELETE FROM service_results WHERE id IN")) {
+      const before = this.monitorResults.length;
+      this.monitorResults = this.monitorResults.filter((r) => r.ts >= args[0]);
+      return { meta: { changes: before - this.monitorResults.length } };
+    }
+    if (sql.startsWith("DELETE FROM service_results WHERE monitor_id")) {
+      this.monitorResults = this.monitorResults.filter((r) => r.monitor_id !== args[0]);
+      return { meta: { changes: 1 } };
+    }
+    if (sql.startsWith("DELETE FROM service_monitors")) {
+      this.monitors = this.monitors.filter((m) => m.id !== args[0]);
       return { meta: { changes: 1 } };
     }
     if (sql.startsWith("INSERT INTO settings")) {
@@ -328,7 +381,7 @@ test("probe command creation validates type and payload", async () => {
   const { nodeId } = await enrolledNode(env);
   const bad = [
     { type: "reboot", payload: { kind: "tcp", target: "example.com" } },
-    { type: "probe", payload: { kind: "icmp", target: "example.com" } },
+    { type: "probe", payload: { kind: "bogus", target: "example.com" } },
     { type: "probe", payload: { kind: "tcp", target: "" } },
     { type: "probe", payload: { kind: "tcp", target: "x".repeat(254) } },
     { type: "probe", payload: { kind: "tcp", target: "example.com", port: 0 } },
@@ -415,4 +468,116 @@ test("report delivers commands, applies results once, and expires stale commands
   const byId = Object.fromEntries(list.body.commands.map((c) => [c.id, c.status]));
   assert.equal(byId[failedCmd.body.command.id], "failed");
   assert.equal(byId[stale.body.command.id], "expired");
+});
+
+test("service monitor CRUD validates executor and fields", async () => {
+  const env = makeEnv();
+  const { nodeId } = await enrolledNode(env);
+  const badExecutor = await call(env, "/api/admin/monitors", post({
+    name: "x", kind: "tcp", target: "example.com", executor_node_id: "nope",
+  }));
+  assert.equal(badExecutor.status, 400);
+  const badKind = await call(env, "/api/admin/monitors", post({
+    name: "x", kind: "bogus", target: "example.com", executor_node_id: nodeId,
+  }));
+  assert.equal(badKind.status, 400);
+
+  const created = await call(env, "/api/admin/monitors", post({
+    name: "panel tcp", kind: "tcp", target: "example.com", port: 443,
+    interval_seconds: 5, failure_threshold: 2, executor_node_id: nodeId,
+  }));
+  assert.equal(created.status, 201);
+  assert.equal(created.body.monitor.status, "unknown");
+  assert.equal(created.body.monitor.interval_seconds, 30); // clamped
+  assert.equal(created.body.monitor.failure_threshold, 2);
+  assert.equal(created.body.monitor.availability_percent, null);
+  const monitorId = created.body.monitor.id;
+
+  const patched = await call(env, `/api/admin/monitors/${monitorId}`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ enabled: false }),
+  });
+  assert.equal(patched.status, 200);
+  assert.equal(patched.body.monitor.enabled, false);
+  assert.equal(patched.body.monitor.name, "panel tcp");
+
+  const list = await call(env, "/api/admin/monitors");
+  assert.equal(list.body.monitors.length, 1);
+
+  const deleted = await call(env, `/api/admin/monitors/${monitorId}`, { method: "DELETE" });
+  assert.equal(deleted.status, 200);
+  assert.equal((await call(env, "/api/admin/monitors")).body.monitors.length, 0);
+  const missing = await call(env, `/api/admin/monitors/${monitorId}`, { method: "DELETE" });
+  assert.equal(missing.status, 404);
+});
+
+test("monitor results drive threshold, maintenance and recovery state machine", async () => {
+  const env = makeEnv();
+  const { nodeId, token } = await enrolledNode(env);
+  const auth = { authorization: `Bearer ${token}` };
+  const created = await call(env, "/api/admin/monitors", post({
+    name: "icmp cf", kind: "icmp", target: "1.1.1.1",
+    failure_threshold: 2, executor_node_id: nodeId,
+  }));
+  assert.equal(created.status, 201);
+  const monitorId = created.body.monitor.id;
+  let seq = 0;
+  const report = async (results) => call(env, "/api/v1/report", post(
+    { seq: ++seq, samples: [], monitor_results: results }, auth,
+  ));
+  const nowSec = () => Math.floor(Date.now() / 1000);
+  const fail = () => ({ monitor_id: monitorId, ts: nowSec(), ok: false, latency_ms: 3000, error: "timeout" });
+  const ok = () => ({ monitor_id: monitorId, ts: nowSec(), ok: true, latency_ms: 12.5 });
+  const view = async () => (await call(env, "/api/admin/monitors")).body.monitors[0];
+
+  // Definition is delivered to the executor on report.
+  const first = await report([]);
+  assert.equal(first.body.monitors.length, 1);
+  assert.equal(first.body.monitors[0].id, monitorId);
+  assert.equal(first.body.monitors[0].kind, "icmp");
+  assert.ok(first.body.monitors[0].version);
+
+  await report([fail()]);
+  let m = await view();
+  assert.equal(m.status, "unknown"); // below threshold
+  assert.equal(m.consecutive_failures, 1);
+
+  await report([fail()]);
+  m = await view();
+  assert.equal(m.status, "down");
+  assert.equal(m.total_checks, 2);
+  assert.equal(m.total_failures, 2);
+  assert.equal(m.availability_percent, 0);
+  assert.ok(m.last_status_change_at);
+
+  await report([ok()]);
+  m = await view();
+  assert.equal(m.status, "up");
+  assert.equal(m.consecutive_failures, 0);
+  assert.equal(m.availability_percent, 33.33);
+  assert.equal(m.last_latency_ms, 12.5);
+  assert.equal(m.last_error, null);
+
+  // Maintenance: results recorded, status/streak/totals untouched.
+  const maint = await call(env, `/api/admin/monitors/${monitorId}`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ maintenance_until: new Date(Date.now() + 3600000).toISOString() }),
+  });
+  assert.equal(maint.body.monitor.status, "maintenance");
+  await report([fail(), fail()]);
+  m = await view();
+  assert.equal(m.status, "maintenance");
+  assert.equal(m.total_checks, 3);
+  assert.equal(m.consecutive_failures, 0);
+  assert.equal(env.DB.monitorResults.length, 5);
+
+  // Cross-node results are ignored.
+  const other = await enrolledNode(env, "other-1");
+  await call(env, "/api/v1/report", post(
+    { seq: 1, samples: [], monitor_results: [fail()] },
+    { authorization: `Bearer ${other.token}` },
+  ));
+  assert.equal(env.DB.monitorResults.length, 5);
 });

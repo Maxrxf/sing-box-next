@@ -8,7 +8,7 @@ const PROTOCOLS = [
   ["vless-ws-tls", "vless+ws+tls", 2096],
 ];
 
-const state = { nodes: [], quota: null, budgetPercent: 30, pollTimer: null, viewTimer: null, viewedNodeId: null, commands: {}, probeDrafts: {} };
+const state = { nodes: [], monitors: [], quota: null, budgetPercent: 30, pollTimer: null, viewTimer: null, viewedNodeId: null, commands: {}, probeDrafts: {} };
 const $ = (selector) => document.querySelector(selector);
 
 function showError(message = "") {
@@ -124,7 +124,7 @@ function renderCommands(nodeId) {
 
 function renderProbeSection(node) {
   const draft = probeDraft(node.id);
-  const kindOptions = [["tcp", "TCP"], ["http", "HTTP"], ["dns", "DNS"]]
+  const kindOptions = [["tcp", "TCP"], ["http", "HTTP"], ["dns", "DNS"], ["icmp", "ICMP"]]
     .map(([v, label]) => `<option value="${v}"${draft.kind === v ? " selected" : ""}>${label}</option>`).join("");
   const familyOptions = [["auto", "双栈"], ["v4", "IPv4"], ["v6", "IPv6"]]
     .map(([v, label]) => `<option value="${v}"${draft.family === v ? " selected" : ""}>${label}</option>`).join("");
@@ -236,17 +236,104 @@ function renderNodes() {
   });
 }
 
+
+function monitorStatusText(status) {
+  return { up: "正常", down: "故障", maintenance: "维护中", unknown: "未知" }[status] || status;
+}
+
+function renderMonitors() {
+  const executorSelect = $("#monitor-executor");
+  const currentExecutor = executorSelect.value;
+  executorSelect.innerHTML = state.nodes.map((node) =>
+    `<option value="${escapeHTML(node.id)}">${escapeHTML(node.name)}</option>`).join("");
+  if (state.nodes.some((node) => node.id === currentExecutor)) executorSelect.value = currentExecutor;
+
+  $("#monitors-empty").hidden = state.monitors.length !== 0;
+  const nodeName = (id) => state.nodes.find((node) => node.id === id)?.name || id;
+  $("#monitors").innerHTML = state.monitors.map((m) => {
+    const availability = m.availability_percent === null || m.availability_percent === undefined
+      ? "—" : `${Number(m.availability_percent).toFixed(2)}%`;
+    const latency = m.last_latency_ms === null || m.last_latency_ms === undefined
+      ? "—" : `${Number(m.last_latency_ms).toFixed(2)} ms`;
+    const lastChecked = m.last_checked_at ? new Date(m.last_checked_at).toLocaleTimeString() : "尚未检查";
+    const maintenance = m.status === "maintenance";
+    return `
+      <article class="monitor">
+        <div class="monitor-head">
+          <strong>${escapeHTML(m.name)}</strong>
+          <span class="badge ${escapeHTML(m.status)}">${monitorStatusText(m.status)}${m.enabled ? "" : " · 已停用"}</span>
+        </div>
+        <div class="muted">${escapeHTML(m.kind.toUpperCase())} ${escapeHTML(m.target)}${m.port ? `:${m.port}` : ""} · ${escapeHTML(m.family)} · 每 ${m.interval_seconds} 秒 · 执行节点 ${escapeHTML(nodeName(m.executor_node_id))}</div>
+        <div class="metrics">
+          <span>延迟 ${latency}</span>
+          <span>可用率 ${availability}（${m.total_checks - m.total_failures}/${m.total_checks}）</span>
+          <span>连续失败 ${m.consecutive_failures} / 阈值 ${m.failure_threshold}</span>
+          <span>最近检查 ${escapeHTML(lastChecked)}</span>
+        </div>
+        ${m.last_error ? `<div class="muted">最近错误：${escapeHTML(m.last_error)}</div>` : ""}
+        <div class="monitor-actions">
+          <button type="button" class="monitor-toggle" data-id="${escapeHTML(m.id)}">${m.enabled ? "停用" : "启用"}</button>
+          <button type="button" class="monitor-maintenance" data-id="${escapeHTML(m.id)}">${maintenance ? "结束维护" : "维护 1 小时"}</button>
+          <button type="button" class="monitor-delete" data-id="${escapeHTML(m.id)}">删除</button>
+        </div>
+      </article>`;
+  }).join("");
+  document.querySelectorAll(".monitor-toggle").forEach((button) => {
+    button.addEventListener("click", () => patchMonitor(button.dataset.id, {
+      enabled: !state.monitors.find((m) => m.id === button.dataset.id)?.enabled,
+    }));
+  });
+  document.querySelectorAll(".monitor-maintenance").forEach((button) => {
+    button.addEventListener("click", () => {
+      const m = state.monitors.find((item) => item.id === button.dataset.id);
+      patchMonitor(button.dataset.id, {
+        maintenance_until: m?.status === "maintenance"
+          ? null : new Date(Date.now() + 3600000).toISOString(),
+      });
+    });
+  });
+  document.querySelectorAll(".monitor-delete").forEach((button) => {
+    button.addEventListener("click", async () => {
+      try {
+        await api(`/api/admin/monitors/${encodeURIComponent(button.dataset.id)}`, { method: "DELETE" });
+        await refresh();
+      } catch (err) { showError(err.message); }
+    });
+  });
+}
+
+async function patchMonitor(id, patch) {
+  try {
+    await api(`/api/admin/monitors/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+    await refresh();
+    showError("");
+  } catch (err) { showError(err.message); }
+}
+
+async function loadMonitors() {
+  try {
+    const body = await api("/api/admin/monitors");
+    state.monitors = body.monitors;
+  } catch {
+    state.monitors = state.monitors || [];
+  }
+}
+
 async function refresh() {
   if (document.hidden) return;
   try {
     const body = await api("/api/admin/nodes");
     state.nodes = body.nodes;
-    await Promise.all(state.nodes.map((node) => loadCommands(node.id)));
+    await Promise.all([...state.nodes.map((node) => loadCommands(node.id)), loadMonitors()]);
     state.quota = body.quota;
     state.budgetPercent = body.settings.budget_percent;
     $("#budget").value = state.budgetPercent;
     $("#updated").textContent = `更新于 ${new Date().toLocaleTimeString()}`;
     renderNodes();
+    renderMonitors();
     renderQuota();
     showError("");
   } catch (err) {
@@ -346,6 +433,27 @@ document.addEventListener("visibilitychange", () => {
     refresh();
     sendViewHeartbeat();
   }
+});
+
+$("#monitor-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = new FormData(event.currentTarget);
+  const payload = {
+    name: form.get("name"),
+    kind: form.get("kind"),
+    target: form.get("target"),
+    family: form.get("family"),
+    interval_seconds: Number(form.get("interval_seconds")) || 60,
+    failure_threshold: Number(form.get("failure_threshold")) || 3,
+    executor_node_id: form.get("executor_node_id"),
+  };
+  if (form.get("port")) payload.port = Number(form.get("port"));
+  try {
+    await api("/api/admin/monitors", { method: "POST", body: JSON.stringify(payload) });
+    event.currentTarget.reset();
+    await refresh();
+    showError("");
+  } catch (err) { showError(err.message); }
 });
 
 renderProtocolInputs();

@@ -7,7 +7,7 @@ const Allocator = std.mem.Allocator;
 
 const variant: []const u8 = build_options.variant;
 const proxy_capable: bool = build_options.proxy_capable;
-const version = "v0.4.0-dev";
+const version = "v0.5.0-dev";
 const default_state_dir = "/etc/sub-agent";
 const sample_interval_ns: i96 = 3_000_000_000;
 const max_pending: usize = 28800;
@@ -45,6 +45,8 @@ const ReportRequest = struct {
     /// Receipts for commands from earlier report responses; omitted
     /// (emit_null_optional_fields=false) when nothing is pending.
     command_results: ?[]const probe.CommandResult = null,
+    /// Service monitor results since the last successful report.
+    monitor_results: ?[]const probe.MonitorResult = null,
 };
 
 const ReportResponse = probe.ReportResponse;
@@ -292,6 +294,8 @@ fn runDaemon(ctx: Ctx, state: *const PanelState, state_dir: []const u8, col: *co
     var engine = probe.Engine.init(ctx.io, ctx.gpa, state_dir);
     defer engine.deinit();
     engine.user_agent = "sub-agent/" ++ version ++ " (" ++ variant ++ ")";
+    var scheduler = probe.MonitorScheduler.init(ctx.io, ctx.gpa, &engine);
+    defer scheduler.deinit();
 
     try pending.append(ctx.gpa, col.sample(scratch.allocator()));
     _ = scratch.reset(.retain_capacity);
@@ -310,12 +314,15 @@ fn runDaemon(ctx: Ctx, state: *const PanelState, state_dir: []const u8, col: *co
             var msg: ?[]const u8 = null;
             const result_views = engine.pendingViews(scratch.allocator()) catch &.{};
             const sent_results = result_views.len;
+            const monitor_views = scheduler.pendingViews(scratch.allocator()) catch &.{};
+            const sent_monitor_results = monitor_views.len;
             const req: ReportRequest = .{
                 .seq = seq,
                 .samples = pending.items,
                 .events = if (events.items.len > 0) events.items else null,
                 .static = if (first_report) &static_info else null,
                 .command_results = if (sent_results > 0) result_views else null,
+                .monitor_results = if (sent_monitor_results > 0) monitor_views else null,
             };
             _ = alarm(25);
             const result = client.report(scratch.allocator(), state.token, req, &msg);
@@ -328,6 +335,7 @@ fn runDaemon(ctx: Ctx, state: *const PanelState, state_dir: []const u8, col: *co
                 // Receipts are only dropped once the report carrying
                 // them succeeded; a failed report keeps them queued.
                 engine.ackSent(sent_results);
+                scheduler.ackSent(sent_monitor_results);
                 // Execute commands after the report alarm is cleared
                 // and before the next sample; receipts ride the next
                 // report. resp lives in scratch, engine clones what
@@ -335,6 +343,10 @@ fn runDaemon(ctx: Ctx, state: *const PanelState, state_dir: []const u8, col: *co
                 if (resp.commands.len > 0) {
                     engine.process(resp.commands, unixNow(ctx.io));
                 }
+                scheduler.applyDefinitions(
+                    resp.monitors,
+                    Io.Clock.awake.now(ctx.io).nanoseconds,
+                );
                 next_report_ns = Io.Clock.awake.now(ctx.io).nanoseconds +
                     @as(i96, @intCast(clampInterval(resp.next_interval_seconds))) * 1_000_000_000;
             } else |_| {
@@ -354,7 +366,12 @@ fn runDaemon(ctx: Ctx, state: *const PanelState, state_dir: []const u8, col: *co
             }
             next_sample_ns = after_ns + sample_interval_ns;
         }
-        const wake_ns = @min(next_report_ns, next_sample_ns);
+        _ = scheduler.runDue(
+            Io.Clock.awake.now(ctx.io).nanoseconds,
+            unixNow(ctx.io),
+        );
+        var wake_ns = @min(next_report_ns, next_sample_ns);
+        if (scheduler.nextDueNs()) |due_ns| wake_ns = @min(wake_ns, due_ns);
         const wait_ns = wake_ns - Io.Clock.awake.now(ctx.io).nanoseconds;
         if (wait_ns > 0) {
             const capped: i64 = @intCast(@min(wait_ns, 200_000_000));

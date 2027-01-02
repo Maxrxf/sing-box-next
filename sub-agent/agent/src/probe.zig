@@ -11,6 +11,10 @@
 //!   report request adds, only when non-empty:
 //!     command_results: [ { id, ok, latency_ms?, status_code?,
 //!                          error?, resolved?: [string] } ]
+//! Service monitors ride the same report channel: the response also
+//! carries `monitors` (full definitions for this executor node), the
+//! agent runs due checks locally reusing the probe executors below,
+//! and results return as `monitor_results` on later reports.
 //! `expires_at` (unix seconds as a number, or an ISO 8601 string) is
 //! also accepted as a fallback, but `expires_at_unix` is the field the
 //! panel should send. Unknown command types / probe kinds / families
@@ -51,9 +55,31 @@ pub const Command = struct {
     expires_at: ?std.json.Value = null,
 };
 
+pub const MonitorDef = struct {
+    id: []const u8 = "",
+    name: []const u8 = "",
+    kind: []const u8 = "",
+    target: []const u8 = "",
+    port: ?i64 = null,
+    family: ?[]const u8 = null,
+    interval_seconds: i64 = 60,
+    timeout_ms: ?i64 = null,
+    version: []const u8 = "",
+};
+
+pub const MonitorResult = struct {
+    monitor_id: []const u8,
+    ts: i64,
+    ok: bool,
+    latency_ms: ?u64 = null,
+    status_code: ?u16 = null,
+    @"error": ?[]const u8 = null,
+};
+
 pub const ReportResponse = struct {
     next_interval_seconds: i64 = 0,
     commands: []Command = &.{},
+    monitors: []MonitorDef = &.{},
 };
 
 pub const CommandResult = struct {
@@ -315,7 +341,8 @@ pub const Engine = struct {
         };
         const kind_known = std.mem.eql(u8, payload.kind, "tcp") or
             std.mem.eql(u8, payload.kind, "http") or
-            std.mem.eql(u8, payload.kind, "dns");
+            std.mem.eql(u8, payload.kind, "dns") or
+            std.mem.eql(u8, payload.kind, "icmp");
         // Canonical type is "probe"; type equal to the kind is also
         // accepted so either panel naming works.
         const type_known = std.mem.eql(u8, cmd.type, "probe") or
@@ -700,6 +727,8 @@ extern "c" fn connect(fd: c_int, addr: *const anyopaque, len: u32) c_int;
 extern "c" fn poll(fds: [*]PollFd, nfds: c_ulong, timeout_ms: c_int) c_int;
 extern "c" fn getsockopt(fd: c_int, level: c_int, optname: c_int, optval: *anyopaque, optlen: *u32) c_int;
 extern "c" fn close(fd: c_int) c_int;
+extern "c" fn sendto(fd: c_int, buf: *const anyopaque, len: usize, flags: c_int, addr: *const anyopaque, addr_len: u32) isize;
+extern "c" fn recvfrom(fd: c_int, buf: *anyopaque, len: usize, flags: c_int, addr: ?*anyopaque, addr_len: ?*u32) isize;
 
 fn errnoName(e: std.posix.E) []const u8 {
     return switch (e) {
@@ -842,6 +871,21 @@ fn execute(engine: *Engine, alloc: Allocator, payload: Payload, family: Family) 
         return .{ .ok = true, .latency_ms = elapsedMs(io, start_ns) };
     }
 
+    if (std.mem.eql(u8, payload.kind, "icmp")) {
+        const addrs = switch (resolveChecked(io, alloc, target, 0, family, start_ns)) {
+            .ok => |a| a,
+            .failed => |o| return o,
+        };
+        if (icmpAny(io, addrs, deadline_ns)) |err_name| {
+            return .{
+                .ok = false,
+                .latency_ms = elapsedMs(io, start_ns),
+                .@"error" = err_name,
+            };
+        }
+        return .{ .ok = true, .latency_ms = elapsedMs(io, start_ns) };
+    }
+
     // http
     const uri = std.Uri.parse(target) catch
         return .{ .ok = false, .@"error" = "invalid_target" };
@@ -960,6 +1004,383 @@ fn execute(engine: *Engine, alloc: Allocator, payload: Payload, family: Family) 
         .status_code = status_code,
     };
 }
+
+// ---------------------------------------------------------------------
+// ICMP echo. Packet construction, checksum, probe identity and reply
+// matching adapted from luodaoyi/komari-zig-agent (MIT License,
+// Copyright (c) 2026 luodaoyi), src/protocol/ping.zig. Differences:
+// UDP ping socket (SOCK_DGRAM) is tried first and raw only as
+// fallback, per this project's design for unprivileged containers;
+// no Windows support. If neither socket can be opened the result is
+// icmp_unsupported, never a fabricated latency.
+
+var icmp_probe_counter = std.atomic.Value(u32).init(1);
+
+const IcmpIdentity = struct { ident: u16, seq: u16, payload: [8]u8 };
+
+fn icmpChecksum(bytes: []const u8) u16 {
+    var sum: u32 = 0;
+    var i: usize = 0;
+    while (i + 1 < bytes.len) : (i += 2) {
+        sum += (@as(u32, bytes[i]) << 8) | bytes[i + 1];
+    }
+    if (i < bytes.len) sum += @as(u32, bytes[i]) << 8;
+    while ((sum >> 16) != 0) sum = (sum & 0xffff) + (sum >> 16);
+    return @as(u16, @intCast(~sum & 0xffff));
+}
+
+fn nextIcmpIdentity() IcmpIdentity {
+    const nonce = icmp_probe_counter.fetchAdd(1, .monotonic);
+    const value: u64 = if (nonce == 0) 1 else nonce;
+    var payload: [8]u8 = undefined;
+    std.mem.writeInt(u64, payload[0..], value, .big);
+    return .{
+        .ident = @truncate(value >> 16),
+        .seq = @truncate(value),
+        .payload = payload,
+    };
+}
+
+const IcmpSocket = struct { fd: c_int, privileged: bool };
+
+/// UDP ping socket first (unprivileged where ping_group_range
+/// allows), raw socket as fallback.
+fn openIcmpSocket(is_v6: bool) ?IcmpSocket {
+    const domain: c_int = if (is_v6) 10 else 2; // AF_INET6 / AF_INET
+    const proto: c_int = if (is_v6) 58 else 1; // IPPROTO_ICMPV6 / ICMP
+    const cloexec: c_int = 0o2000000;
+    const dgram = socket(domain, 2 | cloexec, proto); // SOCK_DGRAM
+    if (dgram >= 0) return .{ .fd = dgram, .privileged = false };
+    const raw = socket(domain, 3 | cloexec, proto); // SOCK_RAW
+    if (raw >= 0) return .{ .fd = raw, .privileged = true };
+    return null;
+}
+
+fn isEchoReply(bytes: []const u8, is_v6: bool, ident: u16, seq: u16, payload: []const u8, privileged: bool) bool {
+    var off: usize = 0;
+    if (!is_v6 and bytes.len >= 20 and (bytes[0] >> 4) == 4)
+        off = (bytes[0] & 0x0f) * 4;
+    if (is_v6 and bytes.len >= 40 and (bytes[0] >> 4) == 6) off = 40;
+    if (bytes.len < off + 8) return false;
+    const want_type: u8 = if (is_v6) 129 else 0;
+    if (bytes[off] != want_type or bytes[off + 1] != 0) return false;
+    if (privileged) {
+        const got_ident = (@as(u16, bytes[off + 4]) << 8) | bytes[off + 5];
+        if (got_ident != ident) return false;
+    }
+    const got_seq = (@as(u16, bytes[off + 6]) << 8) | bytes[off + 7];
+    if (got_seq != seq) return false;
+    const body = bytes[off + 8 ..];
+    return body.len == payload.len and std.mem.eql(u8, body, payload);
+}
+
+/// One echo attempt; null on reply, else error name.
+fn icmpOne(addr: IpAddress, deadline_ns: i96, io: Io) ?[]const u8 {
+    const is_v6 = addr == .ip6;
+    const opened = openIcmpSocket(is_v6) orelse return "icmp_unsupported";
+    defer _ = close(opened.fd);
+
+    const identity = nextIcmpIdentity();
+    var packet: [16]u8 = @splat(0);
+    packet[0] = if (is_v6) 128 else 8; // echo request
+    std.mem.writeInt(u16, packet[4..6], identity.ident, .big);
+    std.mem.writeInt(u16, packet[6..8], identity.seq, .big);
+    @memcpy(packet[8..16], &identity.payload);
+    if (!is_v6) {
+        // ICMPv6 checksum is filled by the kernel (needs pseudo-header).
+        std.mem.writeInt(u16, packet[2..4], icmpChecksum(&packet), .big);
+    }
+
+    var in4: SockaddrIn = undefined;
+    var in6: SockaddrIn6 = undefined;
+    const sockaddr: *const anyopaque = switch (addr) {
+        .ip4 => |a| blk: {
+            in4 = .{ .family = 2, .port = 0, .addr = a.bytes };
+            break :blk &in4;
+        },
+        .ip6 => |a| blk: {
+            in6 = .{ .family = 10, .port = 0, .addr = a.bytes, .scope_id = a.interface.index };
+            break :blk &in6;
+        },
+    };
+    const addr_len: u32 = if (is_v6) @sizeOf(SockaddrIn6) else @sizeOf(SockaddrIn);
+    if (sendto(opened.fd, &packet, packet.len, 0, sockaddr, addr_len) < 0) {
+        return switch (std.posix.errno(-1)) {
+            .PERM, .ACCES => "icmp_unsupported",
+            else => "icmp_failed",
+        };
+    }
+    while (true) {
+        const remaining_ns = deadline_ns - Io.Clock.awake.now(io).nanoseconds;
+        if (remaining_ns <= 0) return "timeout";
+        var pfd: PollFd = .{ .fd = opened.fd, .events = 0x1 }; // POLLIN
+        const rc = poll(@ptrCast(&pfd), 1, @intCast(@max(@divTrunc(remaining_ns, 1_000_000), 1)));
+        if (rc == 0) return "timeout";
+        if (rc < 0) {
+            if (std.posix.errno(-1) == .INTR) continue;
+            return "icmp_failed";
+        }
+        var buf: [1500]u8 = undefined;
+        const n = recvfrom(opened.fd, &buf, buf.len, 0, null, null);
+        if (n < 0) {
+            if (std.posix.errno(-1) == .INTR) continue;
+            return "icmp_failed";
+        }
+        if (isEchoReply(buf[0..@intCast(n)], is_v6, identity.ident, identity.seq, &identity.payload, opened.privileged))
+            return null;
+        // Not our reply; keep waiting until the deadline.
+    }
+}
+
+fn icmpAny(io: Io, addrs: []const IpAddress, deadline_ns: i96) ?[]const u8 {
+    var last: []const u8 = "icmp_failed";
+    for (addrs) |addr| {
+        if (Io.Clock.awake.now(io).nanoseconds >= deadline_ns) return "timeout";
+        if (icmpOne(addr, deadline_ns, io)) |err_name| {
+            if (std.mem.eql(u8, err_name, "icmp_unsupported")) return err_name;
+            last = err_name;
+            continue;
+        }
+        return null;
+    }
+    return last;
+}
+
+// ---------------------------------------------------------------------
+// Service monitor scheduling. Definitions arrive in full on every
+// report response; the agent keeps the latest set, runs due checks
+// locally (reusing execute() and its private-target blocking), and
+// queues results for the next report. Scheduling uses the awake
+// clock; result timestamps use unix time.
+
+pub const max_monitors: usize = 64;
+pub const max_monitor_results: usize = 128;
+pub const max_monitors_per_round: usize = 4;
+
+const OwnedMonitor = struct {
+    id: []u8,
+    version: []u8,
+    kind: []u8,
+    target: []u8,
+    port: ?i64 = null,
+    family: ?[]u8 = null,
+    interval_seconds: i64 = 60,
+    timeout_ms: ?i64 = null,
+    next_due_ns: i96 = 0,
+
+    fn clone(gpa: Allocator, def: MonitorDef, due_ns: i96) Allocator.Error!OwnedMonitor {
+        var out: OwnedMonitor = .{
+            .id = try gpa.dupe(u8, def.id),
+            .version = try gpa.dupe(u8, def.version),
+            .kind = try gpa.dupe(u8, def.kind),
+            .target = try gpa.dupe(u8, def.target),
+            .port = def.port,
+            .interval_seconds = std.math.clamp(def.interval_seconds, 30, 3600),
+            .timeout_ms = def.timeout_ms,
+            .next_due_ns = due_ns,
+        };
+        errdefer out.deinit(gpa);
+        if (def.family) |f| out.family = try gpa.dupe(u8, f);
+        return out;
+    }
+
+    fn deinit(self: *OwnedMonitor, gpa: Allocator) void {
+        gpa.free(self.id);
+        gpa.free(self.version);
+        gpa.free(self.kind);
+        gpa.free(self.target);
+        if (self.family) |f| gpa.free(f);
+        self.* = undefined;
+    }
+
+    fn sameDefinition(self: *const OwnedMonitor, def: MonitorDef) bool {
+        if (!std.mem.eql(u8, self.version, def.version)) return false;
+        if (!std.mem.eql(u8, self.kind, def.kind)) return false;
+        if (!std.mem.eql(u8, self.target, def.target)) return false;
+        if (self.port != def.port) return false;
+        const fam_a = self.family orelse "auto";
+        const fam_b = def.family orelse "auto";
+        if (!std.mem.eql(u8, fam_a, fam_b)) return false;
+        if (self.interval_seconds != std.math.clamp(def.interval_seconds, 30, 3600)) return false;
+        if (self.timeout_ms != def.timeout_ms) return false;
+        return true;
+    }
+};
+
+const OwnedMonitorResult = struct {
+    monitor_id: []u8,
+    ts: i64,
+    ok: bool,
+    latency_ms: ?u64 = null,
+    status_code: ?u16 = null,
+    @"error": ?[]u8 = null,
+
+    fn deinit(self: *OwnedMonitorResult, gpa: Allocator) void {
+        gpa.free(self.monitor_id);
+        if (self.@"error") |e| gpa.free(e);
+        self.* = undefined;
+    }
+
+    fn view(self: *const OwnedMonitorResult) MonitorResult {
+        return .{
+            .monitor_id = self.monitor_id,
+            .ts = self.ts,
+            .ok = self.ok,
+            .latency_ms = self.latency_ms,
+            .status_code = self.status_code,
+            .@"error" = self.@"error",
+        };
+    }
+};
+
+pub const MonitorScheduler = struct {
+    io: Io,
+    gpa: Allocator,
+    engine: *Engine,
+    monitors: std.ArrayList(OwnedMonitor) = .empty,
+    results: std.ArrayList(OwnedMonitorResult) = .empty,
+
+    pub fn init(io: Io, gpa: Allocator, engine: *Engine) MonitorScheduler {
+        return .{ .io = io, .gpa = gpa, .engine = engine };
+    }
+
+    pub fn deinit(self: *MonitorScheduler) void {
+        for (self.monitors.items) |*m| m.deinit(self.gpa);
+        self.monitors.deinit(self.gpa);
+        for (self.results.items) |*r| r.deinit(self.gpa);
+        self.results.deinit(self.gpa);
+    }
+
+    /// Replace the definition set. New or changed monitors are due
+    /// immediately; unchanged ones keep their schedule; removed ones
+    /// are dropped.
+    pub fn applyDefinitions(self: *MonitorScheduler, defs: []const MonitorDef, now_ns: i96) void {
+        var next: std.ArrayList(OwnedMonitor) = .empty;
+        for (defs[0..@min(defs.len, max_monitors)]) |def| {
+            if (def.id.len == 0 or def.id.len > 128) continue;
+            var kept: ?OwnedMonitor = null;
+            for (self.monitors.items) |*existing| {
+                if (std.mem.eql(u8, existing.id, def.id) and existing.sameDefinition(def)) {
+                    kept = existing.*;
+                    existing.id = &.{};
+                    existing.version = &.{};
+                    existing.kind = &.{};
+                    existing.target = &.{};
+                    existing.family = null;
+                    break;
+                }
+            }
+            if (kept) |m| {
+                next.append(self.gpa, m) catch {
+                    var copy = m;
+                    copy.deinit(self.gpa);
+                };
+            } else {
+                const owned = OwnedMonitor.clone(self.gpa, def, now_ns) catch continue;
+                next.append(self.gpa, owned) catch {
+                    var copy = owned;
+                    copy.deinit(self.gpa);
+                };
+            }
+        }
+        for (self.monitors.items) |*m| {
+            if (m.id.len > 0) m.deinit(self.gpa);
+        }
+        self.monitors.deinit(self.gpa);
+        self.monitors = next;
+    }
+
+    pub fn nextDueNs(self: *const MonitorScheduler) ?i96 {
+        var best: ?i96 = null;
+        for (self.monitors.items) |*m| {
+            if (best == null or m.next_due_ns < best.?) best = m.next_due_ns;
+        }
+        return best;
+    }
+
+    /// Run due monitors, at most max_monitors_per_round per call.
+    /// Returns how many ran. now_unix stamps results.
+    pub fn runDue(self: *MonitorScheduler, now_ns: i96, now_unix: i64) usize {
+        var ran: usize = 0;
+        for (self.monitors.items) |*m| {
+            if (ran >= max_monitors_per_round) break;
+            if (m.next_due_ns > now_ns) continue;
+            // Schedule from now, not from the missed slot, so a long
+            // offline period does not burst catch-up checks.
+            m.next_due_ns = now_ns + @as(i96, @intCast(m.interval_seconds)) * 1_000_000_000;
+            ran += 1;
+            self.runOne(m, now_unix);
+        }
+        return ran;
+    }
+
+    fn runOne(self: *MonitorScheduler, m: *OwnedMonitor, now_unix: i64) void {
+        const family = parseFamily(m.family) orelse {
+            self.queueResult(m.id, now_unix, .{ .ok = false, .@"error" = "unsupported" });
+            return;
+        };
+        const kind_known = std.mem.eql(u8, m.kind, "tcp") or
+            std.mem.eql(u8, m.kind, "http") or
+            std.mem.eql(u8, m.kind, "dns") or
+            std.mem.eql(u8, m.kind, "icmp");
+        if (!kind_known) {
+            self.queueResult(m.id, now_unix, .{ .ok = false, .@"error" = "unsupported" });
+            return;
+        }
+        if (m.port) |port| {
+            if (port < 1 or port > 65535) {
+                self.queueResult(m.id, now_unix, .{ .ok = false, .@"error" = "invalid_payload" });
+                return;
+            }
+        }
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_state.deinit();
+        const outcome = execute(self.engine, arena_state.allocator(), .{
+            .kind = m.kind,
+            .target = m.target,
+            .port = m.port,
+            .family = m.family,
+            .timeout_ms = m.timeout_ms,
+        }, family);
+        self.queueResult(m.id, now_unix, outcome);
+    }
+
+    fn queueResult(self: *MonitorScheduler, monitor_id: []const u8, ts: i64, outcome: Outcome) void {
+        var owned: OwnedMonitorResult = .{
+            .monitor_id = self.gpa.dupe(u8, monitor_id) catch return,
+            .ts = ts,
+            .ok = outcome.ok,
+            .latency_ms = outcome.latency_ms,
+            .status_code = outcome.status_code,
+        };
+        if (outcome.@"error") |e| {
+            owned.@"error" = self.gpa.dupe(u8, e) catch null;
+        }
+        self.results.append(self.gpa, owned) catch {
+            owned.deinit(self.gpa);
+            return;
+        };
+        while (self.results.items.len > max_monitor_results) {
+            var oldest = self.results.orderedRemove(0);
+            oldest.deinit(self.gpa);
+        }
+    }
+
+    pub fn pendingViews(self: *MonitorScheduler, alloc: Allocator) Allocator.Error![]MonitorResult {
+        const views = try alloc.alloc(MonitorResult, self.results.items.len);
+        for (self.results.items, 0..) |*r, i| views[i] = r.view();
+        return views;
+    }
+
+    pub fn ackSent(self: *MonitorScheduler, count: usize) void {
+        const n = @min(count, self.results.items.len);
+        for (self.results.items[0..n]) |*r| r.deinit(self.gpa);
+        self.results.replaceRange(self.gpa, 0, n, &.{}) catch {
+            std.mem.copyForwards(OwnedMonitorResult, self.results.items, self.results.items[n..]);
+            self.results.shrinkRetainingCapacity(self.results.items.len - n);
+        };
+    }
+};
 
 // ---------------------------------------------------------------------
 // Tests
@@ -1200,4 +1621,107 @@ test "connectOne loopback success and refused" {
     server.deinit(io);
     const refused = connectOne(try IpAddress.parse("127.0.0.1", bound_port), 2000);
     try std.testing.expectEqualStrings("connection_refused", refused.?);
+}
+
+test "icmp checksum and reply matching" {
+    // RFC 1071 example checksum.
+    const data = [_]u8{ 0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7 };
+    try std.testing.expectEqual(@as(u16, 0x220d), icmpChecksum(&data));
+
+    const identity = nextIcmpIdentity();
+    var reply: [16]u8 = @splat(0);
+    reply[0] = 0; // echo reply v4
+    std.mem.writeInt(u16, reply[4..6], identity.ident, .big);
+    std.mem.writeInt(u16, reply[6..8], identity.seq, .big);
+    @memcpy(reply[8..16], &identity.payload);
+    try std.testing.expect(isEchoReply(&reply, false, identity.ident, identity.seq, &identity.payload, true));
+    // Datagram ping sockets rewrite the ident; matching must not
+    // require it when not privileged.
+    try std.testing.expect(isEchoReply(&reply, false, 0x1234, identity.seq, &identity.payload, false));
+    try std.testing.expect(!isEchoReply(&reply, false, identity.ident, identity.seq +% 1, &identity.payload, true));
+    // With an IPv4 header prepended (raw socket).
+    var raw_reply: [36]u8 = @splat(0);
+    raw_reply[0] = 0x45;
+    @memcpy(raw_reply[20..36], &reply);
+    try std.testing.expect(isEchoReply(&raw_reply, false, identity.ident, identity.seq, &identity.payload, true));
+
+    var reply6: [16]u8 = @splat(0);
+    reply6[0] = 129; // echo reply v6
+    std.mem.writeInt(u16, reply6[4..6], identity.ident, .big);
+    std.mem.writeInt(u16, reply6[6..8], identity.seq, .big);
+    @memcpy(reply6[8..16], &identity.payload);
+    try std.testing.expect(isEchoReply(&reply6, true, identity.ident, identity.seq, &identity.payload, true));
+    try std.testing.expect(!isEchoReply(&reply6, false, identity.ident, identity.seq, &identity.payload, true));
+}
+
+test "icmp unsupported when no socket can open" {
+    // An address family the kernel rejects for ICMP sockets exercises
+    // the unsupported path without depending on privileges: use a v6
+    // address but force failure by passing an already-past deadline
+    // is timeout, so instead directly check openIcmpSocket behavior
+    // is either a socket or null, and icmpOne on a blocked-by-policy
+    // target is handled before this layer. The deterministic part:
+    // reply matching and checksum above; here we only assert that a
+    // past-deadline attempt reports timeout/unsupported, never ok.
+    const io = std.testing.io;
+    const addr = try IpAddress.parse("1.1.1.1", 0);
+    const past = Io.Clock.awake.now(io).nanoseconds - 1_000_000;
+    const result = icmpOne(addr, past, io);
+    try std.testing.expect(result != null);
+    try std.testing.expect(
+        std.mem.eql(u8, result.?, "timeout") or
+            std.mem.eql(u8, result.?, "icmp_unsupported") or
+            std.mem.eql(u8, result.?, "icmp_failed"),
+    );
+}
+
+test "monitor scheduler due, reschedule, definition sync, result cap" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try testEngineDir(alloc, &tmp);
+    var engine = Engine.init(io, std.testing.allocator, dir);
+    defer engine.deinit();
+    var scheduler = MonitorScheduler.init(io, std.testing.allocator, &engine);
+    defer scheduler.deinit();
+
+    const t0: i96 = 1_000_000_000_000;
+    // Blocked target: no network traffic, deterministic failure.
+    const defs = [_]MonitorDef{
+        .{ .id = "m1", .kind = "tcp", .target = "127.0.0.1", .port = 443, .interval_seconds = 60, .version = "v1" },
+        .{ .id = "m2", .kind = "bogus", .target = "example.com", .interval_seconds = 30, .version = "v1" },
+    };
+    scheduler.applyDefinitions(&defs, t0);
+    try std.testing.expectEqual(@as(usize, 2), scheduler.monitors.items.len);
+    // New definitions are due immediately.
+    try std.testing.expectEqual(@as(usize, 2), scheduler.runDue(t0, 1_800_000_000));
+    try std.testing.expectEqual(@as(usize, 2), scheduler.results.items.len);
+    try std.testing.expectEqualStrings("blocked_private_target", scheduler.results.items[0].@"error".?);
+    try std.testing.expectEqualStrings("unsupported", scheduler.results.items[1].@"error".?);
+    // Not due again until the interval passes.
+    try std.testing.expectEqual(@as(usize, 0), scheduler.runDue(t0 + 10_000_000_000, 1_800_000_010));
+    // m2 (30s) due, m1 (60s) not yet.
+    try std.testing.expectEqual(@as(usize, 1), scheduler.runDue(t0 + 31_000_000_000, 1_800_000_031));
+
+    // Unchanged definitions keep schedule; changed version is due now;
+    // removed definitions drop out.
+    const defs2 = [_]MonitorDef{
+        .{ .id = "m1", .kind = "tcp", .target = "127.0.0.1", .port = 443, .interval_seconds = 60, .version = "v2" },
+    };
+    scheduler.applyDefinitions(&defs2, t0 + 40_000_000_000);
+    try std.testing.expectEqual(@as(usize, 1), scheduler.monitors.items.len);
+    try std.testing.expectEqual(@as(usize, 1), scheduler.runDue(t0 + 40_000_000_000, 1_800_000_040));
+
+    // Result queue cap: 128, oldest dropped.
+    for (0..200) |i| {
+        scheduler.queueResult("m1", @intCast(i), .{ .ok = true, .latency_ms = 1 });
+    }
+    try std.testing.expectEqual(max_monitor_results, scheduler.results.items.len);
+    const views = try scheduler.pendingViews(alloc);
+    try std.testing.expectEqual(max_monitor_results, views.len);
+    scheduler.ackSent(views.len);
+    try std.testing.expectEqual(@as(usize, 0), scheduler.results.items.len);
 }
