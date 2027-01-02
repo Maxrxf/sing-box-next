@@ -214,7 +214,7 @@ func (a *app) menuServiceRunning(name string) bool {
 func (a *app) mainMenu() {
 	for {
 		if isTTY(os.Stdout) {
-			fmt.Fprint(a.out, "\033[H\033[2J")
+			fmt.Fprint(a.outW(), "\033[H\033[2J")
 		}
 		static := menuStaticInfoCached()
 		sbVer := a.menuInstalledVersion()
