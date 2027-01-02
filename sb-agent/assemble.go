@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -708,7 +710,9 @@ func parseOrdered(data []byte) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if dec.More() {
+	// 尾部须为 EOF：dec.More() 在顶层遇 ']'/'}' 返回 false，
+	// 会吞掉尾随闭合符（"0]" 被接受为 0），故用 Token 查 EOF。
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("JSON 尾部多余内容")
 	}
 	return v, nil
