@@ -120,6 +120,7 @@ jobs:
       - name: Publish dev prerelease assets
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           if ! gh release view sub-agent-dev >/dev/null 2>&1; then
             gh release create sub-agent-dev --prerelease --target "$GITHUB_SHA" \
