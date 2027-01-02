@@ -149,10 +149,14 @@ func (c *collector) sample(now time.Time) Sample {
 	if limit := cgroupMemoryLimit(c.root); limit > 0 && (s.MemoryTotal == 0 || limit < s.MemoryTotal) {
 		s.MemoryTotal = limit
 	}
-	if used := cgroupMemoryCurrent(c.root); used > 0 && s.MemoryTotal > 0 {
-		s.MemoryUsed = minUint64(used, s.MemoryTotal)
-	} else if avail := mem["MemAvailable"]; s.MemoryTotal > avail {
+	// Match the usual probe口径 (Nezha/gopsutil): used = total - available.
+	// cgroup memory.current includes reclaimable page cache and overstates
+	// usage by roughly the cache size, so only use the cgroup working set
+	// when /proc/meminfo is host-wide and larger than the cgroup limit.
+	if avail := mem["MemAvailable"]; avail > 0 && avail <= s.MemoryTotal {
 		s.MemoryUsed = s.MemoryTotal - avail
+	} else if used := cgroupMemoryWorkingSet(c.root); used > 0 && s.MemoryTotal > 0 {
+		s.MemoryUsed = minUint64(used, s.MemoryTotal)
 	}
 	s.SwapTotal = mem["SwapTotal"]
 	if free := mem["SwapFree"]; s.SwapTotal > free {
@@ -382,10 +386,35 @@ func cgroupMemoryLimit(root string) uint64 {
 	return 0
 }
 
-func cgroupMemoryCurrent(root string) uint64 {
+func cgroupMemoryWorkingSet(root string) uint64 {
 	for _, rel := range []string{"sys/fs/cgroup/memory.current", "sys/fs/cgroup/memory/memory.usage_in_bytes"} {
 		n, err := strconv.ParseUint(readTrim(filepath.Join(root, rel)), 10, 64)
-		if err == nil && n > 0 {
+		if err != nil || n == 0 {
+			continue
+		}
+		statRel := "sys/fs/cgroup/memory.stat"
+		if strings.Contains(rel, "/memory/") {
+			statRel = "sys/fs/cgroup/memory/memory.stat"
+		}
+		if inactive := cgroupStatValue(filepath.Join(root, statRel), "inactive_file"); inactive < n {
+			return n - inactive
+		}
+		return n
+	}
+	return 0
+}
+
+func cgroupStatValue(path, key string) uint64 {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) == 2 && fields[0] == key {
+			n, _ := strconv.ParseUint(fields[1], 10, 64)
 			return n
 		}
 	}
