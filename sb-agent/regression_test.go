@@ -290,7 +290,7 @@ func TestTemplateSemanticLint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if lintConfigSemantics(v.(jObj), false) {
+	if lintConfigSemantics(v.(jObj), false) == "" {
 		t.Error("合并后 detour 指向不存在节点应被精确 lint 拒绝")
 	}
 }
