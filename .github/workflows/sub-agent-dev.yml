@@ -1,0 +1,76 @@
+name: sub-agent-dev
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - "sub-agent/**"
+      - ".github/workflows/sub-agent-dev.yml"
+  pull_request:
+    branches: [dev]
+    paths:
+      - "sub-agent/**"
+      - ".github/workflows/sub-agent-dev.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sub-agent-dev-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  panel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Panel unit tests
+        working-directory: sub-agent/panel
+        run: |
+          npm test
+          node --check src/index.js
+          node --check src/quota.js
+          node --check public/app.js
+
+  agent:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [probe, node]
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: sub-agent/agent/go.mod
+      - name: Go vet (${{ matrix.variant }})
+        working-directory: sub-agent/agent
+        env:
+          CGO_ENABLED: "0"
+        run: go vet -tags ${{ matrix.variant }} ./...
+      - name: Go test (${{ matrix.variant }})
+        working-directory: sub-agent/agent
+        env:
+          CGO_ENABLED: "0"
+        run: go test -tags ${{ matrix.variant }} ./...
+      - name: Build linux/${{ matrix.arch }} (${{ matrix.variant }})
+        working-directory: sub-agent/agent
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/sub-agent"
+          go build -trimpath -tags ${{ matrix.variant }} -ldflags "-s -w -buildid=" \
+            -o "$RUNNER_TEMP/sub-agent/${{ matrix.variant }}-linux-${{ matrix.arch }}" .
+          file "$RUNNER_TEMP/sub-agent/${{ matrix.variant }}-linux-${{ matrix.arch }}"
+          ls -lh "$RUNNER_TEMP/sub-agent/${{ matrix.variant }}-linux-${{ matrix.arch }}"

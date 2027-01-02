@@ -1,0 +1,29 @@
+:root { color-scheme: light dark; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+* { box-sizing: border-box; }
+body { margin: 0; background: #0f172a; color: #e2e8f0; }
+header { display: flex; justify-content: space-between; gap: 1rem; align-items: center; padding: 1.25rem clamp(1rem, 4vw, 3rem); background: #111c33; border-bottom: 1px solid #263650; }
+h1, h2, h3 { margin: 0 0 .4rem; }
+header p, .muted { color: #94a3b8; }
+main { width: min(1100px, calc(100% - 2rem)); margin: 1.25rem auto 3rem; display: grid; gap: 1rem; }
+.card { background: #16213a; border: 1px solid #263650; border-radius: 14px; padding: 1rem; }
+.section-title { display: flex; justify-content: space-between; gap: 1rem; align-items: baseline; }
+.quota { text-align: right; color: #bfdbfe; font-size: .92rem; }
+.nodes { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: .8rem; }
+.node { background: #0f1a30; border: 1px solid #2b3d5f; border-radius: 12px; padding: .9rem; }
+.node-head { display: flex; justify-content: space-between; gap: .8rem; }
+.badge { border-radius: 999px; padding: .15rem .55rem; background: #334155; font-size: .8rem; white-space: nowrap; }
+.badge.online { background: #14532d; color: #bbf7d0; }
+.badge.offline { background: #7f1d1d; color: #fecaca; }
+.metrics { display: grid; grid-template-columns: 1fr 1fr; gap: .35rem .8rem; margin-top: .7rem; font-size: .92rem; }
+form { display: grid; gap: .8rem; }
+label { display: grid; gap: .3rem; }
+.check { display: flex; align-items: center; gap: .5rem; }
+input, textarea { width: 100%; border: 1px solid #3b4d6d; border-radius: 8px; padding: .65rem; background: #0b1426; color: inherit; }
+input[type="checkbox"] { width: auto; }
+button { border: 0; border-radius: 8px; padding: .65rem 1rem; background: #2563eb; color: white; cursor: pointer; font-weight: 650; }
+button:hover { background: #1d4ed8; }
+.protocols { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: .45rem; margin: .7rem 0; }
+.preview { margin: .8rem 0; line-height: 1.7; }
+.warning { color: #fca5a5; }
+.error { color: #fca5a5; min-height: 1.4em; }
+@media (max-width: 640px) { header { align-items: flex-start; flex-direction: column; } .quota { text-align: left; } }

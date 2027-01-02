@@ -1,0 +1,273 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import worker, { NodeState, __resetCachesForTest } from "../src/index.js";
+import { quotaPreview, validateBudgetPercent } from "../src/quota.js";
+
+class FakeStatement {
+  constructor(db, sql) {
+    this.db = db;
+    this.sql = sql.replace(/\s+/g, " ").trim();
+    this.args = [];
+  }
+  bind(...args) {
+    this.args = args;
+    return this;
+  }
+  async first() {
+    const rows = this.db.query(this.sql, this.args);
+    return rows[0] || null;
+  }
+  async all() {
+    return { results: this.db.query(this.sql, this.args) };
+  }
+  async run() {
+    return this.db.execute(this.sql, this.args);
+  }
+}
+
+class FakeDB {
+  constructor() {
+    this.settings = new Map([["budget_percent", "30"]]);
+    this.nodes = [];
+  }
+  prepare(sql) {
+    return new FakeStatement(this, sql);
+  }
+  query(sql, args) {
+    if (sql.includes("FROM settings")) {
+      const value = this.settings.get("budget_percent");
+      return value === undefined ? [] : [{ value }];
+    }
+    if (sql.includes("COUNT(*)")) {
+      return [{ count: this.nodes.filter((node) => node.token_hash).length }];
+    }
+    if (sql.includes("FROM nodes WHERE enroll_code_hash")) {
+      return this.nodes.filter((node) => node.enroll_code_hash === args[0]);
+    }
+    if (sql.includes("FROM nodes WHERE token_hash")) {
+      return this.nodes.filter((node) => node.token_hash === args[0]);
+    }
+    if (sql.includes("FROM nodes WHERE id")) {
+      return this.nodes.filter((node) => node.id === args[0]);
+    }
+    if (sql.includes("FROM nodes ORDER BY")) return [...this.nodes];
+    throw new Error(`unhandled query: ${sql}`);
+  }
+  execute(sql, args) {
+    if (sql.startsWith("INSERT INTO nodes")) {
+      const [id, name, remark, variant, proxy_enabled, settings_json, created_at, updated_at] = args;
+      this.nodes.push({
+        id, name, remark, variant, proxy_enabled, settings_json,
+        token_hash: null, enroll_code_hash: null, enroll_expires_at: null,
+        enrolled_at: null, static_json: null, created_at, updated_at,
+      });
+      return { meta: { changes: 1 } };
+    }
+    if (sql.includes("SET enroll_code_hash = ?")) {
+      const node = this.nodes.find((item) => item.id === args[3]);
+      if (!node) return { meta: { changes: 0 } };
+      node.enroll_code_hash = args[0];
+      node.enroll_expires_at = args[1];
+      node.updated_at = args[2];
+      return { meta: { changes: 1 } };
+    }
+    if (sql.includes("SET token_hash = ?")) {
+      const node = this.nodes.find((item) => item.id === args[4] && item.enroll_code_hash === args[5] && !item.token_hash);
+      if (!node) return { meta: { changes: 0 } };
+      node.token_hash = args[0];
+      node.enroll_code_hash = null;
+      node.enroll_expires_at = null;
+      node.enrolled_at = args[1];
+      node.static_json = args[2];
+      node.updated_at = args[3];
+      return { meta: { changes: 1 } };
+    }
+    if (sql.includes("SET name = ?")) {
+      const node = this.nodes.find((item) => item.id === args[6]);
+      if (!node) return { meta: { changes: 0 } };
+      [node.name, node.remark, node.variant, node.proxy_enabled, node.settings_json, node.updated_at] = args;
+      return { meta: { changes: 1 } };
+    }
+    if (sql.startsWith("INSERT INTO settings")) {
+      this.settings.set("budget_percent", args[0]);
+      return { meta: { changes: 1 } };
+    }
+    throw new Error(`unhandled execute: ${sql}`);
+  }
+}
+
+function makeEnv(overrides = {}) {
+  __resetCachesForTest();
+  const db = new FakeDB();
+  const states = new Map();
+  return {
+    DB: db,
+    ENVIRONMENT: "development",
+    ADMIN_DEV_BYPASS: "true",
+    NODE_STATE: {
+      idFromName: (name) => name,
+      get: (name) => {
+        if (!states.has(name)) {
+          const storage = new Map();
+          states.set(name, new NodeState({
+            storage: {
+              get: async (key) => storage.get(key),
+              put: async (key, value) => storage.set(key, value),
+            },
+          }));
+        }
+        const state = states.get(name);
+        return { fetch: (url, init) => state.fetch(new Request(url, init)) };
+      },
+    },
+    ...overrides,
+  };
+}
+
+async function call(env, path, options = {}) {
+  const response = await worker.fetch(new Request(`https://panel.example.com${path}`, options), env);
+  return { status: response.status, body: await response.json() };
+}
+
+function post(body, headers = {}) {
+  return {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  };
+}
+
+test("quota formula follows free-tier budget and warns at the 60 second cap", () => {
+  assert.equal(quotaPreview(1, 30).base_interval_seconds, 3);
+  assert.equal(quotaPreview(5, 30).base_interval_seconds, 15);
+  assert.equal(quotaPreview(10, 30).base_interval_seconds, 29);
+  assert.equal(quotaPreview(20, 30).base_interval_seconds, 58);
+  const capped = quotaPreview(21, 30);
+  assert.equal(capped.base_interval_seconds, 60);
+  assert.equal(capped.capped_at_60_seconds, true);
+  assert.equal(capped.over_budget, true);
+  assert.match(capped.warning, /60 秒上限/);
+  assert.throws(() => validateBudgetPercent(32));
+  assert.throws(() => validateBudgetPercent(5));
+});
+
+test("admin routes fail closed in production without Access configuration", async () => {
+  const env = makeEnv({ ENVIRONMENT: "production", ADMIN_DEV_BYPASS: "false" });
+  const result = await call(env, "/api/admin/nodes");
+  assert.equal(result.status, 503);
+  assert.equal(result.body.error.code, "access_not_configured");
+});
+
+test("enrollment code is hashed, single-use, and variant-bound", async () => {
+  const env = makeEnv();
+  const created = await call(env, "/api/admin/nodes", post({
+    name: "hk-1",
+    settings: { proxy_enabled: false },
+  }));
+  assert.equal(created.status, 201);
+  assert.match(created.body.install_command, /--variant probe --code /);
+  assert.notEqual(env.DB.nodes[0].enroll_code_hash, created.body.enroll_code);
+  assert.equal(env.DB.nodes[0].enroll_code_hash.length, 64);
+
+  const wrongVariant = await call(env, "/api/v1/enroll", post({
+    code: created.body.enroll_code,
+    variant: "node",
+    static: { hostname: "hk-1" },
+  }));
+  assert.equal(wrongVariant.status, 409);
+
+  const enrolled = await call(env, "/api/v1/enroll", post({
+    code: created.body.enroll_code,
+    variant: "probe",
+    static: { hostname: "hk-1" },
+  }));
+  assert.equal(enrolled.status, 201);
+  assert.equal(enrolled.body.node_id, created.body.node.id);
+  assert.ok(enrolled.body.token);
+  assert.notEqual(env.DB.nodes[0].token_hash, enrolled.body.token);
+
+  const reused = await call(env, "/api/v1/enroll", post({
+    code: created.body.enroll_code,
+    variant: "probe",
+  }));
+  assert.equal(reused.status, 401);
+});
+
+test("report requires token, stores latest state, and view heartbeat accelerates to 3 seconds", async () => {
+  const env = makeEnv();
+  const created = await call(env, "/api/admin/nodes", post({ name: "sg-1", settings: { proxy_enabled: true } }));
+  const enrolled = await call(env, "/api/v1/enroll", post({
+    code: created.body.enroll_code,
+    variant: "node",
+    static: { hostname: "sg-1" },
+  }));
+  assert.equal(enrolled.status, 201);
+
+  const settings = await call(env, "/api/admin/settings", {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ budget_percent: 10 }),
+  });
+  assert.equal(settings.status, 200);
+  assert.equal(settings.body.preview.base_interval_seconds, 9);
+
+  const unauthorized = await call(env, "/api/v1/report", post(
+    { seq: 1, samples: [{ cpu_percent: 10 }], events: [] },
+    { authorization: "Bearer wrong-token" },
+  ));
+  assert.equal(unauthorized.status, 401);
+
+  const report = await call(env, "/api/v1/report", post(
+    { seq: 1, samples: [{ cpu_percent: 10 }, { cpu_percent: 12 }], events: [] },
+    { authorization: `Bearer ${enrolled.body.token}` },
+  ));
+  assert.equal(report.status, 200);
+  assert.equal(report.body.next_interval_seconds, 9);
+  assert.deepEqual(report.body.commands, []);
+
+  const duplicate = await call(env, "/api/v1/report", post(
+    { seq: 1, samples: [{ cpu_percent: 99 }], events: [] },
+    { authorization: `Bearer ${enrolled.body.token}` },
+  ));
+  assert.equal(duplicate.body.duplicate, true);
+
+  const view = await call(env, `/api/admin/nodes/${created.body.node.id}/view`, post({}));
+  assert.equal(view.status, 200);
+  assert.equal(view.body.next_interval_seconds, 3);
+
+  const accelerated = await call(env, "/api/v1/report", post(
+    { seq: 2, samples: [{ cpu_percent: 13 }], events: [] },
+    { authorization: `Bearer ${enrolled.body.token}` },
+  ));
+  assert.equal(accelerated.body.next_interval_seconds, 3);
+
+  const nodes = await call(env, "/api/admin/nodes");
+  assert.equal(nodes.body.nodes[0].latest.cpu_percent, 13);
+  assert.equal(nodes.body.nodes[0].viewing, true);
+});
+
+test("settings preview and node patch validate inputs", async () => {
+  const env = makeEnv();
+  const invalid = await call(env, "/api/admin/settings", {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ budget_percent: 32 }),
+  });
+  assert.equal(invalid.status, 400);
+
+  const preview = await call(env, "/api/admin/settings?budget_percent=50");
+  assert.equal(preview.status, 200);
+  assert.equal(preview.body.budget_percent, 30);
+  assert.equal(preview.body.preview.budget_percent, 50);
+
+  const created = await call(env, "/api/admin/nodes", post({ name: "jp-1", settings: { proxy_enabled: false } }));
+  const patched = await call(env, `/api/admin/nodes/${created.body.node.id}`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ settings: { proxy_enabled: true, protocols: ["hy2"], ports: { hy2: 8443 } } }),
+  });
+  assert.equal(patched.status, 200);
+  assert.equal(patched.body.node.variant, "node");
+  assert.deepEqual(patched.body.node.settings.protocols, ["hy2"]);
+  assert.equal(patched.body.node.settings.ports.hy2, 8443);
+});

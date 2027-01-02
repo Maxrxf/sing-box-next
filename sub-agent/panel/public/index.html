@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>sub-agent 面板</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header>
+    <div>
+      <h1>sub-agent</h1>
+      <p>服务器探针与节点面板 · 第一期</p>
+    </div>
+    <div id="quota" class="quota">正在加载配额…</div>
+  </header>
+
+  <main>
+    <section class="card">
+      <div class="section-title">
+        <h2>节点</h2>
+        <span id="updated"></span>
+      </div>
+      <div id="nodes" class="nodes"></div>
+      <p id="empty" class="muted" hidden>还没有节点。先在下方添加节点，再复制安装命令到 VPS 执行。</p>
+    </section>
+
+    <section class="card">
+      <h2>添加节点</h2>
+      <form id="create-form">
+        <label>名称 <input name="name" required maxlength="80" placeholder="例如 hk-1"></label>
+        <label>备注 <input name="remark" maxlength="200"></label>
+        <label class="check"><input type="checkbox" name="proxy_enabled"> 启用 sing-box 代理（node 版）</label>
+        <div id="protocol-box" hidden>
+          <p class="muted">协议与参数为第一期占位设置，保存到该节点；期望配置应用在后续分期接入。</p>
+          <div id="protocols" class="protocols"></div>
+          <label>SNI <input name="sni" value="gateway.icloud.com"></label>
+          <label>CDN 优选地址 <input name="cdn_preferred" value="openai.com"></label>
+        </div>
+        <button type="submit">创建并生成安装命令</button>
+      </form>
+      <div id="install-box" hidden>
+        <h3>安装命令</h3>
+        <p class="muted">注册码 15 分钟内有效且只能使用一次。第一期 dev 二进制尚未正式发布，执行前需按 README 设置二进制下载地址。</p>
+        <textarea id="install-command" readonly rows="3"></textarea>
+        <button id="copy-command" type="button">复制安装命令</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>上报预算</h2>
+      <p class="muted">按 Workers Free 账号级 100,000 请求/天计算。默认 30%，可调 10%–90%，步进 5%。</p>
+      <label>预算比例 <span id="budget-value">30%</span>
+        <input id="budget" type="range" min="10" max="90" step="5" value="30">
+      </label>
+      <div id="budget-preview" class="preview"></div>
+      <button id="save-budget" type="button">保存预算比例</button>
+    </section>
+
+    <p id="error" class="error" role="alert"></p>
+  </main>
+  <script src="/app.js" defer></script>
+</body>
+</html>

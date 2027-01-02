@@ -1,0 +1,223 @@
+const PROTOCOLS = [
+  ["xtls-reality", "xtls+reality", 443],
+  ["hy2", "hy2", 443],
+  ["anytls-reality", "anytls+reality", 8443],
+  ["tuic", "tuic", 8443],
+  ["naive", "naive", 2053],
+  ["snell", "snell", 2083],
+  ["vless-ws-tls", "vless+ws+tls", 2096],
+];
+
+const state = { nodes: [], quota: null, budgetPercent: 30, pollTimer: null, viewTimer: null, viewedNodeId: null };
+const $ = (selector) => document.querySelector(selector);
+
+function showError(message = "") {
+  $("#error").textContent = message;
+}
+
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    ...options,
+    headers: { "content-type": "application/json", ...(options.headers || {}) },
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body?.error?.message || `请求失败：${response.status}`);
+  return body;
+}
+
+function escapeHTML(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (char) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[char]));
+}
+
+function formatPercent(value) {
+  return Number.isFinite(Number(value)) ? `${Number(value).toFixed(1)}%` : "—";
+}
+
+function formatBytes(value) {
+  const bytes = Number(value);
+  if (!Number.isFinite(bytes)) return "—";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let size = bytes;
+  let unit = 0;
+  while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit += 1; }
+  return `${size.toFixed(unit ? 1 : 0)} ${units[unit]}`;
+}
+
+function quotaText(quota) {
+  if (!quota) return "配额未知";
+  return `基础间隔 ${quota.base_interval_seconds} 秒 · 预计上报 ${quota.projected_daily_requests.toLocaleString()} / ${quota.free_daily_requests.toLocaleString()} 请求/天`;
+}
+
+function renderQuota() {
+  $("#quota").textContent = quotaText(state.quota);
+  renderBudgetPreview();
+}
+
+function previewQuota(percent) {
+  const nodes = state.quota?.node_count || 0;
+  const budget = Math.floor(100000 * percent / 100);
+  const raw = nodes === 0 ? 3 : Math.ceil(86400 * nodes / budget);
+  const interval = Math.min(60, Math.max(3, raw));
+  const projected = nodes === 0 ? 0 : Math.ceil(86400 * nodes / interval);
+  return { nodes, budget, raw, interval, projected, remaining: 100000 - projected, capped: raw > 60 };
+}
+
+function renderBudgetPreview() {
+  const percent = Number($("#budget").value);
+  $("#budget-value").textContent = `${percent}%`;
+  const preview = previewQuota(percent);
+  $("#budget-preview").innerHTML = `
+    已注册节点 ${preview.nodes} 台；上报预算 ${preview.budget.toLocaleString()} 请求/天；
+    基础间隔 <strong>${preview.interval} 秒</strong>；预计上报 ${preview.projected.toLocaleString()} 请求/天；
+    剩余 ${preview.remaining.toLocaleString()} 请求/天。
+    ${preview.capped ? '<div class="warning">警告：间隔已顶到 60 秒上限，预计上报仍超过所设预算。</div>' : ""}
+  `;
+}
+
+function renderNodes() {
+  $("#empty").hidden = state.nodes.length !== 0;
+  $("#nodes").innerHTML = state.nodes.map((node) => {
+    const latest = node.latest || {};
+    const statusText = node.status === "online" ? "在线" : node.status === "offline" ? "离线" : "待安装";
+    return `
+      <article class="node" data-node-id="${escapeHTML(node.id)}">
+        <div class="node-head">
+          <strong>${escapeHTML(node.name)}</strong>
+          <span class="badge ${escapeHTML(node.status)}">${statusText}</span>
+        </div>
+        <div class="muted">${escapeHTML(node.variant)} · ${node.proxy_enabled ? "代理开启" : "纯探针"}${node.remark ? ` · ${escapeHTML(node.remark)}` : ""}</div>
+        <div class="metrics">
+          <span>CPU ${formatPercent(latest.cpu_percent)}</span>
+          <span>内存 ${formatPercent(latest.memory_total ? latest.memory_used * 100 / latest.memory_total : NaN)}</span>
+          <span>磁盘 ${formatPercent(latest.disk_total ? latest.disk_used * 100 / latest.disk_total : NaN)}</span>
+          <span>负载 ${escapeHTML(latest.load1 ?? "—")}</span>
+          <span>下行 ${formatBytes(latest.net_rx_rate)}/s</span>
+          <span>上行 ${formatBytes(latest.net_tx_rate)}/s</span>
+          <span>连接 v4 ${escapeHTML(latest.tcp4 ?? "—")}</span>
+          <span>连接 v6 ${escapeHTML(latest.tcp6 ?? "—")}</span>
+        </div>
+        <div class="muted">最后上报：${escapeHTML(node.last_report_at || "尚未上报")}</div>
+        <button type="button" class="view-node" data-id="${escapeHTML(node.id)}">查看并加速到 3 秒</button>
+      </article>`;
+  }).join("");
+  document.querySelectorAll(".view-node").forEach((button) => {
+    button.addEventListener("click", () => startViewing(button.dataset.id));
+  });
+}
+
+async function refresh() {
+  if (document.hidden) return;
+  try {
+    const body = await api("/api/admin/nodes");
+    state.nodes = body.nodes;
+    state.quota = body.quota;
+    state.budgetPercent = body.settings.budget_percent;
+    $("#budget").value = state.budgetPercent;
+    $("#updated").textContent = `更新于 ${new Date().toLocaleTimeString()}`;
+    renderNodes();
+    renderQuota();
+    showError("");
+  } catch (err) {
+    showError(err.message);
+  }
+}
+
+function schedulePolling() {
+  clearInterval(state.pollTimer);
+  if (!document.hidden) state.pollTimer = setInterval(refresh, 5000);
+}
+
+async function sendViewHeartbeat() {
+  if (!state.viewedNodeId || document.hidden) return;
+  try {
+    await api(`/api/admin/nodes/${encodeURIComponent(state.viewedNodeId)}/view`, { method: "POST", body: "{}" });
+  } catch (err) {
+    showError(err.message);
+  }
+}
+
+function startViewing(nodeId) {
+  state.viewedNodeId = nodeId;
+  sendViewHeartbeat();
+  clearInterval(state.viewTimer);
+  state.viewTimer = setInterval(sendViewHeartbeat, 5000);
+}
+
+function renderProtocolInputs() {
+  $("#protocols").innerHTML = PROTOCOLS.map(([id, label, port]) => `
+    <label class="check">
+      <input type="checkbox" name="protocol" value="${id}" checked>
+      ${label} <input type="number" name="port-${id}" value="${port}" min="1" max="65535" aria-label="${label} 端口">
+    </label>`).join("");
+}
+
+$("#create-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = new FormData(event.currentTarget);
+  const proxyEnabled = form.get("proxy_enabled") === "on";
+  const protocols = form.getAll("protocol");
+  const ports = {};
+  for (const [id] of PROTOCOLS) ports[id] = Number(form.get(`port-${id}`));
+  try {
+    const body = await api("/api/admin/nodes", {
+      method: "POST",
+      body: JSON.stringify({
+        name: form.get("name"),
+        remark: form.get("remark"),
+        settings: {
+          proxy_enabled: proxyEnabled,
+          protocols,
+          ports,
+          sni: form.get("sni"),
+          cdn_preferred: form.get("cdn_preferred"),
+        },
+      }),
+    });
+    $("#install-command").value = body.install_command;
+    $("#install-box").hidden = false;
+    event.currentTarget.reset();
+    $("#protocol-box").hidden = true;
+    await refresh();
+  } catch (err) {
+    showError(err.message);
+  }
+});
+
+document.querySelector('[name="proxy_enabled"]').addEventListener("change", (event) => {
+  $("#protocol-box").hidden = !event.currentTarget.checked;
+});
+
+$("#copy-command").addEventListener("click", async () => {
+  await navigator.clipboard.writeText($("#install-command").value);
+  $("#copy-command").textContent = "已复制";
+  setTimeout(() => { $("#copy-command").textContent = "复制安装命令"; }, 1500);
+});
+
+$("#budget").addEventListener("input", renderBudgetPreview);
+$("#save-budget").addEventListener("click", async () => {
+  try {
+    const body = await api("/api/admin/settings", {
+      method: "PATCH",
+      body: JSON.stringify({ budget_percent: Number($("#budget").value) }),
+    });
+    state.quota = body.preview;
+    renderQuota();
+    showError("");
+  } catch (err) {
+    showError(err.message);
+  }
+});
+
+document.addEventListener("visibilitychange", () => {
+  schedulePolling();
+  if (!document.hidden) {
+    refresh();
+    sendViewHeartbeat();
+  }
+});
+
+renderProtocolInputs();
+refresh();
+schedulePolling();

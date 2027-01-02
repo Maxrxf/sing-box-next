@@ -1,0 +1,613 @@
+import { DEFAULT_BUDGET_PERCENT, quotaPreview, validateBudgetPercent } from "./quota.js";
+
+const PROTOCOLS = ["xtls-reality", "hy2", "anytls-reality", "tuic", "naive", "snell", "vless-ws-tls"];
+const DEFAULT_PORTS = {
+  "xtls-reality": 443,
+  hy2: 443,
+  "anytls-reality": 8443,
+  tuic: 8443,
+  naive: 2053,
+  snell: 2083,
+  "vless-ws-tls": 2096,
+};
+const ENROLL_TTL_MS = 15 * 60 * 1000;
+const VIEW_TTL_MS = 15 * 1000;
+const MAX_BODY_BYTES = 64 * 1024;
+
+let quotaCache = null;
+let accessKeysCache = null;
+
+export function __resetCachesForTest() {
+  quotaCache = null;
+  accessKeysCache = null;
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
+
+function error(message, status = 400, code = "bad_request") {
+  return json({ error: { code, message } }, status);
+}
+
+async function readJSON(request) {
+  const length = Number(request.headers.get("content-length") || 0);
+  if (length > MAX_BODY_BYTES) throw new HttpError(413, "request body too large", "body_too_large");
+  const text = await request.text();
+  if (new TextEncoder().encode(text).byteLength > MAX_BODY_BYTES) {
+    throw new HttpError(413, "request body too large", "body_too_large");
+  }
+  if (!text) return {};
+  try {
+    const value = JSON.parse(text);
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("object required");
+    return value;
+  } catch {
+    throw new HttpError(400, "invalid JSON object", "invalid_json");
+  }
+}
+
+class HttpError extends Error {
+  constructor(status, message, code = "bad_request") {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function cleanString(value, field, max, required = false) {
+  if (value === undefined || value === null) {
+    if (required) throw new HttpError(400, `${field} is required`);
+    return "";
+  }
+  if (typeof value !== "string") throw new HttpError(400, `${field} must be a string`);
+  const cleaned = value.trim();
+  if (required && !cleaned) throw new HttpError(400, `${field} is required`);
+  if (cleaned.length > max) throw new HttpError(400, `${field} is too long`);
+  return cleaned;
+}
+
+function cleanBool(value, field, fallback = false) {
+  if (value === undefined) return fallback;
+  if (typeof value !== "boolean") throw new HttpError(400, `${field} must be a boolean`);
+  return value;
+}
+
+function sanitizeJSON(value, depth = 0) {
+  if (depth > 6) throw new HttpError(400, "JSON is nested too deeply");
+  if (value === null || typeof value === "boolean") return value;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new HttpError(400, "numbers must be finite");
+    return value;
+  }
+  if (typeof value === "string") return value.slice(0, 2048);
+  if (Array.isArray(value)) {
+    if (value.length > 100) throw new HttpError(400, "array is too large");
+    return value.map((item) => sanitizeJSON(item, depth + 1));
+  }
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value);
+    if (entries.length > 100) throw new HttpError(400, "object has too many fields");
+    const out = {};
+    for (const [key, item] of entries) {
+      if (key.length > 80) throw new HttpError(400, "field name is too long");
+      out[key] = sanitizeJSON(item, depth + 1);
+    }
+    return out;
+  }
+  throw new HttpError(400, "unsupported JSON value");
+}
+
+function normalizeSettings(input = {}, existing = {}) {
+  const merged = { ...existing, ...input };
+  const proxyEnabled = cleanBool(merged.proxy_enabled, "proxy_enabled", false);
+  let protocols = merged.protocols === undefined ? [...PROTOCOLS] : merged.protocols;
+  if (!Array.isArray(protocols) || protocols.some((item) => !PROTOCOLS.includes(item))) {
+    throw new HttpError(400, "protocols contains an unsupported protocol");
+  }
+  protocols = [...new Set(protocols)];
+
+  const ports = { ...DEFAULT_PORTS, ...(merged.ports || {}) };
+  for (const protocol of PROTOCOLS) {
+    const port = Number(ports[protocol]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new HttpError(400, `ports.${protocol} must be from 1 to 65535`);
+    }
+    ports[protocol] = port;
+  }
+
+  const tunnelMode = merged.tunnel_mode === undefined ? "temporary" : merged.tunnel_mode;
+  if (!["temporary", "token"].includes(tunnelMode)) {
+    throw new HttpError(400, "tunnel_mode must be temporary or token");
+  }
+
+  return {
+    proxy_enabled: proxyEnabled,
+    protocols,
+    ports,
+    sni: cleanString(merged.sni ?? "gateway.icloud.com", "sni", 253),
+    node_name: cleanString(merged.node_name ?? "", "node_name", 120),
+    cdn_preferred: cleanString(merged.cdn_preferred ?? "openai.com", "cdn_preferred", 253),
+    warp_enabled: cleanBool(merged.warp_enabled, "warp_enabled", false),
+    stats_enabled: cleanBool(merged.stats_enabled, "stats_enabled", true),
+    auto_update_enabled: cleanBool(merged.auto_update_enabled, "auto_update_enabled", false),
+    tunnel_mode: tunnelMode,
+  };
+}
+
+function parseStoredJSON(value, fallback) {
+  if (!value) return fallback;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return fallback;
+  }
+}
+
+function randomToken(bytes = 32) {
+  const data = new Uint8Array(bytes);
+  crypto.getRandomValues(data);
+  let binary = "";
+  for (const byte of data) binary += String.fromCharCode(byte);
+  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+}
+
+async function sha256Hex(value) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function timingSafeEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+function base64URLToBytes(value) {
+  const padded = value.replaceAll("-", "+").replaceAll("_", "/").padEnd(Math.ceil(value.length / 4) * 4, "=");
+  const binary = atob(padded);
+  return Uint8Array.from(binary, (char) => char.charCodeAt(0));
+}
+
+function decodeJWTPart(value) {
+  return JSON.parse(new TextDecoder().decode(base64URLToBytes(value)));
+}
+
+async function verifyAccessJWT(request, env) {
+  if (env.ENVIRONMENT === "development" && env.ADMIN_DEV_BYPASS === "true") {
+    return { email: "dev@localhost", dev_bypass: true };
+  }
+  const teamDomain = String(env.ACCESS_TEAM_DOMAIN || "").replace(/\/$/, "");
+  const audience = String(env.ACCESS_AUD || "");
+  if (!teamDomain || !audience) {
+    throw new HttpError(503, "Cloudflare Access is not configured for admin routes", "access_not_configured");
+  }
+  const token = request.headers.get("cf-access-jwt-assertion");
+  if (!token) throw new HttpError(401, "Cloudflare Access authentication required", "access_required");
+  const parts = token.split(".");
+  if (parts.length !== 3) throw new HttpError(401, "invalid Cloudflare Access token", "access_invalid");
+  let header;
+  let payload;
+  try {
+    header = decodeJWTPart(parts[0]);
+    payload = decodeJWTPart(parts[1]);
+  } catch {
+    throw new HttpError(401, "invalid Cloudflare Access token", "access_invalid");
+  }
+  if (header.alg !== "RS256" || !header.kid) {
+    throw new HttpError(401, "invalid Cloudflare Access token", "access_invalid");
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const audiences = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+  if (payload.iss !== teamDomain || !audiences.includes(audience) || payload.exp <= now || (payload.nbf && payload.nbf > now)) {
+    throw new HttpError(401, "invalid Cloudflare Access token", "access_invalid");
+  }
+
+  if (!accessKeysCache || accessKeysCache.expiresAt < Date.now() || accessKeysCache.teamDomain !== teamDomain) {
+    const response = await fetch(`${teamDomain}/cdn-cgi/access/certs`);
+    if (!response.ok) throw new HttpError(503, "cannot load Cloudflare Access keys", "access_keys_unavailable");
+    const body = await response.json();
+    accessKeysCache = { teamDomain, keys: body.keys || [], expiresAt: Date.now() + 5 * 60 * 1000 };
+  }
+  const jwk = accessKeysCache.keys.find((key) => key.kid === header.kid);
+  if (!jwk) throw new HttpError(401, "unknown Cloudflare Access signing key", "access_invalid");
+  const key = await crypto.subtle.importKey(
+    "jwk",
+    jwk,
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["verify"],
+  );
+  const valid = await crypto.subtle.verify(
+    "RSASSA-PKCS1-v1_5",
+    key,
+    base64URLToBytes(parts[2]),
+    new TextEncoder().encode(`${parts[0]}.${parts[1]}`),
+  );
+  if (!valid) throw new HttpError(401, "invalid Cloudflare Access token", "access_invalid");
+  return { email: payload.email || payload.common_name || "", dev_bypass: false };
+}
+
+async function getSettings(env, force = false) {
+  if (!force && quotaCache && quotaCache.expiresAt > Date.now()) return quotaCache.value;
+  const [setting, count] = await Promise.all([
+    env.DB.prepare("SELECT value FROM settings WHERE key = 'budget_percent'").first(),
+    env.DB.prepare("SELECT COUNT(*) AS count FROM nodes WHERE token_hash IS NOT NULL").first(),
+  ]);
+  let percent = DEFAULT_BUDGET_PERCENT;
+  try {
+    percent = validateBudgetPercent(setting?.value ?? DEFAULT_BUDGET_PERCENT);
+  } catch {
+    percent = DEFAULT_BUDGET_PERCENT;
+  }
+  const value = { budget_percent: percent, enrolled_node_count: Number(count?.count || 0) };
+  quotaCache = { value, expiresAt: Date.now() + 15 * 1000 };
+  return value;
+}
+
+function invalidateQuotaCache() {
+  quotaCache = null;
+}
+
+async function currentQuota(env, percentOverride) {
+  const settings = await getSettings(env);
+  return quotaPreview(settings.enrolled_node_count, percentOverride ?? settings.budget_percent);
+}
+
+function nodeView(row, state = null) {
+  const settings = parseStoredJSON(row.settings_json, normalizeSettings());
+  const enrolled = Boolean(row.token_hash);
+  const lastReportAt = state?.received_at || null;
+  const online = Boolean(lastReportAt && Date.now() - Date.parse(lastReportAt) < 3 * 60 * 1000);
+  return {
+    id: row.id,
+    name: row.name,
+    remark: row.remark,
+    variant: row.variant,
+    proxy_enabled: Boolean(row.proxy_enabled),
+    settings,
+    status: !enrolled ? "pending_enroll" : online ? "online" : "offline",
+    enrolled,
+    enroll_expires_at: row.enroll_expires_at,
+    enrolled_at: row.enrolled_at,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    static: state?.static || parseStoredJSON(row.static_json, null),
+    latest: state?.latest || null,
+    last_seq: state?.seq ?? null,
+    last_report_at: lastReportAt,
+    viewing: Boolean(state?.view_until && state.view_until > Date.now()),
+  };
+}
+
+async function getNodeRow(env, id) {
+  return env.DB.prepare("SELECT * FROM nodes WHERE id = ?").bind(id).first();
+}
+
+async function getNodeState(env, id) {
+  const stub = env.NODE_STATE.get(env.NODE_STATE.idFromName(id));
+  const response = await stub.fetch("https://node-state/state");
+  if (!response.ok) return null;
+  return response.json();
+}
+
+function installCommand(request, code, variant) {
+  const origin = new URL(request.url).origin;
+  return `curl -fsSL https://raw.githubusercontent.com/Maxrxf/sing-box-next/dev/sub-agent/install.sh | sh -s -- --panel ${origin} --variant ${variant} --code ${code}`;
+}
+
+async function createEnrollCode(env, nodeId) {
+  const code = randomToken(24);
+  const expiresAt = new Date(Date.now() + ENROLL_TTL_MS).toISOString();
+  await env.DB.prepare(
+    "UPDATE nodes SET enroll_code_hash = ?, enroll_expires_at = ?, updated_at = ? WHERE id = ?",
+  )
+    .bind(await sha256Hex(code), expiresAt, new Date().toISOString(), nodeId)
+    .run();
+  return { code, expiresAt };
+}
+
+async function handleEnroll(request, env) {
+  const body = await readJSON(request);
+  const code = cleanString(body.code, "code", 200, true);
+  const variant = cleanString(body.variant, "variant", 20, true);
+  if (!["probe", "node"].includes(variant)) throw new HttpError(400, "variant must be probe or node");
+  const staticInfo = body.static === undefined ? null : sanitizeJSON(body.static);
+  const codeHash = await sha256Hex(code);
+  const row = await env.DB.prepare("SELECT * FROM nodes WHERE enroll_code_hash = ?").bind(codeHash).first();
+  if (!row || !timingSafeEqual(row.enroll_code_hash || "", codeHash)) {
+    throw new HttpError(401, "enrollment code is invalid", "enroll_invalid");
+  }
+  if (row.variant !== variant) throw new HttpError(409, "enrollment code variant mismatch", "variant_mismatch");
+  if (!row.enroll_expires_at || Date.parse(row.enroll_expires_at) <= Date.now()) {
+    throw new HttpError(410, "enrollment code has expired", "enroll_expired");
+  }
+  if (row.token_hash) throw new HttpError(409, "node is already enrolled", "already_enrolled");
+
+  const token = randomToken(32);
+  const now = new Date().toISOString();
+  const result = await env.DB.prepare(
+    `UPDATE nodes
+       SET token_hash = ?, enroll_code_hash = NULL, enroll_expires_at = NULL,
+           enrolled_at = ?, static_json = ?, updated_at = ?
+     WHERE id = ? AND enroll_code_hash = ? AND token_hash IS NULL`,
+  )
+    .bind(await sha256Hex(token), now, staticInfo ? JSON.stringify(staticInfo) : null, now, row.id, codeHash)
+    .run();
+  if (!result.meta || result.meta.changes !== 1) {
+    throw new HttpError(409, "enrollment code has already been used", "enroll_used");
+  }
+  invalidateQuotaCache();
+  const quota = await currentQuota(env);
+  return json({
+    node_id: row.id,
+    token,
+    variant: row.variant,
+    settings: parseStoredJSON(row.settings_json, normalizeSettings()),
+    next_interval_seconds: quota.base_interval_seconds,
+  }, 201);
+}
+
+async function handleReport(request, env) {
+  const authorization = request.headers.get("authorization") || "";
+  const match = authorization.match(/^Bearer\s+(.+)$/i);
+  if (!match) throw new HttpError(401, "Bearer token required", "token_required");
+  const tokenHash = await sha256Hex(match[1].trim());
+  const row = await env.DB.prepare("SELECT * FROM nodes WHERE token_hash = ?").bind(tokenHash).first();
+  if (!row || !timingSafeEqual(row.token_hash || "", tokenHash)) {
+    throw new HttpError(401, "node token is invalid", "token_invalid");
+  }
+
+  const body = await readJSON(request);
+  if (!Number.isSafeInteger(body.seq) || body.seq < 0) throw new HttpError(400, "seq must be a non-negative integer");
+  const samples = body.samples === undefined ? [] : body.samples;
+  const events = body.events === undefined ? [] : body.events;
+  if (!Array.isArray(samples) || samples.length > 100) throw new HttpError(400, "samples must be an array of at most 100 items");
+  if (!Array.isArray(events) || events.length > 100) throw new HttpError(400, "events must be an array of at most 100 items");
+  const cleanSamples = samples.map((sample) => sanitizeJSON(sample));
+  const cleanEvents = events.map((event) => sanitizeJSON(event));
+  const staticInfo = body.static === undefined ? undefined : sanitizeJSON(body.static);
+
+  const stub = env.NODE_STATE.get(env.NODE_STATE.idFromName(row.id));
+  const stateResponse = await stub.fetch("https://node-state/report", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      seq: body.seq,
+      samples: cleanSamples,
+      events: cleanEvents,
+      static: staticInfo,
+      received_at: new Date().toISOString(),
+    }),
+  });
+  if (!stateResponse.ok) throw new HttpError(503, "node state is unavailable", "state_unavailable");
+  const state = await stateResponse.json();
+  const quota = await currentQuota(env);
+  return json({
+    ok: true,
+    duplicate: Boolean(state.duplicate),
+    next_interval_seconds: state.viewing ? 3 : quota.base_interval_seconds,
+    commands: [],
+  });
+}
+
+async function handleAdminNodes(request, env) {
+  const { results } = await env.DB.prepare("SELECT * FROM nodes ORDER BY created_at ASC").all();
+  const states = await Promise.all(results.map((row) => getNodeState(env, row.id).catch(() => null)));
+  const settings = await getSettings(env, true);
+  return json({
+    nodes: results.map((row, index) => nodeView(row, states[index])),
+    settings: { budget_percent: settings.budget_percent },
+    quota: quotaPreview(settings.enrolled_node_count, settings.budget_percent),
+  });
+}
+
+async function handleCreateNode(request, env) {
+  const body = await readJSON(request);
+  const name = cleanString(body.name, "name", 80, true);
+  const remark = cleanString(body.remark ?? "", "remark", 200);
+  const settings = normalizeSettings(body.settings || body);
+  const variant = settings.proxy_enabled ? "node" : "probe";
+  if (body.variant !== undefined && body.variant !== variant) {
+    throw new HttpError(400, "variant does not match proxy_enabled");
+  }
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+  await env.DB.prepare(
+    `INSERT INTO nodes
+      (id, name, remark, variant, proxy_enabled, settings_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(id, name, remark, variant, settings.proxy_enabled ? 1 : 0, JSON.stringify(settings), now, now)
+    .run();
+  const enroll = await createEnrollCode(env, id);
+  const row = await getNodeRow(env, id);
+  return json({
+    node: nodeView(row),
+    enroll_code: enroll.code,
+    enroll_expires_at: enroll.expiresAt,
+    install_command: installCommand(request, enroll.code, row.variant),
+  }, 201);
+}
+
+async function handlePatchNode(request, env, id) {
+  const row = await getNodeRow(env, id);
+  if (!row) throw new HttpError(404, "node not found", "node_not_found");
+  const body = await readJSON(request);
+  const name = body.name === undefined ? row.name : cleanString(body.name, "name", 80, true);
+  const remark = body.remark === undefined ? row.remark : cleanString(body.remark, "remark", 200);
+  const existingSettings = parseStoredJSON(row.settings_json, normalizeSettings());
+  const settings = normalizeSettings(body.settings || body, existingSettings);
+  const variant = settings.proxy_enabled ? "node" : "probe";
+  if (body.variant !== undefined && body.variant !== variant) {
+    throw new HttpError(400, "variant does not match proxy_enabled");
+  }
+  const now = new Date().toISOString();
+  await env.DB.prepare(
+    "UPDATE nodes SET name = ?, remark = ?, variant = ?, proxy_enabled = ?, settings_json = ?, updated_at = ? WHERE id = ?",
+  )
+    .bind(name, remark, variant, settings.proxy_enabled ? 1 : 0, JSON.stringify(settings), now, id)
+    .run();
+
+  let enroll = null;
+  if (body.regenerate_enroll_code === true) {
+    if (row.token_hash && variant === row.variant) {
+      throw new HttpError(409, "enrolled node does not need a new enrollment code", "already_enrolled");
+    }
+    enroll = await createEnrollCode(env, id);
+  }
+  const updated = await getNodeRow(env, id);
+  return json({
+    node: nodeView(updated, await getNodeState(env, id).catch(() => null)),
+    replacement_required: Boolean(row.token_hash && variant !== row.variant),
+    ...(enroll
+      ? {
+          enroll_code: enroll.code,
+          enroll_expires_at: enroll.expiresAt,
+          install_command: installCommand(request, enroll.code, updated.variant),
+        }
+      : {}),
+  });
+}
+
+async function handleViewNode(env, id) {
+  const row = await getNodeRow(env, id);
+  if (!row) throw new HttpError(404, "node not found", "node_not_found");
+  const stub = env.NODE_STATE.get(env.NODE_STATE.idFromName(id));
+  const response = await stub.fetch("https://node-state/view", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ view_until: Date.now() + VIEW_TTL_MS }),
+  });
+  if (!response.ok) throw new HttpError(503, "node state is unavailable", "state_unavailable");
+  const state = await response.json();
+  return json({ ok: true, node_id: id, viewing: true, view_until: state.view_until, next_interval_seconds: 3 });
+}
+
+async function handleSettings(request, env) {
+  if (request.method === "GET") {
+    const url = new URL(request.url);
+    const previewPercent = url.searchParams.get("budget_percent");
+    const settings = await getSettings(env, true);
+    const percent = previewPercent === null ? settings.budget_percent : validateBudgetPercent(previewPercent);
+    return json({
+      budget_percent: settings.budget_percent,
+      preview: quotaPreview(settings.enrolled_node_count, percent),
+    });
+  }
+  const body = await readJSON(request);
+  let percent;
+  try {
+    percent = validateBudgetPercent(body.budget_percent);
+  } catch (err) {
+    throw new HttpError(400, err.message);
+  }
+  await env.DB.prepare(
+    `INSERT INTO settings (key, value, updated_at) VALUES ('budget_percent', ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+  )
+    .bind(String(percent), new Date().toISOString())
+    .run();
+  invalidateQuotaCache();
+  const settings = await getSettings(env, true);
+  return json({ budget_percent: percent, preview: quotaPreview(settings.enrolled_node_count, percent) });
+}
+
+export class NodeState {
+  constructor(ctx) {
+    this.ctx = ctx;
+    this.state = null;
+  }
+
+  async load() {
+    if (!this.state) this.state = (await this.ctx.storage.get("state")) || null;
+    return this.state;
+  }
+
+  async save() {
+    await this.ctx.storage.put("state", this.state);
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    const current = await this.load();
+    if (request.method === "GET" && url.pathname === "/state") {
+      return json(current || { seq: null, latest: null, received_at: null, view_until: 0, viewing: false });
+    }
+    if (request.method === "POST" && url.pathname === "/view") {
+      const body = await request.json();
+      this.state = {
+        ...(current || { seq: null, latest: null, received_at: null, static: null, events: [] }),
+        view_until: Number(body.view_until) || Date.now() + VIEW_TTL_MS,
+      };
+      await this.save();
+      return json({ view_until: this.state.view_until, viewing: true });
+    }
+    if (request.method === "POST" && url.pathname === "/report") {
+      const body = await request.json();
+      const viewing = Boolean(current?.view_until && current.view_until > Date.now());
+      if (current && Number.isSafeInteger(current.seq) && body.seq <= current.seq) {
+        return json({ duplicate: true, viewing, view_until: current.view_until || 0 });
+      }
+      const samples = Array.isArray(body.samples) ? body.samples : [];
+      this.state = {
+        seq: body.seq,
+        latest: samples.length ? samples[samples.length - 1] : current?.latest || null,
+        sample_count: samples.length,
+        events: Array.isArray(body.events) ? body.events.slice(-20) : [],
+        static: body.static === undefined ? current?.static || null : body.static,
+        received_at: body.received_at || new Date().toISOString(),
+        view_until: current?.view_until || 0,
+      };
+      await this.save();
+      return json({ duplicate: false, viewing, view_until: this.state.view_until });
+    }
+    return error("not found", 404, "not_found");
+  }
+}
+
+async function route(request, env) {
+  const url = new URL(request.url);
+  const path = url.pathname;
+
+  if (request.method === "POST" && path === "/api/v1/enroll") return handleEnroll(request, env);
+  if (request.method === "POST" && path === "/api/v1/report") return handleReport(request, env);
+
+  if (path.startsWith("/api/admin/")) {
+    await verifyAccessJWT(request, env);
+    if (request.method === "GET" && path === "/api/admin/nodes") return handleAdminNodes(request, env);
+    if (request.method === "POST" && path === "/api/admin/nodes") return handleCreateNode(request, env);
+    if ((request.method === "GET" || request.method === "PATCH") && path === "/api/admin/settings") {
+      return handleSettings(request, env);
+    }
+    const nodeMatch = path.match(/^\/api\/admin\/nodes\/([^/]+)$/);
+    if (request.method === "PATCH" && nodeMatch) return handlePatchNode(request, env, decodeURIComponent(nodeMatch[1]));
+    const viewMatch = path.match(/^\/api\/admin\/nodes\/([^/]+)\/view$/);
+    if (request.method === "POST" && viewMatch) return handleViewNode(env, decodeURIComponent(viewMatch[1]));
+    return error("not found", 404, "not_found");
+  }
+
+  if (path.startsWith("/api/")) return error("not found", 404, "not_found");
+  if (env.ASSETS) return env.ASSETS.fetch(request);
+  return error("not found", 404, "not_found");
+}
+
+export default {
+  async fetch(request, env) {
+    try {
+      return await route(request, env);
+    } catch (err) {
+      if (err instanceof HttpError) return error(err.message, err.status, err.code);
+      console.error(err);
+      return error("internal error", 500, "internal_error");
+    }
+  },
+};
