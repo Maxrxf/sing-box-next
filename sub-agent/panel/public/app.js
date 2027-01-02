@@ -8,7 +8,7 @@ const PROTOCOLS = [
   ["vless-ws-tls", "vless+ws+tls", 2096],
 ];
 
-const state = { nodes: [], quota: null, budgetPercent: 30, pollTimer: null, viewTimer: null, viewedNodeId: null };
+const state = { nodes: [], quota: null, budgetPercent: 30, pollTimer: null, viewTimer: null, viewedNodeId: null, commands: {}, probeDrafts: {} };
 const $ = (selector) => document.querySelector(selector);
 
 function showError(message = "") {
@@ -93,6 +93,81 @@ function renderBudgetPreview() {
   `;
 }
 
+
+function probeDraft(nodeId) {
+  return state.probeDrafts[nodeId] || { kind: "tcp", target: "example.com", port: "443", family: "auto" };
+}
+
+function commandStatusText(status) {
+  return { pending: "待下发", sent: "已下发", done: "完成", failed: "失败", expired: "已过期" }[status] || status;
+}
+
+function renderCommands(nodeId) {
+  const list = state.commands[nodeId] || [];
+  if (!list.length) return '<div class="muted">暂无探测记录</div>';
+  return list.slice(0, 5).map((cmd) => {
+    const r = cmd.result || {};
+    const parts = [
+      `${cmd.payload?.kind || cmd.type} ${cmd.payload?.target || ""}${cmd.payload?.port ? `:${cmd.payload.port}` : ""}`,
+      commandStatusText(cmd.status),
+    ];
+    if (Number.isFinite(Number(r.latency_ms)) && r.latency_ms !== undefined) {
+      parts.push(`${Number(r.latency_ms).toFixed(2)} ms`);
+    }
+    if (r.status_code) parts.push(`HTTP ${r.status_code}`);
+    if (r.resolved?.length) parts.push(r.resolved.join(", "));
+    if (r.error) parts.push(r.error);
+    parts.push(new Date(cmd.finished_at || cmd.created_at).toLocaleTimeString());
+    return `<div class="command">${escapeHTML(parts.join(" · "))}</div>`;
+  }).join("");
+}
+
+function renderProbeSection(node) {
+  const draft = probeDraft(node.id);
+  const kindOptions = [["tcp", "TCP"], ["http", "HTTP"], ["dns", "DNS"]]
+    .map(([v, label]) => `<option value="${v}"${draft.kind === v ? " selected" : ""}>${label}</option>`).join("");
+  const familyOptions = [["auto", "双栈"], ["v4", "IPv4"], ["v6", "IPv6"]]
+    .map(([v, label]) => `<option value="${v}"${draft.family === v ? " selected" : ""}>${label}</option>`).join("");
+  return `
+    <div class="probe-box">
+      <div class="probe-title">探测</div>
+      <div class="probe-form">
+        <select class="probe-kind" data-id="${escapeHTML(node.id)}" aria-label="探测类型">${kindOptions}</select>
+        <input class="probe-target" data-id="${escapeHTML(node.id)}" value="${escapeHTML(draft.target)}" placeholder="目标域名或 URL" aria-label="探测目标">
+        <input class="probe-port" data-id="${escapeHTML(node.id)}" type="number" min="1" max="65535" value="${escapeHTML(draft.port)}" aria-label="端口">
+        <select class="probe-family" data-id="${escapeHTML(node.id)}" aria-label="地址族">${familyOptions}</select>
+        <button type="button" class="send-probe" data-id="${escapeHTML(node.id)}">发送探测</button>
+      </div>
+      <div class="commands">${renderCommands(node.id)}</div>
+    </div>`;
+}
+
+async function loadCommands(nodeId) {
+  try {
+    const body = await api(`/api/admin/nodes/${encodeURIComponent(nodeId)}/commands`);
+    state.commands[nodeId] = body.commands;
+  } catch {
+    state.commands[nodeId] = state.commands[nodeId] || [];
+  }
+}
+
+async function sendProbe(nodeId) {
+  const draft = probeDraft(nodeId);
+  const payload = { kind: draft.kind, target: draft.target.trim(), family: draft.family };
+  if (draft.kind === "tcp" && draft.port) payload.port = Number(draft.port);
+  try {
+    await api(`/api/admin/nodes/${encodeURIComponent(nodeId)}/commands`, {
+      method: "POST",
+      body: JSON.stringify({ type: "probe", payload }),
+    });
+    await loadCommands(nodeId);
+    renderNodes();
+    showError("");
+  } catch (err) {
+    showError(err.message);
+  }
+}
+
 function renderNodes() {
   $("#empty").hidden = state.nodes.length !== 0;
   $("#nodes").innerHTML = state.nodes.map((node) => {
@@ -132,10 +207,32 @@ function renderNodes() {
         <div class="muted">IPv4 ${escapeHTML((info.ipv4 || []).join(", ") || "无")} · IPv6 ${escapeHTML((info.ipv6 || []).join(", ") || "无")}</div>
         <div class="muted">最后上报：${escapeHTML(node.last_report_at || "尚未上报")}</div>
         <button type="button" class="view-node" data-id="${escapeHTML(node.id)}">查看并加速到 3 秒</button>
+        ${renderProbeSection(node)}
       </article>`;
   }).join("");
   document.querySelectorAll(".view-node").forEach((button) => {
     button.addEventListener("click", () => startViewing(button.dataset.id));
+  });
+  const bindDraft = (selector, field) => {
+    document.querySelectorAll(selector).forEach((el) => {
+      el.addEventListener("input", () => {
+        const draft = probeDraft(el.dataset.id);
+        draft[field] = el.value;
+        state.probeDrafts[el.dataset.id] = draft;
+      });
+      el.addEventListener("change", () => {
+        const draft = probeDraft(el.dataset.id);
+        draft[field] = el.value;
+        state.probeDrafts[el.dataset.id] = draft;
+      });
+    });
+  };
+  bindDraft(".probe-kind", "kind");
+  bindDraft(".probe-target", "target");
+  bindDraft(".probe-port", "port");
+  bindDraft(".probe-family", "family");
+  document.querySelectorAll(".send-probe").forEach((button) => {
+    button.addEventListener("click", () => sendProbe(button.dataset.id));
   });
 }
 
@@ -144,6 +241,7 @@ async function refresh() {
   try {
     const body = await api("/api/admin/nodes");
     state.nodes = body.nodes;
+    await Promise.all(state.nodes.map((node) => loadCommands(node.id)));
     state.quota = body.quota;
     state.budgetPercent = body.settings.budget_percent;
     $("#budget").value = state.budgetPercent;

@@ -30,6 +30,7 @@ class FakeDB {
     this.settings = new Map([["budget_percent", "30"]]);
     this.nodes = [];
     this.states = new Map();
+    this.commands = [];
   }
   prepare(sql) {
     return new FakeStatement(this, sql);
@@ -55,6 +56,18 @@ class FakeDB {
     if (sql.includes("FROM node_state WHERE node_id")) {
       const row = this.states.get(args[0]);
       return row ? [row] : [];
+    }
+    if (sql.includes("FROM commands WHERE node_id = ? AND status IN")) {
+      return this.commands
+        .filter((c) => c.node_id === args[0] && ["pending", "sent"].includes(c.status) && c.expires_at > args[1])
+        .sort((a, b) => a.created_at.localeCompare(b.created_at))
+        .slice(0, 16);
+    }
+    if (sql.includes("FROM commands WHERE node_id")) {
+      return this.commands
+        .filter((c) => c.node_id === args[0])
+        .sort((a, b) => b.created_at.localeCompare(a.created_at))
+        .slice(0, 50);
     }
     if (sql.includes("FROM node_state")) return [...this.states.values()];
     throw new Error(`unhandled query: ${sql}`);
@@ -97,6 +110,33 @@ class FakeDB {
     if (sql.startsWith("INSERT INTO node_state")) {
       const [node_id, seq, latest_json, static_json, events_json, received_at, view_until] = args;
       this.states.set(node_id, { node_id, seq, latest_json, static_json, events_json, received_at, view_until });
+      return { meta: { changes: 1 } };
+    }
+    if (sql.startsWith("INSERT INTO commands")) {
+      const [id, node_id, type, payload_json, status, result_json, created_at, expires_at, sent_at, finished_at] = args;
+      this.commands.push({ id, node_id, type, payload_json, status, result_json, created_at, expires_at, sent_at, finished_at });
+      return { meta: { changes: 1 } };
+    }
+    if (sql.includes("SET status = 'expired'")) {
+      let changes = 0;
+      for (const c of this.commands) {
+        if (c.node_id === args[0] && ["pending", "sent"].includes(c.status) && c.expires_at <= args[1]) {
+          c.status = "expired"; changes += 1;
+        }
+      }
+      return { meta: { changes } };
+    }
+    if (sql.includes("SET status = 'sent'")) {
+      const c = this.commands.find((item) => item.id === args[1] && item.status === "pending");
+      if (!c) return { meta: { changes: 0 } };
+      c.status = "sent"; c.sent_at = args[0];
+      return { meta: { changes: 1 } };
+    }
+    if (sql.includes("SET status = ?, result_json")) {
+      const c = this.commands.find((item) => item.id === args[3] && item.node_id === args[4]
+        && ["pending", "sent"].includes(item.status));
+      if (!c) return { meta: { changes: 0 } };
+      c.status = args[0]; c.result_json = args[1]; c.finished_at = args[2];
       return { meta: { changes: 1 } };
     }
     if (sql.startsWith("INSERT INTO settings")) {
@@ -272,4 +312,107 @@ test("settings preview and node patch validate inputs", async () => {
   assert.equal(patched.body.node.variant, "node");
   assert.deepEqual(patched.body.node.settings.protocols, ["hy2"]);
   assert.equal(patched.body.node.settings.ports.hy2, 8443);
+});
+
+async function enrolledNode(env, name = "probe-1") {
+  const created = await call(env, "/api/admin/nodes", post({ name, settings: { proxy_enabled: false } }));
+  const enrolled = await call(env, "/api/v1/enroll", post({
+    code: created.body.enroll_code, variant: "probe", static: { hostname: name },
+  }));
+  assert.equal(enrolled.status, 201);
+  return { nodeId: created.body.node.id, token: enrolled.body.token };
+}
+
+test("probe command creation validates type and payload", async () => {
+  const env = makeEnv();
+  const { nodeId } = await enrolledNode(env);
+  const bad = [
+    { type: "reboot", payload: { kind: "tcp", target: "example.com" } },
+    { type: "probe", payload: { kind: "icmp", target: "example.com" } },
+    { type: "probe", payload: { kind: "tcp", target: "" } },
+    { type: "probe", payload: { kind: "tcp", target: "x".repeat(254) } },
+    { type: "probe", payload: { kind: "tcp", target: "example.com", port: 0 } },
+    { type: "probe", payload: { kind: "tcp", target: "example.com", port: 65536 } },
+    { type: "probe", payload: { kind: "tcp", target: "example.com", family: "v5" } },
+    { type: "probe", payload: { kind: "http", target: "ftp://example.com" } },
+    { type: "probe", payload: { kind: "http", target: "not a url" } },
+  ];
+  for (const body of bad) {
+    const result = await call(env, `/api/admin/nodes/${nodeId}/commands`, post(body));
+    assert.equal(result.status, 400, JSON.stringify(body));
+  }
+  const missing = await call(env, "/api/admin/nodes/nope/commands", post({
+    type: "probe", payload: { kind: "tcp", target: "example.com" },
+  }));
+  assert.equal(missing.status, 404);
+
+  const ok = await call(env, `/api/admin/nodes/${nodeId}/commands`, post({
+    type: "probe",
+    payload: { kind: "tcp", target: "example.com", timeout_ms: 99999 },
+  }));
+  assert.equal(ok.status, 201);
+  assert.equal(ok.body.command.status, "pending");
+  assert.equal(ok.body.command.payload.port, 443);
+  assert.equal(ok.body.command.payload.timeout_ms, 10000);
+  assert.equal(ok.body.command.payload.family, "auto");
+});
+
+test("report delivers commands, applies results once, and expires stale commands", async () => {
+  const env = makeEnv();
+  const { nodeId, token } = await enrolledNode(env);
+  const auth = { authorization: `Bearer ${token}` };
+
+  const created = await call(env, `/api/admin/nodes/${nodeId}/commands`, post({
+    type: "probe", payload: { kind: "dns", target: "example.com" },
+  }));
+  const commandId = created.body.command.id;
+
+  const first = await call(env, "/api/v1/report", post({ seq: 1, samples: [] }, auth));
+  assert.equal(first.body.commands.length, 1);
+  assert.equal(first.body.commands[0].id, commandId);
+  assert.equal(first.body.commands[0].payload.kind, "dns");
+  assert.ok(first.body.commands[0].expires_at_unix > Math.floor(Date.now() / 1000));
+
+  // Re-delivery while sent (agent deduplicates by id).
+  const second = await call(env, "/api/v1/report", post({ seq: 2, samples: [] }, auth));
+  assert.equal(second.body.commands.length, 1);
+
+  const done = await call(env, "/api/v1/report", post({
+    seq: 3,
+    samples: [],
+    command_results: [{ id: commandId, ok: true, latency_ms: 12.34, resolved: ["93.184.216.34"] }],
+  }, auth));
+  assert.deepEqual(done.body.commands, []);
+
+  // Repeat receipt is ignored and does not flip the result.
+  await call(env, "/api/v1/report", post({
+    seq: 4, samples: [],
+    command_results: [{ id: commandId, ok: false, error: "late" }],
+  }, auth));
+  let list = await call(env, `/api/admin/nodes/${nodeId}/commands`);
+  assert.equal(list.body.commands[0].status, "done");
+  assert.equal(list.body.commands[0].result.latency_ms, 12.34);
+  assert.deepEqual(list.body.commands[0].result.resolved, ["93.184.216.34"]);
+  assert.ok(list.body.commands[0].sent_at);
+  assert.ok(list.body.commands[0].finished_at);
+
+  // Failed receipt and expiry.
+  const failedCmd = await call(env, `/api/admin/nodes/${nodeId}/commands`, post({
+    type: "probe", payload: { kind: "tcp", target: "10.0.0.1", port: 22 },
+  }));
+  await call(env, "/api/v1/report", post({
+    seq: 5, samples: [],
+    command_results: [{ id: failedCmd.body.command.id, ok: false, error: "blocked_private_target" }],
+  }, auth));
+  const stale = await call(env, `/api/admin/nodes/${nodeId}/commands`, post({
+    type: "probe", payload: { kind: "tcp", target: "example.com" },
+  }));
+  const staleRow = env.DB.commands.find((c) => c.id === stale.body.command.id);
+  staleRow.expires_at = new Date(Date.now() - 1000).toISOString();
+  const after = await call(env, "/api/v1/report", post({ seq: 6, samples: [] }, auth));
+  assert.deepEqual(after.body.commands, []);
+  list = await call(env, `/api/admin/nodes/${nodeId}/commands`);
+  const byId = Object.fromEntries(list.body.commands.map((c) => [c.id, c.status]));
+  assert.equal(byId[failedCmd.body.command.id], "failed");
+  assert.equal(byId[stale.body.command.id], "expired");
 });

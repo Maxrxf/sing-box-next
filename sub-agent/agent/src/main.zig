@@ -1,12 +1,13 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const collect = @import("collect.zig");
+const probe = @import("probe.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const variant: []const u8 = build_options.variant;
 const proxy_capable: bool = build_options.proxy_capable;
-const version = "v0.3.0-dev";
+const version = "v0.4.0-dev";
 const default_state_dir = "/etc/sub-agent";
 const sample_interval_ns: i96 = 3_000_000_000;
 const max_pending: usize = 28800;
@@ -41,12 +42,12 @@ const ReportRequest = struct {
     samples: []const collect.Sample,
     events: ?[]const Event = null,
     static: ?*const collect.StaticInfo = null,
+    /// Receipts for commands from earlier report responses; omitted
+    /// (emit_null_optional_fields=false) when nothing is pending.
+    command_results: ?[]const probe.CommandResult = null,
 };
 
-const ReportResponse = struct {
-    next_interval_seconds: i64 = 0,
-    commands: []std.json.Value = &.{},
-};
+const ReportResponse = probe.ReportResponse;
 
 const Ctx = struct {
     io: Io,
@@ -59,10 +60,15 @@ pub fn main(init: std.process.Init) void {
     // which is 0 on single-core containers, and then std.http's
     // happy-eyeballs connect cannot race IPv6 against IPv4, so a domain
     // resolving to AAAA on a host without IPv6 route hangs forever.
+    // Worker stack must stay >= 512KiB: with link_libc on glibc,
+    // pthread_create returns EINVAL for a 256KiB stack (TLS + guard),
+    // and std.Thread.spawn treats EINVAL as unreachable, so the first
+    // async task (any http fetch) panics the process. 1MiB is virtual
+    // reservation; only touched pages count against RAM.
     var threaded: Io.Threaded = .init(init.gpa, .{
         .async_limit = .limited(16),
         .concurrent_limit = .limited(16),
-        .stack_size = 256 * 1024,
+        .stack_size = 1024 * 1024,
     });
     defer threaded.deinit();
     const ctx: Ctx = .{
@@ -211,6 +217,7 @@ fn cmdStatus(ctx: Ctx, args: []const [:0]const u8) !void {
     const state = try loadState(ctx, opts.state_dir);
     var scratch = std.heap.ArenaAllocator.init(ctx.gpa);
     defer scratch.deinit();
+
     var col = collect.Collector.init(ctx.io, "/");
     _ = col.sample(scratch.allocator());
     _ = scratch.reset(.retain_capacity);
@@ -268,10 +275,10 @@ fn cmdDaemon(ctx: Ctx, args: []const [:0]const u8) !void {
     var client = PanelClient.init(ctx, state.panel_url);
     defer client.deinit();
     var col = collect.Collector.init(ctx.io, "/");
-    try runDaemon(ctx, &state, &col, &client);
+    try runDaemon(ctx, &state, opts.state_dir, &col, &client);
 }
 
-fn runDaemon(ctx: Ctx, state: *const PanelState, col: *collect.Collector, client: *PanelClient) !void {
+fn runDaemon(ctx: Ctx, state: *const PanelState, state_dir: []const u8, col: *collect.Collector, client: *PanelClient) !void {
     const static_info = col.staticInfo(ctx.arena, variant, proxy_capable, version);
 
     var pending: std.ArrayList(collect.Sample) = .empty;
@@ -281,6 +288,10 @@ fn runDaemon(ctx: Ctx, state: *const PanelState, col: *collect.Collector, client
 
     var scratch = std.heap.ArenaAllocator.init(ctx.gpa);
     defer scratch.deinit();
+
+    var engine = probe.Engine.init(ctx.io, ctx.gpa, state_dir);
+    defer engine.deinit();
+    engine.user_agent = "sub-agent/" ++ version ++ " (" ++ variant ++ ")";
 
     try pending.append(ctx.gpa, col.sample(scratch.allocator()));
     _ = scratch.reset(.retain_capacity);
@@ -297,11 +308,14 @@ fn runDaemon(ctx: Ctx, state: *const PanelState, col: *collect.Collector, client
         if (now_ns >= next_report_ns) {
             seq += 1;
             var msg: ?[]const u8 = null;
+            const result_views = engine.pendingViews(scratch.allocator()) catch &.{};
+            const sent_results = result_views.len;
             const req: ReportRequest = .{
                 .seq = seq,
                 .samples = pending.items,
                 .events = if (events.items.len > 0) events.items else null,
                 .static = if (first_report) &static_info else null,
+                .command_results = if (sent_results > 0) result_views else null,
             };
             _ = alarm(25);
             const result = client.report(scratch.allocator(), state.token, req, &msg);
@@ -311,6 +325,16 @@ fn runDaemon(ctx: Ctx, state: *const PanelState, col: *collect.Collector, client
                 pending.clearRetainingCapacity();
                 events.clearRetainingCapacity();
                 failures = 0;
+                // Receipts are only dropped once the report carrying
+                // them succeeded; a failed report keeps them queued.
+                engine.ackSent(sent_results);
+                // Execute commands after the report alarm is cleared
+                // and before the next sample; receipts ride the next
+                // report. resp lives in scratch, engine clones what
+                // it keeps.
+                if (resp.commands.len > 0) {
+                    engine.process(resp.commands, unixNow(ctx.io));
+                }
                 next_report_ns = Io.Clock.awake.now(ctx.io).nanoseconds +
                     @as(i96, @intCast(clampInterval(resp.next_interval_seconds))) * 1_000_000_000;
             } else |_| {
@@ -631,4 +655,5 @@ test "state round trip" {
 
 test {
     _ = collect;
+    _ = probe;
 }

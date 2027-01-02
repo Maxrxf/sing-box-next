@@ -13,6 +13,8 @@ const DEFAULT_PORTS = {
 const ENROLL_TTL_MS = 15 * 60 * 1000;
 const VIEW_TTL_MS = 15 * 1000;
 const MAX_BODY_BYTES = 64 * 1024;
+const COMMAND_TTL_MS = 10 * 60 * 1000;
+const PROBE_KINDS = ["tcp", "http", "dns"];
 
 let quotaCache = null;
 let accessKeysCache = null;
@@ -357,6 +359,142 @@ async function createEnrollCode(env, nodeId) {
   return { code, expiresAt };
 }
 
+
+function normalizeProbePayload(input = {}) {
+  const kind = cleanString(input.kind, "kind", 20, true);
+  if (!PROBE_KINDS.includes(kind)) throw new HttpError(400, "kind must be tcp, http or dns");
+  const target = cleanString(input.target, "target", 253, true);
+  const family = input.family === undefined ? "auto" : cleanString(input.family, "family", 10, true);
+  if (!["auto", "v4", "v6"].includes(family)) throw new HttpError(400, "family must be auto, v4 or v6");
+  let timeoutMs = input.timeout_ms === undefined ? 3000 : Number(input.timeout_ms);
+  if (!Number.isFinite(timeoutMs)) throw new HttpError(400, "timeout_ms must be a number");
+  timeoutMs = Math.round(Math.min(10000, Math.max(500, timeoutMs)));
+  const payload = { kind, target, family, timeout_ms: timeoutMs };
+  if (input.port !== undefined) {
+    const port = Number(input.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new HttpError(400, "port must be from 1 to 65535");
+    }
+    payload.port = port;
+  }
+  if (kind === "http") {
+    let url;
+    try { url = new URL(target); } catch { throw new HttpError(400, "http target must be a valid URL"); }
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      throw new HttpError(400, "http target must use http or https");
+    }
+    if (!url.hostname) throw new HttpError(400, "http target must have a host");
+  }
+  if (kind === "tcp" && payload.port === undefined) payload.port = 443;
+  return payload;
+}
+
+function commandView(row) {
+  return {
+    id: row.id,
+    node_id: row.node_id,
+    type: row.type,
+    payload: parseStoredJSON(row.payload_json, {}),
+    status: row.status,
+    result: parseStoredJSON(row.result_json, null),
+    created_at: row.created_at,
+    expires_at: row.expires_at,
+    sent_at: row.sent_at,
+    finished_at: row.finished_at,
+  };
+}
+
+async function expireCommands(env, nodeId, nowIso) {
+  await env.DB.prepare(
+    "UPDATE commands SET status = 'expired' WHERE node_id = ? AND status IN ('pending', 'sent') AND expires_at <= ?",
+  ).bind(nodeId, nowIso).run();
+}
+
+async function handleCreateCommand(request, env, nodeId) {
+  const node = await getNodeRow(env, nodeId);
+  if (!node) throw new HttpError(404, "node not found", "node_not_found");
+  const body = await readJSON(request);
+  const type = cleanString(body.type, "type", 40, true);
+  if (type !== "probe") throw new HttpError(400, "only probe commands are supported");
+  const payload = normalizeProbePayload(body.payload || {});
+  const now = new Date();
+  const row = {
+    id: crypto.randomUUID(),
+    node_id: nodeId,
+    type,
+    payload_json: JSON.stringify(payload),
+    status: "pending",
+    result_json: null,
+    created_at: now.toISOString(),
+    expires_at: new Date(now.getTime() + COMMAND_TTL_MS).toISOString(),
+    sent_at: null,
+    finished_at: null,
+  };
+  await env.DB.prepare(
+    `INSERT INTO commands (id, node_id, type, payload_json, status, result_json, created_at, expires_at, sent_at, finished_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(row.id, row.node_id, row.type, row.payload_json, row.status, row.result_json,
+    row.created_at, row.expires_at, row.sent_at, row.finished_at).run();
+  return json({ command: commandView(row) }, 201);
+}
+
+async function handleListCommands(env, nodeId) {
+  const node = await getNodeRow(env, nodeId);
+  if (!node) throw new HttpError(404, "node not found", "node_not_found");
+  await expireCommands(env, nodeId, new Date().toISOString());
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM commands WHERE node_id = ? ORDER BY created_at DESC LIMIT 50",
+  ).bind(nodeId).all();
+  return json({ commands: results.map(commandView) });
+}
+
+async function applyCommandResults(env, nodeId, results) {
+  const nowIso = new Date().toISOString();
+  for (const item of results) {
+    if (!item || typeof item !== "object" || typeof item.id !== "string") continue;
+    const result = {
+      ok: item.ok === true,
+      ...(Number.isFinite(Number(item.latency_ms)) && item.latency_ms !== undefined
+        ? { latency_ms: Number(item.latency_ms) } : {}),
+      ...(Number.isInteger(item.status_code) ? { status_code: item.status_code } : {}),
+      ...(typeof item.error === "string" && item.error ? { error: item.error.slice(0, 200) } : {}),
+      ...(Array.isArray(item.resolved)
+        ? { resolved: item.resolved.filter((v) => typeof v === "string").slice(0, 8) } : {}),
+    };
+    // Only pending/sent commands transition; repeat receipts for done/failed
+    // commands are ignored, and another node's command cannot be finished.
+    await env.DB.prepare(
+      `UPDATE commands SET status = ?, result_json = ?, finished_at = ?
+       WHERE id = ? AND node_id = ? AND status IN ('pending', 'sent')`,
+    ).bind(result.ok ? "done" : "failed", JSON.stringify(result), nowIso, item.id, nodeId).run();
+  }
+}
+
+async function pendingCommandsForReport(env, nodeId) {
+  const nowIso = new Date().toISOString();
+  await expireCommands(env, nodeId, nowIso);
+  const { results } = await env.DB.prepare(
+    `SELECT * FROM commands WHERE node_id = ? AND status IN ('pending', 'sent') AND expires_at > ?
+     ORDER BY created_at ASC LIMIT 16`,
+  ).bind(nodeId, nowIso).all();
+  for (const row of results) {
+    if (row.status === "pending") {
+      await env.DB.prepare(
+        "UPDATE commands SET status = 'sent', sent_at = ? WHERE id = ? AND status = 'pending'",
+      ).bind(nowIso, row.id).run();
+    }
+  }
+  // Re-delivery of sent commands is intentional: the agent deduplicates by
+  // id via its journal and re-reports the cached result.
+  return results.map((row) => ({
+    id: row.id,
+    type: row.type,
+    payload: parseStoredJSON(row.payload_json, {}),
+    expires_at: row.expires_at,
+    expires_at_unix: Math.floor(Date.parse(row.expires_at) / 1000),
+  }));
+}
+
 async function handleEnroll(request, env) {
   const body = await readJSON(request);
   const code = cleanString(body.code, "code", 200, true);
@@ -414,6 +552,10 @@ async function handleReport(request, env) {
   const events = body.events === undefined ? [] : body.events;
   if (!Array.isArray(samples) || samples.length > 100) throw new HttpError(400, "samples must be an array of at most 100 items");
   if (!Array.isArray(events) || events.length > 100) throw new HttpError(400, "events must be an array of at most 100 items");
+  const commandResults = body.command_results === undefined ? [] : body.command_results;
+  if (!Array.isArray(commandResults) || commandResults.length > 64) {
+    throw new HttpError(400, "command_results must be an array of at most 64 items");
+  }
   const cleanSamples = samples.map((sample) => sanitizeJSON(sample));
   const cleanEvents = events.map((event) => sanitizeJSON(event));
   const staticInfo = body.static === undefined ? undefined : sanitizeJSON(body.static);
@@ -431,13 +573,15 @@ async function handleReport(request, env) {
       view_until: current?.view_until || 0,
     });
   }
+  await applyCommandResults(env, row.id, commandResults);
+  const commands = await pendingCommandsForReport(env, row.id);
   const state = { duplicate, viewing };
   const quota = await currentQuota(env);
   return json({
     ok: true,
     duplicate: Boolean(state.duplicate),
     next_interval_seconds: state.viewing ? 3 : quota.base_interval_seconds,
-    commands: [],
+    commands,
   });
 }
 
@@ -583,6 +727,13 @@ async function route(request, env) {
     }
     const nodeMatch = path.match(/^\/api\/admin\/nodes\/([^/]+)$/);
     if (request.method === "PATCH" && nodeMatch) return handlePatchNode(request, env, decodeURIComponent(nodeMatch[1]));
+    const commandsMatch = path.match(/^\/api\/admin\/nodes\/([^/]+)\/commands$/);
+    if (request.method === "POST" && commandsMatch) {
+      return handleCreateCommand(request, env, decodeURIComponent(commandsMatch[1]));
+    }
+    if (request.method === "GET" && commandsMatch) {
+      return handleListCommands(env, decodeURIComponent(commandsMatch[1]));
+    }
     const viewMatch = path.match(/^\/api\/admin\/nodes\/([^/]+)\/view$/);
     if (request.method === "POST" && viewMatch) return handleViewNode(env, decodeURIComponent(viewMatch[1]));
     return error("not found", 404, "not_found");
