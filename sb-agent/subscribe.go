@@ -55,11 +55,34 @@ func newDaemon() *daemon {
 		},
 		FlushInterval: -1, // 立即 flush，ws 帧不攒批
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			log.Printf("ws proxy: %v", err) // 不记 path（含 UUID）
+			d.logWSProxyError(err, time.Now()) // 不记 path（含 UUID）
 			http.Error(w, "bad gateway", http.StatusBadGateway)
 		},
 	}
 	return d
+}
+
+// wsLogInterval ws 反代错误日志限频窗：origin 宕机时每连接一条
+// 错误日志，客户端重试风暴可刷爆 agent.log（轮转只保尾部，
+// 真正的诊断行被冲掉）。窗内只记首条，其余计数，下一条放行
+// 时附带抑制数，不丢总量信息。
+const wsLogInterval = time.Minute
+
+func (d *daemon) logWSProxyError(err error, now time.Time) {
+	d.wsLogMu.Lock()
+	if !d.wsLogLast.IsZero() && now.Sub(d.wsLogLast) < wsLogInterval {
+		d.wsLogSuppressed++
+		d.wsLogMu.Unlock()
+		return
+	}
+	suppressed := d.wsLogSuppressed
+	d.wsLogLast, d.wsLogSuppressed = now, 0
+	d.wsLogMu.Unlock()
+	if suppressed > 0 {
+		log.Printf("ws proxy: %v（上一分钟另抑制 %d 条同类错误）", err, suppressed)
+	} else {
+		log.Printf("ws proxy: %v", err)
+	}
 }
 
 // isSingBoxUA 等价原正则 (?i)(sing-?box|^(sfa|sfi|sfm)([^a-z]|$))，
@@ -415,6 +438,13 @@ func renderSnellLink(line, serverIP, host string) string {
 		if decoded, err = base64.RawStdEncoding.DecodeString(payload); err != nil {
 			return line
 		}
+	}
+	// 解码后无服务器 IP 形态：原样返回，不重编码——非规范
+	// base64（缺 padding 等）重编码会改字节，动态渲染只该动
+	// 命中地址的链接（fuzz 抓到 snell://00 被改写）。
+	if !bytes.Contains(decoded, []byte("@"+serverIP+":")) &&
+		!bytes.Contains(decoded, []byte("@["+serverIP+"]:")) {
+		return line
 	}
 	s := replaceServerAddr(string(decoded), serverIP, host)
 	return "snell://" + base64.StdEncoding.EncodeToString([]byte(s)) + suffix
