@@ -63,7 +63,7 @@ ACTUAL="$(sha256sum "$TMP" | awk '{print $1}')"
 [ "$ACTUAL" = "$SHA256" ] || { echo "sha256 mismatch" >&2; exit 1; }
 
 install -m 0755 "$TMP" "$INSTALL_DIR/$VARIANT"
-ln -sfn "$INSTALL_DIR/$VARIANT" /usr/local/bin/sb
+[ -e /usr/local/bin/sb ] || ln -s "$INSTALL_DIR/$VARIANT" /usr/local/bin/sb
 "$INSTALL_DIR/$VARIANT" enroll --panel "$PANEL" --code "$CODE" --state-dir "$INSTALL_DIR"
 
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
