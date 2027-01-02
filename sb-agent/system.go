@@ -453,6 +453,12 @@ func ufwPrefixRuleExists(out, prefix string) bool {
 	return regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(prefix) + `\s+ALLOW`).MatchString(out)
 }
 
+// firewalldRunning 精确比对 --state 输出：未运行时输出
+// "not running"，子串包含判定会误判为运行中。
+func firewalldRunning() bool {
+	return strings.TrimSpace(cmdOut("firewall-cmd", "--state")) == "running"
+}
+
 func fwRuleExists(backend, proto, port string) bool {
 	switch backend {
 	case "iptables", "ip6tables":
@@ -549,6 +555,10 @@ func addIptablesRule(backend, proto, dport string) bool {
 
 // iptables 持久化文件目录（测试改指临时目录）。
 var fwRulesDir, fwSysconfigDir = "/etc/iptables", "/etc/sysconfig"
+
+// firewalld 配置目录（测试改指临时目录）：二进制已卸但配置
+// 目录仍在时，永久规则可能随重装 firewalld 复活。
+var fwFirewalldDir = "/etc/firewalld"
 
 func writeIptablesSave(backend, path string) bool {
 	out := cmdOut(backend + "-save")
@@ -682,7 +692,7 @@ func (a *app) openFirewall(port, proto string) bool {
 		}
 		a.warnf("ufw 放行 %s/%s 失败，改走 iptables/ip6tables 直插", port, proto)
 		activeFailed = true
-	} else if lookPath("firewall-cmd") && strings.Contains(cmdOut("firewall-cmd", "--state"), "running") {
+	} else if lookPath("firewall-cmd") && firewalldRunning() {
 		ok := a.recordFWBackend("firewalld", proto, port)
 		if cmdOK("firewall-cmd", "--permanent", "--add-port="+port+"/"+proto) {
 			if cmdOK("firewall-cmd", "--reload") {
