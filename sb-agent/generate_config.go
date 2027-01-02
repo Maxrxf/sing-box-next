@@ -268,12 +268,18 @@ func (a *app) withStageDir(stage string, fn func()) {
 // seedStaging 把现有 cert/模板缓存/.argo-token 复制进暂存，
 // 使暂存侧的复用/删除判定与直写真实目录时一致。文件不存在跳过；
 // 存在但读不了报错中止（不能当不存在而静默换新证书/缓存）。
+// genStaging 三表（seed/commit/snap）手工同步靠守卫测试把关
+// （TestGenStagingTablesConsistent：seed⊆commit⊆snap、无重复）：
+// 新增状态文件漏改任一表曾是静默失效（漏 commit 永不落盘、
+// 漏 snap 回滚半新半旧），改表先过守卫。
+var seedStagingRels = []string{
+	"cert/cert.pem", "cert/key.pem", "cert/cert_200.pem",
+	"conf/client-template.json", ".client-template-source",
+	".argo-token", ".warp.json",
+}
+
 func (a *app) seedStaging(stage string) error {
-	for _, rel := range []string{
-		"cert/cert.pem", "cert/key.pem", "cert/cert_200.pem",
-		"conf/client-template.json", ".client-template-source",
-		".argo-token", ".warp.json",
-	} {
+	for _, rel := range seedStagingRels {
 		srcInfo, _ := os.Stat(a.join(rel))
 		data, err := os.ReadFile(a.join(rel))
 		if err != nil {
@@ -306,24 +312,27 @@ func (a *app) seedStaging(stage string) error {
 // 任一步失败返回错误，调用方报错退出不报成功；已提交部分与旧
 // 配置可能暂时不一致，重跑 generate-config 可自愈（凭据从文件
 // 读回、证书配对校验会触发重签）。
+type stagedFile struct {
+	rel          string
+	perm         os.FileMode
+	syncPresence bool // 暂存不存在 => 删除真实文件
+	replaceStage bool // 内容里暂存路径换回真实 configDir（tunnel.yml）
+}
+
+var commitStagedFiles = []stagedFile{
+	{"cert/key.pem", 0o600, false, false},
+	{"cert/cert.pem", 0o644, false, false},
+	{"cert/cert_200.pem", 0o644, false, false},
+	{"tunnel.json", 0o600, false, false},
+	{"tunnel.yml", 0o644, false, true},
+	{".argo-token", 0o600, true, false},
+	{".warp.json", 0o600, false, false}, // WARP 账号 check 后才落盘，关 WARP 不删存量
+	{"conf/client-template.json", 0o600, true, false},
+	{".client-template-source", 0o600, true, false},
+}
+
 func (a *app) commitStagedLocked(st *genStaging) error {
-	type stagedFile struct {
-		rel          string
-		perm         os.FileMode
-		syncPresence bool // 暂存不存在 => 删除真实文件
-		replaceStage bool // 内容里暂存路径换回真实 configDir（tunnel.yml）
-	}
-	for _, f := range []stagedFile{
-		{"cert/key.pem", 0o600, false, false},
-		{"cert/cert.pem", 0o644, false, false},
-		{"cert/cert_200.pem", 0o644, false, false},
-		{"tunnel.json", 0o600, false, false},
-		{"tunnel.yml", 0o644, false, true},
-		{".argo-token", 0o600, true, false},
-		{".warp.json", 0o600, false, false}, // WARP 账号 check 后才落盘，关 WARP 不删存量
-		{"conf/client-template.json", 0o600, true, false},
-		{".client-template-source", 0o600, true, false},
-	} {
+	for _, f := range commitStagedFiles {
 		stagePath := filepath.Join(st.stageDir, f.rel)
 		dst := a.join(f.rel)
 		data, err := os.ReadFile(stagePath)
@@ -549,6 +558,19 @@ func (a *app) rollbackGenerated() bool {
 	return ok
 }
 
+// snapRels 提交快照清单（configDir 相对路径，与 paths.go 方法
+// 一一对应）：commit 表 + 生成产物 + token/secret + 域名状态。
+var snapRels = []string{
+	"conf/config.json", "conf/last-args.conf",
+	"sub/subscription.txt", "sub/subscription.b64",
+	"sub/subscription-info.txt", "sub/sing-box.json",
+	"cert/cert.pem", "cert/key.pem", "cert/cert_200.pem",
+	"tunnel.json", "tunnel.yml", ".argo-token", ".argo-domain",
+	".warp.json", "conf/client-template.json", ".client-template-source",
+	".subscribe-token", ".stats-secret",
+	".argo-temp-domain", ".argo-subscribe-temp-domain",
+}
+
 // writeGeneratedOutputs check 通过后持 state 锁一次性落盘：
 // 暂存凭据（cert/tunnel/token/secret/模板缓存）+ config/sub/info/
 // client/last-args。锁序恒 CLI 锁（调用方 interact 已持有）->
@@ -568,15 +590,11 @@ func (a *app) writeGeneratedOutputs() bool {
 			"拿不到状态锁 %s（守护 watcher/cert 同步/统计正占用或锁文件不可写）：%v，未落盘任何文件", stateLockName, err)
 	}
 	a.genBackup, a.genSnaps = "", nil
-	snaps, err := snapFiles([]string{
-		a.configFile(), a.lastArgsFile(), a.subTxtFile(), a.subB64File(),
-		a.subInfoFile(), a.clientConfigFile(), a.certFile(), a.keyFile(),
-		a.cert200File(), a.tunnelJSONFile(), a.tunnelYMLFile(),
-		a.argoTokenFile(), a.argoDomainFile(), a.warpFile(),
-		a.clientTemplateCacheFile(), a.clientTemplateSourceFile(),
-		a.subscribeTokenFile(), a.statsSecretFile(),
-		a.argoTempDomainFile(), a.argoSubTempDomainFile(),
-	})
+	snapPaths := make([]string, len(snapRels))
+	for i, rel := range snapRels {
+		snapPaths[i] = a.join(rel)
+	}
+	snaps, err := snapFiles(snapPaths)
 	if err != nil { // 快照不完整不落盘：回滚删凭据比中止更糟
 		unlockFlock(lock)
 		a.genFatal(fmt.Sprintf("检查 %s 下文件权限/形态（须普通文件可读）后重跑 generate-config", a.configDir),
