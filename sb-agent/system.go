@@ -835,10 +835,30 @@ func (a *app) certFatal(what string, err error) {
 
 var sniSafeRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]*$`)
 
-func (a *app) certSNI() string {
-	sni := strOr(a.sni, defaultSNI)
+// certError 证书链错误（what+err 分开保 CLI certFatal 文案原样）：
+// 守护复用 ensureCert200At 时以 error 返回重试，不带 CLI fatal 语义。
+type certError struct {
+	what string
+	err  error
+}
+
+func (e *certError) Error() string { return e.what + "：" + e.err.Error() }
+
+func certSNIE(sni string) (string, error) {
+	sni = strOr(sni, defaultSNI)
 	if !sniSafeRe.MatchString(sni) {
-		a.certFatal("SNI 含非法字符，拒绝签进证书", fmt.Errorf("%q", sni))
+		return "", &certError{"SNI 含非法字符，拒绝签进证书", fmt.Errorf("%q", sni)}
+	}
+	return sni, nil
+}
+
+func (a *app) certSNI() string {
+	sni, err := certSNIE(a.sni)
+	if err != nil {
+		if ce, ok := err.(*certError); ok {
+			a.certFatal(ce.what, ce.err)
+		}
+		a.certFatal("SNI 校验失败", err)
 	}
 	return sni
 }
@@ -971,46 +991,63 @@ func cert200Reusable(certPath, keyPath, sni string) bool {
 	return err == nil
 }
 
-func (a *app) ensureCert200() string {
-	cert200 := a.cert200File()
-	key := a.keyFile()
-	sni := a.certSNI()
+// ensureCert200At cert_200 生成/复用核心（error 化，CLI 与守护共用）：
+// 不构造 app、不 fatal；失败返回 certError，调用方决定中止或重试。
+func ensureCert200At(p paths, sni string, errOut io.Writer) (string, error) {
+	cert200 := p.cert200File()
+	key := p.keyFile()
+	sni, err := certSNIE(sni)
+	if err != nil {
+		return "", err
+	}
 	if !cert200Reusable(cert200, key, sni) {
-		a.ensureDirs()
+		os.MkdirAll(p.certDir(), 0o700)
 		keyData, err := os.ReadFile(key)
 		if err != nil {
-			a.certFatal("Naive 200 天证书需要已有私钥 "+key+"，但它不存在（先生成主证书）", err)
+			return "", &certError{"Naive 200 天证书需要已有私钥 " + key + "，但它不存在（先生成主证书）", err}
 		}
 		keyObj, err := parsePrivateKeyPEM(keyData)
 		if err != nil {
-			a.certFatal("Naive 200 天证书私钥不可解析", err)
+			return "", &certError{"Naive 200 天证书私钥不可解析", err}
 		}
 		certPEM, err := selfSignedPEM(sni, keyObj, 200)
 		if err != nil {
-			a.certFatal("生成 Naive 200 天证书失败", err)
+			return "", &certError{"生成 Naive 200 天证书失败", err}
 		}
 		tmpCert := atomicTmpPath(cert200)
 		defer os.Remove(tmpCert)
 		if err := writeFileAtomicSys(tmpCert, certPEM, 0o644); err != nil {
-			a.certFatal("创建 Naive 证书临时文件失败", err)
+			return "", &certError{"创建 Naive 证书临时文件失败", err}
 		}
 		// 落盘前按守护复用判据全验（配对/SNI/有效期），不过不替换旧证
 		if !cert200Reusable(tmpCert, key, sni) {
-			a.certFatal("新生成的 Naive 证书校验不通过（配对/SNI/有效期），已中止（旧证书未动）", fmt.Errorf("cert_200 与 key/SNI %s 不符或有效期异常", sni))
+			return "", &certError{"新生成的 Naive 证书校验不通过（配对/SNI/有效期），已中止（旧证书未动）", fmt.Errorf("cert_200 与 key/SNI %s 不符或有效期异常", sni)}
 		}
 		if err := os.Rename(tmpCert, cert200); err != nil {
-			a.certFatal("Naive 证书落盘失败", err)
+			return "", &certError{"Naive 证书落盘失败", err}
 		}
 		syncDir(filepath.Dir(cert200))
-		fmt.Fprintf(a.errOut, "%s[INFO] 已生成 Naive 专用 200 天自签证书 %s（SAN=%s，临期守护自动重签）%s\n", blue, cert200, sni, nc)
+		fmt.Fprintf(errOut, "%s[INFO] 已生成 Naive 专用 200 天自签证书 %s（SAN=%s，临期守护自动重签）%s\n", blue, cert200, sni, nc)
 	}
 	os.Chmod(key, 0o600)
 	// 最终保证：留下的证书守护可直接复用/临期重签
 	if !cert200Reusable(cert200, key, sni) {
-		a.certFatal("Naive 证书与私钥不配对或 SNI/有效期不符，已中止生成", fmt.Errorf("cert_200 不可复用（SNI %s）", sni))
+		return "", &certError{"Naive 证书与私钥不配对或 SNI/有效期不符，已中止生成", fmt.Errorf("cert_200 不可复用（SNI %s）", sni)}
+	}
+	return cert200, nil
+}
+
+func (a *app) ensureCert200() string {
+	cert200, err := ensureCert200At(a.paths, a.sni, a.errOut)
+	if err != nil {
+		if ce, ok := err.(*certError); ok {
+			a.certFatal(ce.what, ce.err)
+		}
+		a.certFatal("Naive 证书生成失败", err)
 	}
 	return cert200
 }
+
 func parseCertFile(path string) *x509.Certificate {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -1295,7 +1332,7 @@ func (a *app) restartRegisteredService(key, label, unit string) bool {
 	}
 	if cmdOK("systemctl", "restart", unit) || cmdOK("systemctl", "start", unit) {
 		for i := 0; i < 10 && !cmdOK("systemctl", "is-active", "--quiet", unit); i++ {
-			time.Sleep(100 * time.Millisecond)
+			time.Sleep(svcPollInterval)
 		}
 		if cmdOK("systemctl", "is-active", "--quiet", unit) {
 			return ok
