@@ -867,6 +867,80 @@ func TestDoUninstallBinPathAndResidual(t *testing.T) {
 	}
 }
 
+// 旧状态记录残留 fw|firewalld 但机器无 firewalld（Alpine LXC
+// 实测）：不 reload、不误报残留；配置目录仍在/未运行/reload
+// 失败才如实报。
+func TestDoUninstallStaleFirewalldRecord(t *testing.T) {
+	requireRoot(t)
+	overrideFWDirs(t)
+	oldDir := fwFirewalldDir
+	t.Cleanup(func() { fwFirewalldDir = oldDir })
+	base := map[string]string{
+		"apt-get":    "exit 0",
+		"dnf":        "exit 0",
+		"systemctl":  `[ "$1" = is-active ] && exit 1; exit 0`,
+		"sysctl":     "exit 0",
+		"rc-service": "exit 1",
+		"rc-update":  "exit 0",
+	}
+	setup := func() *app {
+		a := installedFixture(t, "y\n")
+		a.sysctlConf = filepath.Join(t.TempDir(), "sysctl.conf")
+		writeFile(t, a.sysctlConf, "net.core.default_qdisc=fq\n")
+		writeFile(t, a.installStateFile(),
+			"sysctl|net.core.default_qdisc|1|fq\nfw|firewalld|tcp|443|0\nfw|firewalld|udp|443|0\n")
+		os.Symlink(filepath.Join(a.configDir, "sb-agent"), a.sbPath)
+		return a
+	}
+	allOut := func(a *app) string { return outStr(a) + a.errOut.(*strings.Builder).String() }
+
+	// 无 firewall-cmd、无配置目录：完全清除，不误报
+	fwFirewalldDir = filepath.Join(t.TempDir(), "no-firewalld")
+	fakePATH(t, base)
+	a := setup()
+	if code := a.doUninstall(); code != 0 || strings.Contains(allOut(a), "firewalld") {
+		t.Fatalf("stale firewalld record without backend: code=%d out:\n%s", code, allOut(a))
+	}
+	// 无二进制但配置目录仍在：如实报永久规则可能残留
+	fwFirewalldDir = t.TempDir()
+	fakePATH(t, base)
+	b := setup()
+	if code := b.doUninstall(); code != 1 || !strings.Contains(allOut(b), "配置目录") ||
+		strings.Contains(allOut(b), "reload 失败") {
+		t.Fatalf("firewalld config dir residue: code=%d out:\n%s", code, allOut(b))
+	}
+	// 有二进制未运行：报未运行无法核对，不报 reload 失败
+	fwFirewalldDir = filepath.Join(t.TempDir(), "no-firewalld")
+	offline := map[string]string{"firewall-cmd": `case "$*" in
+*--state*) echo "not running"; exit 1 ;;
+*) exit 1 ;;
+esac`}
+	for k, v := range base {
+		offline[k] = v
+	}
+	fakePATH(t, offline)
+	c := setup()
+	if code := c.doUninstall(); code != 1 || !strings.Contains(allOut(c), "firewalld 未运行") ||
+		strings.Contains(allOut(c), "reload 失败") {
+		t.Fatalf("firewalld offline residue: code=%d out:\n%s", code, allOut(c))
+	}
+	// 运行中但 reload 失败：仍报 reload 失败
+	running := map[string]string{"firewall-cmd": `case "$*" in
+*--state*) echo running ;;
+*--reload*) exit 1 ;;
+*--query-port*) exit 1 ;;
+*) exit 0 ;;
+esac`}
+	for k, v := range base {
+		running[k] = v
+	}
+	fakePATH(t, running)
+	d := setup()
+	if code := d.doUninstall(); code != 1 || !strings.Contains(allOut(d), "reload 失败") {
+		t.Fatalf("firewalld reload failure residue: code=%d out:\n%s", code, allOut(d))
+	}
+}
+
 // fakeSingbox 假 sing-box 二进制：version/check/generate reality-keypair。
 func fakeSingbox(t *testing.T, dir string, checkOK bool) string {
 	t.Helper()
