@@ -39,41 +39,66 @@ jobs:
           node --check public/app.js
 
   agent:
-    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        variant: [probe, node]
-        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - arch: arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
-        with:
-          go-version-file: sub-agent/agent/go.mod
-      - name: Go vet (${{ matrix.variant }})
-        working-directory: sub-agent/agent
-        env:
-          CGO_ENABLED: "0"
-        run: go vet -tags ${{ matrix.variant }} ./...
-      - name: Go test (${{ matrix.variant }})
-        working-directory: sub-agent/agent
-        env:
-          CGO_ENABLED: "0"
-        run: go test -tags ${{ matrix.variant }} ./...
-      - name: Build linux/${{ matrix.arch }} (${{ matrix.variant }})
-        working-directory: sub-agent/agent
-        env:
-          CGO_ENABLED: "0"
-          GOOS: linux
-          GOARCH: ${{ matrix.arch }}
+      - name: Install musl toolchain
         run: |
-          mkdir -p "$RUNNER_TEMP/sub-agent"
-          go build -trimpath -tags ${{ matrix.variant }} -ldflags "-s -w -buildid=" \
-            -o "$RUNNER_TEMP/sub-agent/${{ matrix.variant }}-linux-${{ matrix.arch }}" .
-          file "$RUNNER_TEMP/sub-agent/${{ matrix.variant }}-linux-${{ matrix.arch }}"
-          ls -lh "$RUNNER_TEMP/sub-agent/${{ matrix.variant }}-linux-${{ matrix.arch }}"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools
+          rustup target add ${{ matrix.target }}
+          rustup component add clippy rustfmt
+      - name: Format check
+        working-directory: sub-agent/agent
+        run: cargo fmt --check
+      - name: Clippy (probe)
+        working-directory: sub-agent/agent
+        run: cargo clippy --locked --features probe --all-targets -- -D warnings
+      - name: Test (probe)
+        working-directory: sub-agent/agent
+        run: cargo test --locked --features probe --lib
+      - name: Test (node)
+        working-directory: sub-agent/agent
+        run: cargo test --locked --features node --lib
+      - name: Audit dependencies
+        if: matrix.arch == 'amd64'
+        uses: taiki-e/install-action@cargo-audit
+      - name: Run cargo audit
+        if: matrix.arch == 'amd64'
+        working-directory: sub-agent/agent
+        run: cargo audit
+      - name: Build linux/${{ matrix.arch }} assets
+        working-directory: sub-agent/agent
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          mkdir -p "$RUNNER_TEMP/sub-agent-release"
+          for variant in probe node; do
+            cargo build --locked --release --features "$variant" --bin "$variant" --target ${{ matrix.target }}
+            cp "target/${{ matrix.target }}/release/$variant" "$RUNNER_TEMP/sub-agent-release/$variant-linux-${{ matrix.arch }}"
+          done
+          file "$RUNNER_TEMP/sub-agent-release/"*
+          ls -lh "$RUNNER_TEMP/sub-agent-release/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sub-agent-${{ matrix.arch }}
+          path: ${{ runner.temp }}/sub-agent-release/*
+          if-no-files-found: error
 
   dev-prerelease:
     if: github.event_name != 'pull_request'
@@ -82,29 +107,13 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@v4
         with:
-          persist-credentials: false
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
-        with:
-          go-version-file: sub-agent/agent/go.mod
-      - name: Build dev assets
-        working-directory: sub-agent/agent
-        env:
-          CGO_ENABLED: "0"
+          pattern: sub-agent-*
+          path: ${{ runner.temp }}/sub-agent-release
+          merge-multiple: true
+      - name: Checksum dev assets
         run: |
-          mkdir -p "$RUNNER_TEMP/sub-agent-release"
-          for variant in probe node; do
-            for arch in amd64 arm64; do
-              GOOS=linux GOARCH="$arch" go build -trimpath \
-                -tags "$variant nethttpomithttp2" \
-                -gcflags='std=-l' -gcflags='sub-agent/agent=-l' \
-                -gcflags='net/http=' -gcflags='crypto/tls=' -gcflags='bytes=' \
-                -gcflags='strings=' -gcflags='sync=' -gcflags='encoding/json=' \
-                -ldflags='-s -w -buildid=' \
-                -o "$RUNNER_TEMP/sub-agent-release/$variant-linux-$arch" .
-            done
-          done
           cd "$RUNNER_TEMP/sub-agent-release"
           sha256sum probe-linux-amd64 probe-linux-arm64 node-linux-amd64 node-linux-arm64 > SHA256SUMS
           ls -lh
