@@ -11,7 +11,7 @@ sub-agent 是服务器探针与节点控制面板的第一期开发分支实现�
 
 第一期包含：
 
-- Rust Agent 探针采集（同步阻塞、单主线程，`ureq` + rustls 上报）；
+- Zig Agent 探针采集（零第三方依赖、同步阻塞、单线程，`std.http` + `std.crypto.tls` 上报，Zig 版本锁定 0.17.1）；
 - `probe` / `node` 双变体构建；
 - 面板优先添加节点、代理开关、协议参数占位设置和安装命令；
 - 一次性注册码换长期节点 token；
@@ -37,7 +37,7 @@ Workers Free 按账号级 100,000 请求/天计算。面板全局设置可调整
 
 ```text
 sub-agent/
-  agent/    Rust Agent，probe/node Cargo feature
+  agent/    Zig Agent，probe/node 双变体
   panel/    Cloudflare Workers 面板、D1 migration、Static Assets 前端
   install.sh 第一期 dev 安装 bootstrap
 ```
@@ -48,8 +48,8 @@ Agent 本地测试与构建：
 
 ```bash
 cd sub-agent/agent
-cargo test --locked --features probe --lib
-cargo build --locked --release --features probe --bin probe
+zig build test-probe test-node
+zig build --release=small
 ```
 
 正式 dev 资产由 CI 以 musl 静态链接构建 amd64/arm64 双架构。

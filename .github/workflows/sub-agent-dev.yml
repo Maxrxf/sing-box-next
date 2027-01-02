@@ -45,52 +45,38 @@ jobs:
         include:
           - arch: amd64
             os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
+            zig_arch: x86_64
+            zig_sha256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+            target: x86_64-linux-musl
           - arch: arm64
             os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
+            zig_arch: aarch64
+            zig_sha256: a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
+            target: aarch64-linux-musl
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: Install musl toolchain
+      - name: Install Zig 0.17.1 (pinned)
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq musl-tools
-          rustup target add ${{ matrix.target }}
-          rustup component add clippy rustfmt
+          curl -fsSL -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/0.17.1/zig-${{ matrix.zig_arch }}-linux-0.17.1.tar.xz"
+          echo "${{ matrix.zig_sha256 }}  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/zig-${{ matrix.zig_arch }}-linux-0.17.1" >> "$GITHUB_PATH"
       - name: Format check
         working-directory: sub-agent/agent
-        run: cargo fmt --check
-      - name: Clippy (probe)
+        run: zig fmt --check build.zig src/main.zig src/collect.zig
+      - name: Test (probe and node)
         working-directory: sub-agent/agent
-        run: cargo clippy --locked --features probe --all-targets -- -D warnings
-      - name: Test (probe)
-        working-directory: sub-agent/agent
-        run: cargo test --locked --features probe --lib
-      - name: Test (node)
-        working-directory: sub-agent/agent
-        run: cargo test --locked --features node --lib
-      - name: Audit dependencies
-        if: matrix.arch == 'amd64'
-        uses: taiki-e/install-action@cargo-audit
-      - name: Run cargo audit
-        if: matrix.arch == 'amd64'
-        working-directory: sub-agent/agent
-        run: cargo audit
+        run: zig build test-probe test-node
       - name: Build linux/${{ matrix.arch }} assets
         working-directory: sub-agent/agent
-        env:
-          CC_x86_64_unknown_linux_musl: musl-gcc
-          CC_aarch64_unknown_linux_musl: musl-gcc
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: |
           mkdir -p "$RUNNER_TEMP/sub-agent-release"
+          zig build -Dtarget=${{ matrix.target }} --release=small -p "$RUNNER_TEMP/sub-agent-build"
           for variant in probe node; do
-            cargo build --locked --release --features "$variant" --bin "$variant" --target ${{ matrix.target }}
-            cp "target/${{ matrix.target }}/release/$variant" "$RUNNER_TEMP/sub-agent-release/$variant-linux-${{ matrix.arch }}"
+            cp "$RUNNER_TEMP/sub-agent-build/bin/$variant" "$RUNNER_TEMP/sub-agent-release/$variant-linux-${{ matrix.arch }}"
           done
           file "$RUNNER_TEMP/sub-agent-release/"*
           ls -lh "$RUNNER_TEMP/sub-agent-release/"

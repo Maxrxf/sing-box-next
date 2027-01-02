@@ -35,6 +35,16 @@ ASSET="$VARIANT-linux-$ARCH"
 RELEASE_BASE="${SUB_AGENT_RELEASE_BASE:-https://github.com/Maxrxf/sing-box-next/releases/download/sub-agent-dev}"
 [ -n "$BINARY_URL" ] || BINARY_URL="$RELEASE_BASE/$ASSET"
 
+# The Zig agent verifies TLS against the system CA bundle; make sure one exists.
+if [ ! -f /etc/ssl/certs/ca-certificates.crt ] && [ ! -f /etc/ssl/cert.pem ] &&
+   [ ! -f /etc/pki/tls/certs/ca-bundle.crt ] && [ ! -f /etc/ssl/ca-bundle.pem ]; then
+  if command -v apk >/dev/null 2>&1; then
+    apk add --no-cache ca-certificates >/dev/null 2>&1 || true
+  elif command -v apt-get >/dev/null 2>&1; then
+    apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq ca-certificates >/dev/null 2>&1 || true
+  fi
+fi
+
 mkdir -p "$INSTALL_DIR"
 TMP="$(mktemp)"
 trap 'rm -f "$TMP"' EXIT INT TERM
