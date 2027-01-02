@@ -57,7 +57,7 @@ import (
 //     计数清零。固定隧道（域名非 trycloudflare.com）不自愈；cloudflared
 //     metrics 无响应（隧道被手动停/进程不在）时不自愈，避免违背 sb -a。
 
-const agentVersion = "sb-agent v2.0.44"
+const agentVersion = "sb-agent v2.0.45"
 
 // daemon 守护进程全部状态：flag 参数（paths 内嵌 configDir 与
 // 全部固定路径）+ 运行时缓存/限流/待办。单进程单实例，main 构造
@@ -82,6 +82,9 @@ type daemon struct {
 	tunnelHealCooldown int
 
 	certPending *certPendingState // cert_200 重签后未完成的同步/重启待办
+
+	stopping atomic.Bool // 已收到退出信号：自动更新不得 exec 复活
+	execMu   sync.Mutex  // stopping 置位与 exec 自替换互斥，关竞态窗口
 
 	wsPathMu     sync.Mutex // ws path 缓存（currentWSPath）
 	wsPathCached string
@@ -221,7 +224,19 @@ func (d *daemon) parseDaemonFlags(args []string, showVersion, once, reset *bool)
 		}
 		return err
 	}
+	if d.dispatchPort < 1 || d.dispatchPort > 65535 {
+		return fmt.Errorf("dispatch-port 非法：%d（须 1-65535）", d.dispatchPort)
+	}
 	return nil
+}
+
+// beginStopping 标记停机：与 execSelfIfNotStopping 同锁，
+// 已进入 exec 的更新先完成自替换（新进程仍会收到服务管理器
+// 的 stop），未进入的直接放弃，不把已请求停止的守护复活。
+func (d *daemon) beginStopping() {
+	d.execMu.Lock()
+	d.stopping.Store(true)
+	d.execMu.Unlock()
 }
 
 func main() {
@@ -273,6 +288,13 @@ daemon:
 	// 客户端靠隧道重连；服务管理器 stop 本来就会断 ws）。
 	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stopSignals()
+	// 先绑 dispatch 口再起调度器：端口是事实单例锁，第二实例
+	// 绑不上就直接退出，不先跑一轮轮转/统计/watcher/cert 重签
+	// 与已运行实例抢状态文件。
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", d.dispatchPort))
+	if err != nil {
+		log.Fatalf("dispatch 口 127.0.0.1:%d 绑定失败（已有 sb-agent 在跑？）：%v", d.dispatchPort, err)
+	}
 	schedulerDone := make(chan struct{})
 	go func() {
 		defer close(schedulerDone)
@@ -288,13 +310,14 @@ daemon:
 		// 不设 Read/WriteTimeout：ws 长连接不能被掐断。
 	}
 	serveErr := make(chan error, 1)
-	go func() { serveErr <- srv.ListenAndServe() }()
+	go func() { serveErr <- srv.Serve(ln) }()
 	select {
 	case err := <-serveErr:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("%v", err)
 		}
 	case <-ctx.Done():
+		d.beginStopping()
 		log.Printf("%s 收到退出信号，优雅关闭中", agentVersion)
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := srv.Shutdown(shutdownCtx); err != nil {
@@ -324,8 +347,9 @@ daemon:
 // 一致：轮转/统计/watcher 立即首跑，健康检查首轮延迟一个周期
 // （给新域名留 DNS 传播时间），cert/自动更新首查延迟 1 小时
 // （cert 有未完成重签待办时例外，重启后立即恢复同步）。
-// 串行代价：健康检查重启 cloudflared（罕见）期间其余任务顺延，
-// 到期任务在重启返回后立即补跑；统计是增量聚合，顺延只放大一次采样间隔。
+// 长任务（健康自愈/cert/自动更新）独立 goroutine + single-flight
+// 隔离，串行表只跑短任务，队头阻塞最坏值以 watcher 的 metrics
+// 查询（3s）为界；长任务状态各自独占，仍免锁。
 // 每 60 秒查空闲堆：订阅渲染/ws 转发突发后空闲页超阈值才
 // FreeOSMemory 还给 OS（默认 scavenger 用 MADV_FREE，页仍计 RSS
 // 直到内核回收）；空闲常驻时不强制 GC，省周期 CPU 唤醒。
@@ -358,7 +382,8 @@ func (d *daemon) scheduler(ctx context.Context) {
 			healthInterval, tunnelHealFailThreshold, cooldown, tunnelHealMaxAttempts)
 	}
 	lastStatsErr := ""
-	var autoUpdateRunning atomic.Bool
+	var autoUpdateRunning, healthRunning, certRunning atomic.Bool
+	var certNext atomic.Int64 // cert 异步轮次算出的下次到期（UnixNano，0=未定）
 	certCheck := now.Add(time.Hour)
 	if oldPEM, err := os.ReadFile(d.certPendingFile()); err == nil {
 		if newPEM, err := os.ReadFile(d.cert200File()); err == nil && !bytes.Equal(oldPEM, newPEM) {
@@ -395,26 +420,47 @@ func (d *daemon) scheduler(ctx context.Context) {
 			}
 			return now.Add(10 * time.Second)
 		}},
-		{health != nil, now.Add(healthInterval), func(time.Time) time.Time { // 隧道健康自愈
-			domain := d.readStateFile(d.argoDomainFile())
-			metricsDomain := ""
-			if d.metricsPort > 0 {
-				metricsDomain = fetchTempDomainFrom(d.metricsPort)
+		{health != nil, now.Add(healthInterval), func(now time.Time) time.Time { // 隧道健康自愈
+			// 独立 goroutine + single-flight：一轮最坏约 83s
+			// （metrics+解析+DoH+重启），串行会堵统计/watcher。
+			// health 状态只被本 goroutine 碰，免锁；下次到期
+			// 从本轮启动起算，慢轮次不叠加漂移。
+			if healthRunning.CompareAndSwap(false, true) {
+				go func() {
+					defer healthRunning.Store(false)
+					domain := d.readStateFile(d.argoDomainFile())
+					metricsDomain := ""
+					if d.metricsPort > 0 {
+						metricsDomain = fetchTempDomainFrom(d.metricsPort)
+					}
+					health.step(domain, metricsDomain)
+				}()
 			}
-			health.step(domain, metricsDomain)
-			return time.Now().Add(healthInterval) // 下次到期从本轮完成时刻起算（与旧实现一致）
+			return now.Add(healthInterval)
 		}},
 		{true, now.Add(60 * time.Second), func(now time.Time) time.Time { // 归还空闲堆页
 			releaseIdleHeap()
 			return now.Add(60 * time.Second)
 		}},
 		{true, certCheck, func(now time.Time) time.Time { // naive cert_200 临期检查，之后每日
-			if _, err := d.renewCert200Checked(); err != nil {
-				// 重签/同步/重启任一步失败：10 分钟后重试，不等到明天
-				// （临期证书拖一天可能直接过期）。
-				return now.Add(10 * time.Minute)
+			// 独立 goroutine + single-flight：重启 sing-box 最坏
+			// 约 65s，串行堵统计整段丢失。certPending 只被本
+			// goroutine 碰；下次到期经 certNext 回传（失败 10
+			// 分钟重试、成功每日），未回传前先按 10 分钟探活。
+			if n := certNext.Swap(0); n > 0 {
+				return time.Unix(0, n)
 			}
-			return now.Add(24 * time.Hour)
+			if certRunning.CompareAndSwap(false, true) {
+				go func() {
+					defer certRunning.Store(false)
+					next := time.Now().Add(24 * time.Hour)
+					if _, err := d.renewCert200Checked(); err != nil {
+						next = time.Now().Add(10 * time.Minute)
+					}
+					certNext.Store(next.UnixNano())
+				}()
+			}
+			return now.Add(10 * time.Minute)
 		}},
 		{d.autoUpdate, now.Add(time.Hour), func(now time.Time) time.Time { // agent 自动更新，首查延迟 1h 后每 24h
 			// 独立 goroutine + single-flight：查版/下载最坏数十
