@@ -57,7 +57,7 @@ import (
 //     计数清零。固定隧道（域名非 trycloudflare.com）不自愈；cloudflared
 //     metrics 无响应（隧道被手动停/进程不在）时不自愈，避免违背 sb -a。
 
-const agentVersion = "sb-agent v2.0.45"
+const agentVersion = "sb-agent v2.0.46"
 
 // daemon 守护进程全部状态：flag 参数（paths 内嵌 configDir 与
 // 全部固定路径）+ 运行时缓存/限流/待办。单进程单实例，main 构造
@@ -85,6 +85,10 @@ type daemon struct {
 
 	stopping atomic.Bool // 已收到退出信号：自动更新不得 exec 复活
 	execMu   sync.Mutex  // stopping 置位与 exec 自替换互斥，关竞态窗口
+
+	wsLogMu         sync.Mutex // ws 反代错误日志限频（logWSProxyError）
+	wsLogLast       time.Time
+	wsLogSuppressed int
 
 	wsPathMu     sync.Mutex // ws path 缓存（currentWSPath）
 	wsPathCached string
@@ -126,10 +130,19 @@ const (
 // tryFlockFile 打开锁文件并尝试 flock 独占锁；timeout 内重试，
 // 超时返回错误。成功返回打开的 *os.File，调用方负责 unlockFlock。
 // 锁文件不删除（删文件会让后开的进程锁到新 inode，互斥失效）。
+// O_NOFOLLOW + 属主核对：CLI 锁回退 os.TempDir 时路径可被预置
+// symlink/他人文件占位，跟着锁会锁到攻击者文件上被其持锁 DoS
+// （恒报另一个 sb 在运行）；合法锁文件恒为本进程属主的普通文件，
+// 不符直接报错走调用方回退/警告，不静默跟随。
 func tryFlockFile(path string, timeout time.Duration) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, err
+	}
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() ||
+		info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		f.Close()
+		return nil, fmt.Errorf("锁文件 %s 非本属主普通文件，拒绝使用", path)
 	}
 	deadline := time.Now().Add(timeout)
 	for {
@@ -239,6 +252,16 @@ func (d *daemon) beginStopping() {
 	d.execMu.Unlock()
 }
 
+// watchSignals 首个信号取消 ctx 走优雅关闭；关闭期间第二个
+// 信号直接强退（forceExit 注入便于测试，生产 os.Exit(1)）。
+func watchSignals(sigCh <-chan os.Signal, cancel context.CancelFunc, forceExit func()) {
+	<-sigCh
+	cancel()
+	<-sigCh
+	log.Printf("再次收到退出信号，强制退出")
+	forceExit()
+}
+
 func main() {
 	if len(os.Args) > 1 && isDaemonInvocation(os.Args[1:]) {
 		goto daemon
@@ -285,9 +308,15 @@ daemon:
 
 	// SIGTERM/SIGINT 优雅退出：停调度器、关监听并等在途订阅请求收尾
 	// （ws 升级后的劫持连接不受 Shutdown 管理，进程退出时随之断开，
-	// 客户端靠隧道重连；服务管理器 stop 本来就会断 ws）。
-	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer stopSignals()
+	// 客户端靠隧道重连；服务管理器 stop 本来就会断 ws）。优雅关闭
+	// 最坏约 10 秒，期间再来一个信号视为强退请求（watchSignals），
+	// 不再被 Notify 吞掉干等宽限期 SIGKILL。
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	defer signal.Stop(sigCh)
+	go watchSignals(sigCh, cancel, func() { os.Exit(1) })
 	// 先绑 dispatch 口再起调度器：端口是事实单例锁，第二实例
 	// 绑不上就直接退出，不先跑一轮轮转/统计/watcher/cert 重签
 	// 与已运行实例抢状态文件。
