@@ -95,6 +95,8 @@ function renderNodes() {
     const info = node.static || {};
     const pct = (used, total) => formatPercent(total ? used * 100 / total : NaN);
     const uptime = latest.uptime_seconds ? `${Math.floor(latest.uptime_seconds / 86400)}天${Math.floor(latest.uptime_seconds % 86400 / 3600)}小时` : "—";
+    const bootEpoch = info.boot_time || (latest.ts && latest.uptime_seconds ? latest.ts - latest.uptime_seconds : 0);
+    const bootTime = bootEpoch ? new Date(bootEpoch * 1000).toLocaleString() : "—";
     const statusText = node.status === "online" ? "在线" : node.status === "offline" ? "离线" : "待安装";
     return `
       <article class="node" data-node-id="${escapeHTML(node.id)}">
@@ -117,6 +119,7 @@ function renderNodes() {
           <span>TCP v4/v6 ${escapeHTML(latest.tcp4 ?? "—")} / ${escapeHTML(latest.tcp6 ?? "—")}</span>
           <span>UDP v4/v6 ${escapeHTML(latest.udp4 ?? "—")} / ${escapeHTML(latest.udp6 ?? "—")}</span>
           <span>运行 ${uptime}</span>
+          <span>启动 ${escapeHTML(bootTime)}</span>
           <span>进程 ${escapeHTML(latest.processes ?? "—")}</span>
         </div>
         <div class="muted">${escapeHTML(info.hostname || "")} · ${escapeHTML(info.os || "")} · 内核 ${escapeHTML(info.kernel || "—")} · ${escapeHTML(info.arch || "")}</div>

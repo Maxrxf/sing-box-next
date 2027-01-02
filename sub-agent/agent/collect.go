@@ -22,6 +22,7 @@ type StaticInfo struct {
 	MemoryTotal  uint64   `json:"memory_total,omitempty"`
 	DiskTotal    uint64   `json:"disk_total,omitempty"`
 	BootID       string   `json:"boot_id,omitempty"`
+	BootTime     int64    `json:"boot_time,omitempty"`
 	Variant      string   `json:"variant"`
 	ProxyCapable bool     `json:"proxy_capable"`
 	AgentVersion string   `json:"agent_version"`
@@ -96,7 +97,7 @@ func (c *collector) static() StaticInfo {
 		Hostname: hostname, OS: osRelease(c.path("etc", "os-release")),
 		Kernel: readTrim(c.path("proc", "sys", "kernel", "osrelease")), Arch: runtime.GOARCH,
 		CPUModel: cpuModel(c.path("proc", "cpuinfo")), CPUCores: runtime.NumCPU(),
-		BootID:  readTrim(c.path("proc", "sys", "kernel", "random", "boot_id")),
+		BootID: readTrim(c.path("proc", "sys", "kernel", "random", "boot_id")), BootTime: parseBootTime(c.path("proc", "stat")),
 		Variant: variantName, ProxyCapable: proxyCapable, AgentVersion: version,
 	}
 	mem := parseMeminfo(c.path("proc", "meminfo"))
@@ -427,4 +428,21 @@ func parseDiskStats(path string) diskTotals {
 		out.write += writeSectors * 512
 	}
 	return out
+}
+
+func parseBootTime(path string) int64 {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) == 2 && fields[0] == "btime" {
+			n, _ := strconv.ParseInt(fields[1], 10, 64)
+			return n
+		}
+	}
+	return 0
 }
