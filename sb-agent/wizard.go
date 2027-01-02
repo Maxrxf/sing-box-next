@@ -401,12 +401,12 @@ func (a *app) portMapWizard() int {
 
 func (a *app) readLine(prompt string) (string, bool) {
 	if prompt != "" {
-		fmt.Fprint(a.errOut, prompt)
+		fmt.Fprint(a.errW(), prompt)
 	}
 	// 64KB 上限：粘贴/管道灌入超长行不无界吃内存，超限部分丢弃到行尾。
 	var sb strings.Builder
 	for {
-		chunk, err := a.in.ReadSlice('\n')
+		chunk, err := a.inR().ReadSlice('\n')
 		if room := 64<<10 - sb.Len(); room > 0 {
 			if len(chunk) > room {
 				sb.Write(chunk[:room])
