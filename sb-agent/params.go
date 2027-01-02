@@ -23,7 +23,7 @@ import (
 // app 核心：版本/默认地址常量、app 状态结构、日志与输出。
 // bash 只剩引导层（下载 agent 后 exec），sb 快捷指令直接指向 agent 二进制。
 
-const scriptVersion = "v7.48"
+const scriptVersion = "v7.49"
 const fallbackVersion = "1.14.11"
 
 // defaultTemplateURL var 仅供测试改指假仓库，生产恒默认。
@@ -89,7 +89,7 @@ func (t triState) str(def string) string {
 	return string(t)
 }
 
-// settings 用户参数（命令行 > last-args > 环境 > 默认）：单一事实源表
+// settings 用户参数（五通道优先级见 settings.go 头）：单一事实源表
 // settingDefs（settings.go）登记 flag/last-args/env/默认值，字段在此。
 type settings struct {
 	protocols      string
