@@ -1284,50 +1284,87 @@ func sampleStats(st *statsState, data *clashConnections) bool {
 	return changed
 }
 
-func (d *daemon) statsSampleOnce() error {
-	// fetch 也在锁内：锁外 fetch 旧总量后 reset 先落盘，采样再套
-	// 旧数据会误判重启把累计跳回 reset 前（reset 静默失效）。
-	lock, err := acquireStateLock(d.paths)
+// statsStateSnapshot 统计状态文件原始字节快照（缺失=nil,false）：
+// fetch 锁外进行，落盘前在锁内比对快照，期间被 reset/另一采样
+// 改过就丢弃本轮旧数据重试——旧实现 fetch 在锁内防 reset 静默
+// 失效，但 clash_api 挂死持锁 3s 超过拿锁上限 2s，cert 检查
+// 被推迟 10 分钟。快照比对保同一不变式，锁只包文件读写。
+func (d *daemon) statsStateSnapshot() ([]byte, bool) {
+	data, err := os.ReadFile(d.statsStateFile())
 	if err != nil {
-		return fmt.Errorf("统计状态锁：%w", err)
+		return nil, false
 	}
-	defer unlockFlock(lock)
-	data, err := fetchConnections(d.statsPort, d.readStateFile(d.statsSecretFile()))
-	if err != nil {
+	return data, true
+}
+
+func (d *daemon) statsSnapshotCurrent(snap []byte, existed bool) bool {
+	cur, curExisted := d.statsStateSnapshot()
+	return existed == curExisted && bytes.Equal(snap, cur)
+}
+
+func (d *daemon) statsSampleOnce() error {
+	for attempt := 0; attempt < 3; attempt++ {
+		snap, existed := d.statsStateSnapshot()
+		data, err := fetchConnections(d.statsPort, d.readStateFile(d.statsSecretFile()))
+		if err != nil {
+			return err
+		}
+		lock, err := acquireStateLock(d.paths)
+		if err != nil {
+			return fmt.Errorf("统计状态锁：%w", err)
+		}
+		if !d.statsSnapshotCurrent(snap, existed) {
+			unlockFlock(lock) // 期间 reset/采样落盘：旧总量作废，重取
+			continue
+		}
+		st, dirty, err := d.loadStatsStateEx()
+		if err != nil {
+			unlockFlock(lock)
+			return err // 状态读失败不落盘覆盖，下周期重试
+		}
+		if !sampleStats(st, data) && !dirty {
+			unlockFlock(lock)
+			return nil // 无变化跳过落盘（空闲时每 5 秒不再写盘）
+		}
+		err = d.saveStatsState(st)
+		unlockFlock(lock)
 		return err
 	}
-	st, dirty, err := d.loadStatsStateEx()
-	if err != nil {
-		return err // 状态读失败不落盘覆盖，下周期重试
-	}
-	if !sampleStats(st, data) && !dirty {
-		return nil // 无变化跳过落盘（空闲时每 5 秒不再写盘）
-	}
-	return d.saveStatsState(st)
+	return fmt.Errorf("统计状态并发变更频繁，本轮采样放弃，下周期重试")
 }
 
 func (d *daemon) statsReset() error {
-	lock, err := acquireStateLock(d.paths)
-	if err != nil {
-		return fmt.Errorf("统计状态锁：%w", err)
-	}
-	defer unlockFlock(lock)
 	// 读不到当前总量就不能清零：拿零基线落盘，下轮采样会把
 	// sing-box 本次启动总量整段计回，清零假成功。报错且不覆盖
-	// 原状态，调用方（sb -t reset）据此报失败。
-	data, err := fetchConnections(d.statsPort, d.readStateFile(d.statsSecretFile()))
-	if err != nil {
-		return fmt.Errorf("统计清零需读当前总量（sing-box 未运行或统计 API 不可达，未清零）：%w", err)
-	}
-	st := newStatsState()
-	st.OffsetUp = -data.UploadTotal
-	st.OffsetDown = -data.DownloadTotal
-	st.LastUp = data.UploadTotal
-	st.LastDown = data.DownloadTotal
-	for _, conn := range data.Connections {
-		st.Conns[conn.ID] = &connState{
-			Tag: connTag(conn.Metadata.Type), Up: conn.Upload, Down: conn.Download,
+	// 原状态，调用方（sb -t reset）据此报失败。fetch 锁外 +
+	// 快照比对同 statsSampleOnce，防并发采样/清零串话。
+	for attempt := 0; attempt < 3; attempt++ {
+		snap, existed := d.statsStateSnapshot()
+		data, err := fetchConnections(d.statsPort, d.readStateFile(d.statsSecretFile()))
+		if err != nil {
+			return fmt.Errorf("统计清零需读当前总量（sing-box 未运行或统计 API 不可达，未清零）：%w", err)
 		}
+		lock, err := acquireStateLock(d.paths)
+		if err != nil {
+			return fmt.Errorf("统计状态锁：%w", err)
+		}
+		if !d.statsSnapshotCurrent(snap, existed) {
+			unlockFlock(lock)
+			continue
+		}
+		st := newStatsState()
+		st.OffsetUp = -data.UploadTotal
+		st.OffsetDown = -data.DownloadTotal
+		st.LastUp = data.UploadTotal
+		st.LastDown = data.DownloadTotal
+		for _, conn := range data.Connections {
+			st.Conns[conn.ID] = &connState{
+				Tag: connTag(conn.Metadata.Type), Up: conn.Upload, Down: conn.Download,
+			}
+		}
+		err = d.saveStatsState(st)
+		unlockFlock(lock)
+		return err
 	}
-	return d.saveStatsState(st)
+	return fmt.Errorf("统计状态并发变更频繁，清零未执行，请重试")
 }
