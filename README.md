@@ -1,6 +1,6 @@
 # sing-box-next
 
-sing-box 七协议安装脚本 v7.49（GPL-3.0）。
+sing-box 七协议安装脚本 v7.50（GPL-3.0）。
 
 只保留七个协议（共用一个 UUID）：xtls-reality（Vision）、hysteria2（gecko 混淆）、anytls-reality（padding_scheme 新装随机温和方案、存量复用）、tuic、naive、snell、vless-ws-tls（只 Argo + CDN 优选地址，默认优选 openai.com，SNI/Host 为隧道域名；优选失效把连接地址改回隧道域名，sb -d 第 4 项可换优选或关闭）。
 
