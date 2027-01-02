@@ -1062,6 +1062,18 @@ func (d *daemon) autoUpdateSource() (agentURL, skip string) {
 // execSelf syscall.Exec 自替换的测试替身（生产恒 syscall.Exec）。
 var execSelf = syscall.Exec
 
+// execSelfIfNotStopping 停机闸门：beginStopping 与 exec 同锁，
+// SIGTERM 后下载才完成的更新放弃 exec（新二进制已落盘，下次
+// 启动服务即新版），不把已请求停止的守护复活到宽限期 SIGKILL。
+func (d *daemon) execSelfIfNotStopping() error {
+	d.execMu.Lock()
+	defer d.execMu.Unlock()
+	if d.stopping.Load() {
+		return fmt.Errorf("守护正在停机，放弃 exec 自替换（新版下次启动生效）")
+	}
+	return execSelf(d.agentFile(), os.Args, os.Environ())
+}
+
 // daemonAutoUpdate 守护周期检查（开启时每 24h）：仅当远端版本高于
 // 当前（updateAgentCore 内 versionCompare 把关，永不降版本）且
 // SHA256SUMS 哈希校验通过（fail-closed，永不降级）才替换；替换后
@@ -1081,7 +1093,7 @@ func (d *daemon) daemonAutoUpdate() {
 		return
 	}
 	log.Printf("agent 自动更新：%s，exec 新二进制自替换", msg)
-	if err := execSelf(d.agentFile(), os.Args, os.Environ()); err != nil {
+	if err := d.execSelfIfNotStopping(); err != nil {
 		log.Printf("agent 自动更新已替换二进制但 exec 自替换失败：%v；本进程继续运行旧版，下周期重试，也可手动重启 sing-box-agent 服务", err)
 	}
 }
