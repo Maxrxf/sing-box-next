@@ -23,7 +23,7 @@ import (
 // app 核心：版本/默认地址常量、app 状态结构、日志与输出。
 // bash 只剩引导层（下载 agent 后 exec），sb 快捷指令直接指向 agent 二进制。
 
-const scriptVersion = "v7.49"
+const scriptVersion = "v7.50"
 const fallbackVersion = "1.14.11"
 
 // defaultTemplateURL var 仅供测试改指假仓库，生产恒默认。
@@ -255,7 +255,33 @@ func newApp() *app {
 	return a
 }
 
+// outW/errW/inR 零值 app 安全访问器：&app{} 未经 newApp 时
+// out/errOut/in 为 nil，直接 Fprintln/ReadSlice 会 panic（残缺
+// app 曾是 cert 链真问题）。首次访问惰性补进程 stdio 默认值，
+// 与 newApp 语义一致；已注入的测试 buffer 不受影响。
+func (a *app) outW() io.Writer {
+	if a.out == nil {
+		a.out = os.Stdout
+	}
+	return a.out
+}
+func (a *app) errW() io.Writer {
+	if a.errOut == nil {
+		a.errOut = os.Stderr
+	}
+	return a.errOut
+}
+func (a *app) inR() *bufio.Reader {
+	if a.in == nil {
+		a.in = bufio.NewReader(os.Stdin)
+	}
+	return a.in
+}
+
 func (a *app) logLine(w io.Writer, s string) {
+	if w == nil {
+		w = a.outW()
+	}
 	fmt.Fprintln(w, s)
 	if f, err := os.OpenFile(a.logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
 		fmt.Fprintln(f, s)
@@ -263,21 +289,21 @@ func (a *app) logLine(w io.Writer, s string) {
 	}
 }
 func (a *app) logf(format string, args ...any) {
-	a.logLine(a.out, fmt.Sprintf("%s[%s] %s%s", green, time.Now().Format("15:04:05"), fmt.Sprintf(format, args...), nc))
+	a.logLine(a.outW(), fmt.Sprintf("%s[%s] %s%s", green, time.Now().Format("15:04:05"), fmt.Sprintf(format, args...), nc))
 }
 func (a *app) infof(format string, args ...any) {
-	a.logLine(a.out, fmt.Sprintf("%s[INFO] %s%s", blue, fmt.Sprintf(format, args...), nc))
+	a.logLine(a.outW(), fmt.Sprintf("%s[INFO] %s%s", blue, fmt.Sprintf(format, args...), nc))
 }
 func (a *app) warnf(format string, args ...any) {
-	a.logLine(a.out, fmt.Sprintf("%s[WARN] %s%s", yellow, fmt.Sprintf(format, args...), nc))
+	a.logLine(a.outW(), fmt.Sprintf("%s[WARN] %s%s", yellow, fmt.Sprintf(format, args...), nc))
 }
 func (a *app) errf(format string, args ...any) {
-	a.logLine(a.errOut, fmt.Sprintf("%s[ERROR] %s%s", red, fmt.Sprintf(format, args...), nc))
+	a.logLine(a.errW(), fmt.Sprintf("%s[ERROR] %s%s", red, fmt.Sprintf(format, args...), nc))
 }
 
 // fixf 错误修复指引：主要报错后附一行可执行修复路径
 func (a *app) fixf(format string, args ...any) {
-	a.logLine(a.errOut, fmt.Sprintf("%s修复：%s%s", yellow, fmt.Sprintf(format, args...), nc))
+	a.logLine(a.errW(), fmt.Sprintf("%s修复：%s%s", yellow, fmt.Sprintf(format, args...), nc))
 }
 
 // exitError 致命退出信号（v7.30 error 冒泡）：文案已在抛出点
@@ -309,11 +335,11 @@ func (a *app) fatalf(fix, format string, args ...any) {
 
 // dangerf 危险操作影响明示：确认前显示影响范围
 func (a *app) dangerf(format string, args ...any) {
-	a.logLine(a.out, fmt.Sprintf("%s影响：%s%s", yellow, fmt.Sprintf(format, args...), nc))
+	a.logLine(a.outW(), fmt.Sprintf("%s影响：%s%s", yellow, fmt.Sprintf(format, args...), nc))
 }
-func (a *app) hint(s string)                     { fmt.Fprintf(a.out, "\033[33m\033[01m%s\033[0m\n", s) }
-func (a *app) printf(format string, args ...any) { fmt.Fprintf(a.out, format, args...) }
-func (a *app) println(s string)                  { fmt.Fprintln(a.out, s) }
+func (a *app) hint(s string)                     { fmt.Fprintf(a.outW(), "\033[33m\033[01m%s\033[0m\n", s) }
+func (a *app) printf(format string, args ...any) { fmt.Fprintf(a.outW(), format, args...) }
+func (a *app) println(s string)                  { fmt.Fprintln(a.outW(), s) }
 
 // readLine 读一行（去尾 \r\n）；EOF 返回 ok=false。提示写 stderr（与 bash read -p 一致，
 // 管道输入时提示不污染 stdout）。
