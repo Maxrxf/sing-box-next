@@ -246,11 +246,22 @@ func systemdDefinitionEnv(key, cmd, configDir, envFile string) string {
 }
 
 // ---------- 服务管理 ----------
+
+// 服务层测试缝（var 供测试缩短/指向假文件，生产恒默认值）：
+// openrcRunPath 曾硬编码 /sbin/openrc-run，沙盒恒假使 OpenRC
+// 注册/移除三函数零覆盖；轮询/启动等待硬编码使套件慢测占大头。
+var (
+	openrcRunPath   = "/sbin/openrc-run"
+	svcPollInterval = 100 * time.Millisecond
+	svcStartWait    = time.Second
+	svcActiveWait   = 2 * time.Second
+)
+
 func (a *app) hasOpenRC() bool {
 	if !lookPath("rc-service") || !lookPath("rc-update") {
 		return false
 	}
-	if st, err := os.Stat("/sbin/openrc-run"); err != nil || st.Mode()&0o111 == 0 {
+	if st, err := os.Stat(openrcRunPath); err != nil || st.Mode()&0o111 == 0 {
 		return false
 	}
 	return syscall.Access(a.initdDir, 0x2) == nil // W_OK
@@ -306,7 +317,7 @@ func (a *app) waitServiceDead(name string) bool {
 		if !a.manualRunning(name) {
 			return true
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(svcPollInterval)
 	}
 	return !a.manualRunning(name)
 }
@@ -380,7 +391,7 @@ func (a *app) removeServiceUnit(unit string) bool {
 		if i == 20 {
 			cmdOK("systemctl", "kill", "-s", "SIGKILL", unit)
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(svcPollInterval)
 	}
 	if lookPath("systemctl") && cmdOK("systemctl", "is-active", "--quiet", unit) {
 		a.warnf("%s 停止后仍在运行，unit 文件仍将移除，请手动 systemctl kill %s 确认进程已死", unit, unit)
@@ -438,7 +449,7 @@ func (a *app) manualStart(name, label string) bool {
 	}
 	os.Remove(a.runScriptFile(name))
 	cmdOK("rc-service", svc, "start")
-	time.Sleep(time.Second)
+	time.Sleep(svcStartWait)
 	if a.manualRunning(name) {
 		a.printf("%s 已启动（pid %s，日志 %s/log/%s.log）\n", label, a.manualPID(name), a.configDir, name)
 		return ok
@@ -696,7 +707,7 @@ func (a *app) fetchTempDomain() bool {
 		if domain != "" {
 			break
 		}
-		time.Sleep(time.Second)
+		time.Sleep(svcStartWait)
 	}
 	if domain == "" {
 		a.warnf("还没取到 ws 临时隧道域名（Argo 可能还在连 Cloudflare），sb-agent 守护会继续盯，拿到后自动回填")
@@ -784,7 +795,7 @@ func (a *app) tryStartSingBox() (bool, int) {
 		// 与 bash set -e 一致：restart 失败退出码 5（sandbox 无 systemd 时 exit 非 0）
 		return false, 5
 	}
-	time.Sleep(2 * time.Second)
+	time.Sleep(svcActiveWait)
 	if cmdOK("systemctl", "is-active", "--quiet", "sing-box") {
 		a.logf("sing-box 运行中 ✅")
 		out := cmdOut("systemctl", "status", "sing-box", "--no-pager", "-l")
