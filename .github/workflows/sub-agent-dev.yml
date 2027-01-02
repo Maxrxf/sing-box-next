@@ -74,3 +74,47 @@ jobs:
             -o "$RUNNER_TEMP/sub-agent/${{ matrix.variant }}-linux-${{ matrix.arch }}" .
           file "$RUNNER_TEMP/sub-agent/${{ matrix.variant }}-linux-${{ matrix.arch }}"
           ls -lh "$RUNNER_TEMP/sub-agent/${{ matrix.variant }}-linux-${{ matrix.arch }}"
+
+  dev-prerelease:
+    if: github.event_name != 'pull_request'
+    needs: [panel, agent]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: sub-agent/agent/go.mod
+      - name: Build dev assets
+        working-directory: sub-agent/agent
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          mkdir -p "$RUNNER_TEMP/sub-agent-release"
+          for variant in probe node; do
+            for arch in amd64 arm64; do
+              GOOS=linux GOARCH="$arch" go build -trimpath \
+                -tags "$variant nethttpomithttp2" \
+                -gcflags='std=-l' -gcflags='sub-agent/agent=-l' \
+                -gcflags='net/http=' -gcflags='crypto/tls=' -gcflags='bytes=' \
+                -gcflags='strings=' -gcflags='sync=' -gcflags='encoding/json=' \
+                -ldflags='-s -w -buildid=' \
+                -o "$RUNNER_TEMP/sub-agent-release/$variant-linux-$arch" .
+            done
+          done
+          cd "$RUNNER_TEMP/sub-agent-release"
+          sha256sum probe-linux-amd64 probe-linux-arm64 node-linux-amd64 node-linux-arm64 > SHA256SUMS
+          ls -lh
+      - name: Publish dev prerelease assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view sub-agent-dev >/dev/null 2>&1; then
+            gh release create sub-agent-dev --prerelease --target "$GITHUB_SHA" \
+              --title "sub-agent dev" \
+              --notes "Phase-one test prerelease from dev branch. Does not replace the formal latest release."
+          fi
+          gh release upload sub-agent-dev "$RUNNER_TEMP/sub-agent-release/"* --clobber
